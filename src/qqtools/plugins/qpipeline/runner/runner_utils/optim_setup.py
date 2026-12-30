@@ -12,6 +12,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
+from ...entry_utils.no_decay import unwrap_logical_model
 from ...entry_utils.optimizer import prepare_optimizer
 from ...entry_utils.phased_optim import OptimPhaseController, OptimPhasePlan, ParamGroupLayout, compile_optim_phase_plan
 from ...entry_utils.scheduler import (
@@ -50,21 +51,6 @@ class StandardOptimRuntime:
 
     def current_lr(self) -> float:
         return self.optimizer.param_groups[0]["lr"]
-
-
-def unwrap_logical_model(model: nn.Module) -> nn.Module:
-    try:
-        from torch._dynamo.eval_frame import OptimizedModule
-    except ImportError:
-        OptimizedModule = None
-
-    while True:
-        if isinstance(model, nn.parallel.DistributedDataParallel):
-            model = model.module
-        elif OptimizedModule is not None and isinstance(model, OptimizedModule):
-            model = model._orig_mod
-        else:
-            return model
 
 
 def _field(obj: Any, key: str) -> Any:
@@ -381,6 +367,7 @@ def verify_ddp_standard_restore_agreement(
     best_model_state,
     distributed,
     scheduler_descriptor: tuple[Any, ...] | None = None,
+    optimizer_param_group_names_hash: str | None = None,
 ) -> None:
     progress = (
         resume_mode,
@@ -389,6 +376,7 @@ def verify_ddp_standard_restore_agreement(
         state.batch_idx_in_epoch,
         best_model_state,
         scheduler_descriptor,
+        optimizer_param_group_names_hash,
     )
     _verify_agreement("standard_restore", progress, distributed)
 

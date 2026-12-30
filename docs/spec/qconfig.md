@@ -252,8 +252,10 @@ optim:
 | Parameter      | Type  | Range   | Required | Description                                  |
 | -------------- | ----- | ------- | -------- | -------------------------------------------- |
 | `lr`           | Float | ≥ 1e-8  | ✅        | Base learning rate                           |
-| `weight_decay` | Float | ≥ 0     | ❌        | L2 regularization coefficient (default 0)    |
+| `weight_decay` | Float | ≥ 0     | ❌        | L2 regularization coefficient (default `0.0`) |
 | `eps`          | Float | ≥ 1e-10 | ❌        | Numerical stability term (Adam default 1e-8) |
+
+Omitting `weight_decay` explicitly resolves to `0.0` for every framework-constructed optimizer in both standard and phased modes—including `adamw`, intentionally overriding PyTorch `torch.optim.AdamW`'s `0.01` default. See [ADR-QPIPELINE-0008](../adr/qpipeline/0008-zero-default-weight-decay-semantics.md).
 
 #### Adam-Specific Parameters
 
@@ -685,7 +687,7 @@ In `run_mode: step`, the following values are measured in completed optimizer st
 - `resume` (default) restores saved progress and applicable trackers. Phased resume requires a matching `plan_digest`.
 - `fork` requires an explicit existing top-level `ckp_file` and a `log_dir` resolving to a different directory from the checkpoint's parent. It restores model, applicable EMA and task state, but copies only `epoch`, `global_step` and `batch_idx_in_epoch` from runner state. Best-model and early-stop trackers and checkpoint rotation start fresh.
 
-Both phased modes require matching parameter-group names and order. At saved step `S`, a fork must preserve the executed prefix `[0, S)`, ignoring phase names. A constant phase spanning `S` may move its end to any step ≥ `S`. Started non-constant phases (`linear`, `cosine`, `one_minus_sqrt`, `expr`) retain their original endpoints and curve definition.
+Standard checkpoints record `optimizer_param_group_names_hash` when the optimizer parameters belong to the model, and reject mismatched parameter names, grouping, or order before mutating weights on `resume` or `fork` (older checkpoints omitting the key remain L0-compatible). Both phased modes require matching parameter-group names and order. At saved step `S`, a fork must preserve the executed prefix `[0, S)`, ignoring phase names. A constant phase spanning `S` may move its end to any step ≥ `S`. Started non-constant phases (`linear`, `cosine`, `one_minus_sqrt`, `expr`) retain their original endpoints and curve definition.
 
 For `S > 0`, compare `action_at(plan, S)` for parent and child. A committed reset or switch must match exactly. Parent `keep` permits a new reset or switch, which discards saved optimizer state. Matching actions reuse state subject to the in-place rules above. At `S = 0` there is no executed history to preserve.
 

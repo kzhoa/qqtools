@@ -1,8 +1,61 @@
+import hashlib
+import json
 import warnings
+from collections.abc import Sequence
 
+import torch
 import torch.nn as nn
 
-__all__ = ["collect_no_decay_params", "build_param_groups"]
+__all__ = [
+    "collect_no_decay_params",
+    "build_param_groups",
+    "unwrap_logical_model",
+    "hash_param_group_names",
+    "compute_optimizer_param_group_names_hash",
+]
+
+
+def unwrap_logical_model(model: nn.Module) -> nn.Module:
+    """Strip genuine DDP and torch.compile wrappers without touching user submodules."""
+    try:
+        from torch._dynamo.eval_frame import OptimizedModule
+    except ImportError:
+        OptimizedModule = None
+
+    while True:
+        if isinstance(model, nn.parallel.DistributedDataParallel):
+            model = model.module
+        elif OptimizedModule is not None and isinstance(model, OptimizedModule):
+            model = model._orig_mod
+        else:
+            return model
+
+
+def hash_param_group_names(group_names: Sequence[Sequence[str]]) -> str:
+    """Compute canonical SHA-256 digest of ordered parameter-group names."""
+    return hashlib.sha256(json.dumps(group_names, separators=(",", ":")).encode()).hexdigest()
+
+
+def compute_optimizer_param_group_names_hash(model: nn.Module, optimizer: torch.optim.Optimizer) -> str | None:
+    """Hash the optimizer's ordered logical parameter-group layout for a model.
+
+    Returns None when model/optimizer are not PyTorch instances or when the optimizer
+    contains parameters that do not belong to the unwrapped logical model.
+    """
+    if not issubclass(type(model), nn.Module) or not issubclass(type(optimizer), torch.optim.Optimizer):
+        return None
+    logical_model = unwrap_logical_model(model)
+    id_to_name = {id(p): name for name, p in logical_model.named_parameters()}
+    group_names: list[tuple[str, ...]] = []
+    for group in optimizer.param_groups:
+        names: list[str] = []
+        for param in group.get("params", ()):
+            name = id_to_name.get(id(param))
+            if name is None:
+                return None
+            names.append(name)
+        group_names.append(tuple(names))
+    return hash_param_group_names(group_names)
 
 
 def collect_no_decay_params(model: nn.Module) -> set:

@@ -20,6 +20,7 @@ from torch.utils.data import DataLoader
 
 import qqtools as qt
 
+from ..entry_utils.no_decay import compute_optimizer_param_group_names_hash
 from ..entry_utils.phased_optim import OptimPhaseController, format_plan_summary, validate_phase_checkpoint_state
 from ..entry_utils.qema import qEMA
 from ..entry_utils.scheduler import qWarmupScheduler
@@ -372,6 +373,7 @@ def _prepare_training_session(
             best_model_tracker.state_dict(),
             config.distributed,
             standard_scheduler_descriptor,
+            compute_optimizer_param_group_names_hash(model, runtime.optimizer),
         )
     elif config.distributed and isinstance(runtime, OptimPhaseController):
         verify_ddp_restore_agreement(

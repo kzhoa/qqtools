@@ -12,6 +12,7 @@ import torch.nn as nn
 
 from qqtools.utils.atomic_file import atomic_output_file
 
+from ...entry_utils.no_decay import compute_optimizer_param_group_names_hash
 from ...entry_utils.phased_optim import OptimPhaseController, OptimPhasePlan
 from ...entry_utils.qema import qEMA
 from ...entry_utils.scheduler import qSafeExprLR, qWarmupScheduler
@@ -274,6 +275,26 @@ class CheckpointManager:
         if checkpoint["scheduler_state_dict"] is not None and isinstance(scheduler, (qWarmupScheduler, qSafeExprLR)):
             scheduler._validate_state_dict(checkpoint["scheduler_state_dict"])
 
+        if (
+            "optimizer_param_group_names_hash" in checkpoint
+            and checkpoint["optimizer_state_dict"] is not None
+            and optimizer is not None
+        ):
+            saved_hash = checkpoint["optimizer_param_group_names_hash"]
+            if not isinstance(saved_hash, str) or not saved_hash:
+                raise ValueError("Checkpoint 'optimizer_param_group_names_hash' must be a non-empty string.")
+            current_hash = compute_optimizer_param_group_names_hash(model, optimizer)
+            if current_hash is None:
+                raise ValueError(
+                    "Cannot verify optimizer parameter-group layout against checkpoint: "
+                    "optimizer contains parameters not belonging to model."
+                )
+            if current_hash != saved_hash:
+                raise ValueError(
+                    "Checkpoint optimizer parameter-group layout mismatch: "
+                    "parameter names, grouping, or order differ from the checkpoint."
+                )
+
         # Load model state
         model.load_state_dict(checkpoint["model_state_dict"])
 
@@ -372,6 +393,11 @@ class CheckpointManager:
             "scheduler_state_dict": scheduler.state_dict() if scheduler and optim_phase_state is None else None,
             "state": state.to_dict(),
         }
+
+        if optim_phase_state is None and optimizer is not None:
+            names_hash = compute_optimizer_param_group_names_hash(model, optimizer)
+            if names_hash is not None:
+                checkpoint["optimizer_param_group_names_hash"] = names_hash
 
         if optim_phase_state is not None:
             if optimizer is None:

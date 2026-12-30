@@ -533,6 +533,19 @@ def _standard_warmup_and_restore_worker(rank, directory):
         assert desc_m[5] == (0 if rank == 0 else 1)
         with pytest.raises(RuntimeError, match="standard_restore mismatch"):
             verify_ddp_standard_restore_agreement("resume", base_state, best_state, True, desc_m)
+
+        # 2f. Standard optimizer parameter-group layout hash mismatch across ranks
+        _, s_same = _make_sched(lr=0.01, kind="step", warmup_steps=0, step_on="optimizer_step")
+        desc_same = build_standard_restore_scheduler_descriptor(s_same)
+        with pytest.raises(RuntimeError, match="standard_restore mismatch"):
+            verify_ddp_standard_restore_agreement(
+                "resume",
+                base_state,
+                best_state,
+                True,
+                desc_same,
+                "hash_rank_0" if rank == 0 else "hash_rank_1",
+            )
     finally:
         dist.destroy_process_group()
 

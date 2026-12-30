@@ -377,3 +377,152 @@ class TestCheckpointManager:
         target = str(tmp_path) if bad_input == "." else (str(tmp_path / bad_input) if bad_input else "")
         with pytest.raises(FileNotFoundError, match="Checkpoint file not found"):
             manager.load(target, self.device, self.model, self.task)
+
+    def test_standard_checkpoint_validates_optimizer_param_group_layout_without_mutation(self, tmp_path):
+        class SymmetricModel(torch.nn.Module):
+            def __init__(self, fill_a: float, fill_b: float):
+                super().__init__()
+                self.a = torch.nn.Parameter(torch.full((4,), fill_a))
+                self.b = torch.nn.Parameter(torch.full((4,), fill_b))
+
+        save_dir = tmp_path / "src"
+        manager = CheckpointManager(save_dir=str(save_dir))
+        src_model = SymmetricModel(2.0, 5.0)
+        src_opt = optim.AdamW(
+            [
+                {"params": [src_model.a], "weight_decay": 0.01},
+                {"params": [src_model.b], "weight_decay": 0.0},
+            ],
+            lr=0.01,
+        )
+        (src_model.a.sum() * 3.0 + src_model.b.sum()).backward()
+        src_opt.step()
+
+        ckp_path = manager.save(self.state, src_model, self.task, src_opt, is_best=False)
+        saved_payload = torch.load(ckp_path, map_location="cpu", weights_only=True)
+        assert isinstance(saved_payload.get("optimizer_param_group_names_hash"), str)
+        assert len(saved_payload["optimizer_param_group_names_hash"]) == 64
+
+        # 1. Matching layout restores cleanly.
+        ok_model = SymmetricModel(-1.0, -2.0)
+        ok_opt = optim.AdamW(
+            [
+                {"params": [ok_model.a], "weight_decay": 0.01},
+                {"params": [ok_model.b], "weight_decay": 0.0},
+            ],
+            lr=0.01,
+        )
+        ok_state = RunningState()
+        manager.load(ckp_path, self.device, ok_model, self.task, ok_opt, state=ok_state)
+        assert torch.equal(ok_model.a, src_model.a)
+        assert torch.equal(ok_model.b, src_model.b)
+        assert ok_state.global_step == self.state.global_step
+
+        # 2. Swapped same-shape parameters across groups reject fail-fast before mutating model/optimizer/state.
+        for mode in ("resume", "fork"):
+            bad_dir = tmp_path / f"swapped_{mode}"
+            bad_manager = CheckpointManager(save_dir=str(bad_dir))
+            bad_model = SymmetricModel(-3.0, -4.0)
+            bad_opt = optim.AdamW(
+                [
+                    {"params": [bad_model.b], "weight_decay": 0.01},
+                    {"params": [bad_model.a], "weight_decay": 0.0},
+                ],
+                lr=0.01,
+            )
+            bad_state = RunningState(epoch=1, global_step=7)
+            a_before, b_before = bad_model.a.detach().clone(), bad_model.b.detach().clone()
+            with pytest.raises(ValueError, match="parameter-group layout mismatch"):
+                bad_manager.load(
+                    ckp_path,
+                    self.device,
+                    bad_model,
+                    self.task,
+                    bad_opt,
+                    state=bad_state,
+                    resume_mode=mode,
+                )
+            assert torch.equal(bad_model.a, a_before)
+            assert torch.equal(bad_model.b, b_before)
+            assert bad_opt.state_dict()["state"] == {}
+            assert bad_state.epoch == 1 and bad_state.global_step == 7
+
+        # 3. Corrupted hash rejects fail-fast before mutating model.
+        for bad_hash in ("", None, 123):
+            corrupt_path = tmp_path / f"corrupt_{bad_hash!r}.pt"
+            corrupt = dict(saved_payload)
+            corrupt["optimizer_param_group_names_hash"] = bad_hash
+            torch.save(corrupt, corrupt_path)
+            c_model = SymmetricModel(-5.0, -6.0)
+            c_opt = optim.AdamW([{"params": [c_model.a]}, {"params": [c_model.b]}], lr=0.01)
+            a_before = c_model.a.detach().clone()
+            with pytest.raises(ValueError, match="optimizer_param_group_names_hash"):
+                manager.load(str(corrupt_path), self.device, c_model, self.task, c_opt)
+            assert torch.equal(c_model.a, a_before)
+
+        # 4. Legacy v1.5.4-style checkpoint without optimizer_param_group_names_hash restores cleanly (L0).
+        legacy_path = tmp_path / "legacy_v154.pt"
+        legacy = dict(saved_payload)
+        legacy.pop("optimizer_param_group_names_hash")
+        torch.save(legacy, legacy_path)
+        leg_model = SymmetricModel(-7.0, -8.0)
+        leg_opt = optim.AdamW(
+            [
+                {"params": [leg_model.a], "weight_decay": 0.01},
+                {"params": [leg_model.b], "weight_decay": 0.0},
+            ],
+            lr=0.01,
+        )
+        manager.load(str(legacy_path), self.device, leg_model, self.task, leg_opt)
+        assert torch.equal(leg_model.a, src_model.a)
+
+        # 5. External-parameter optimizer: saving omits hash and reloads cleanly; loading hashed ckp rejects.
+        ext_param = torch.nn.Parameter(torch.ones(2))
+        ext_model = SymmetricModel(1.0, 2.0)
+        ext_opt = optim.AdamW([{"params": [ext_model.a, ext_model.b, ext_param]}], lr=0.01)
+        ext_ckp = CheckpointManager(save_dir=str(tmp_path / "ext")).save(
+            self.state, ext_model, self.task, ext_opt, is_best=False
+        )
+        assert "optimizer_param_group_names_hash" not in torch.load(ext_ckp, map_location="cpu", weights_only=True)
+        CheckpointManager(save_dir=str(tmp_path / "ext")).load(ext_ckp, self.device, ext_model, self.task, ext_opt)
+
+        ext_mismatch_model = SymmetricModel(-9.0, -10.0)
+        ext_mismatch_opt = optim.AdamW(
+            [{"params": [ext_mismatch_model.a]}, {"params": [ext_mismatch_model.b, ext_param]}], lr=0.01
+        )
+        a_before = ext_mismatch_model.a.detach().clone()
+        with pytest.raises(ValueError, match="parameters not belonging to model"):
+            manager.load(ckp_path, self.device, ext_mismatch_model, self.task, ext_mismatch_opt)
+        assert torch.equal(ext_mismatch_model.a, a_before)
+
+    def test_standard_checkpoint_detects_single_group_reordering(self, tmp_path):
+        class SymmetricModel(torch.nn.Module):
+            def __init__(self, fill_a: float, fill_b: float):
+                super().__init__()
+                self.a = torch.nn.Parameter(torch.full((4,), fill_a))
+                self.b = torch.nn.Parameter(torch.full((4,), fill_b))
+
+        manager = CheckpointManager(save_dir=str(tmp_path))
+        src_model = SymmetricModel(2.0, 5.0)
+        src_opt = optim.AdamW([{"params": [src_model.a, src_model.b]}], lr=0.01)
+        (src_model.a.sum() + src_model.b.sum()).backward()
+        src_opt.step()
+        ckp_path = manager.save(self.state, src_model, self.task, src_opt, is_best=False)
+
+        reordered_model = SymmetricModel(-1.0, -2.0)
+        reordered_opt = optim.AdamW([{"params": [reordered_model.b, reordered_model.a]}], lr=0.01)
+        a_before = reordered_model.a.detach().clone()
+        with pytest.raises(ValueError, match="parameter-group layout mismatch"):
+            manager.load(ckp_path, self.device, reordered_model, self.task, reordered_opt)
+        assert torch.equal(reordered_model.a, a_before)
+
+    def test_standard_checkpoint_save_skips_hash_for_spec_mock_optimizer(self, tmp_path):
+        from unittest.mock import MagicMock, Mock
+
+        for mock_cls in (Mock, MagicMock):
+            mock_opt = mock_cls(spec=optim.Optimizer)
+            mock_opt.state_dict.return_value = {"state": {}, "param_groups": []}
+            manager = CheckpointManager(save_dir=str(tmp_path / mock_cls.__name__))
+            ckp_path = manager.save(self.state, self.model, self.task, mock_opt, is_best=False)
+            payload = torch.load(ckp_path, map_location="cpu", weights_only=True)
+            assert "optimizer_param_group_names_hash" not in payload

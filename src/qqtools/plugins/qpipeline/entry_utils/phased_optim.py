@@ -15,7 +15,7 @@ from torch import Tensor, nn, optim
 
 from ._curve_expr import EXPR_CANONICAL_MAX, compile_cached_expr, eval_expr_factor, parse_and_canonicalize_expr
 from ._curve_expr import check_non_negative_finite as _float
-from .no_decay import build_param_groups
+from .no_decay import build_param_groups, hash_param_group_names
 
 OptimizerName = Literal["adamw", "adam", "sgd"]
 CurveName = Literal["constant", "linear", "cosine", "one_minus_sqrt", "expr"]
@@ -319,7 +319,7 @@ class ParamGroupLayout:
         raw = build_param_groups(logical_model, {"weight_decay": 0.0}, force_split_no_decay=True)
         groups = tuple(tuple(group["params"]) for group in raw)
         group_names = tuple(tuple(names[id(p)] for p in group) for group in groups)
-        digest = hashlib.sha256(json.dumps(group_names, separators=(",", ":")).encode()).hexdigest()
+        digest = hash_param_group_names(group_names)
         return cls(groups, group_names, (0,), (1,) if len(groups) == 2 else (), digest)
 
 

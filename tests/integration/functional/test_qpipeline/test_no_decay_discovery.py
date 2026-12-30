@@ -411,3 +411,116 @@ def test_force_split_at_zero_weight_decay(factory, counts):
 def test_force_split_without_trainable_parameters():
     groups = build_param_groups(NormWithNoDecay(4).requires_grad_(False), {}, force_split_no_decay=True)
     assert groups == [{"params": []}]
+
+
+@pytest.mark.parametrize("model_cls", [PlainModel, ModelWithNoDecayNorm])
+def test_adamw_omitted_weight_decay_defaults_to_zero(monkeypatch, model_cls):
+    import qqtools as qt
+    from qqtools.plugins.qpipeline.entry_utils.optimizer import prepare_optimizer
+
+    monkeypatch.setattr(qt.qdist, "get_rank", lambda: 0)
+    args = qt.qDict(
+        {
+            "optim": {
+                "optimizer": "AdamW",
+                "optimizer_params": {"lr": 0.01},
+            }
+        }
+    )
+    model = model_cls()
+    optimizer = prepare_optimizer(args, model)
+
+    assert len(optimizer.param_groups) == 1
+    assert optimizer.defaults["weight_decay"] == 0.0
+    assert optimizer.param_groups[0]["weight_decay"] == 0.0
+
+    # Zero-gradient step must leave non-zero parameters untouched (PyTorch AdamW default 0.01 would decay them).
+    before = [p.detach().clone() for p in model.parameters()]
+    for p in model.parameters():
+        p.grad = torch.zeros_like(p)
+    optimizer.step()
+    for prev, curr in zip(before, model.parameters(), strict=True):
+        assert torch.equal(prev, curr)
+
+
+def test_prepare_optimizer_unwraps_compiled_model_and_matches_phased_hash(monkeypatch):
+    import qqtools as qt
+    from qqtools.plugins.qpipeline.entry_utils.no_decay import compute_optimizer_param_group_names_hash
+    from qqtools.plugins.qpipeline.entry_utils.optimizer import prepare_optimizer
+    from qqtools.plugins.qpipeline.entry_utils.phased_optim import ParamGroupLayout
+
+    monkeypatch.setattr(qt.qdist, "get_rank", lambda: 0)
+    logical_model = ModelWithNoDecayNorm()
+    compiled_model = torch.compile(logical_model, backend="eager")
+    args = qt.qDict(
+        {
+            "optim": {
+                "optimizer": "adamw",
+                "optimizer_params": {"lr": 0.001, "weight_decay": 0.01},
+            }
+        }
+    )
+
+    optimizer = prepare_optimizer(args, compiled_model)
+    assert len(optimizer.param_groups) == 2
+    assert [g["weight_decay"] for g in optimizer.param_groups] == [0.01, 0.0]
+
+    compiled_hash = compute_optimizer_param_group_names_hash(compiled_model, optimizer)
+    logical_hash = compute_optimizer_param_group_names_hash(logical_model, optimizer)
+    phased_hash = ParamGroupLayout.from_model(logical_model, optim_model=compiled_model).param_group_names_hash
+    assert compiled_hash == logical_hash == phased_hash
+
+
+def test_compute_optimizer_param_group_names_hash_edge_cases():
+    from qqtools.plugins.qpipeline.entry_utils.no_decay import compute_optimizer_param_group_names_hash
+
+    class TiedModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.a = nn.Parameter(torch.ones(4))
+            self.b = self.a
+            self.c = nn.Parameter(torch.ones(4))
+
+    model = TiedModel()
+    opt_ab = torch.optim.AdamW([{"params": [model.a]}, {"params": [model.c]}], lr=1e-3)
+    opt_ba = torch.optim.AdamW([{"params": [model.c]}, {"params": [model.a]}], lr=1e-3)
+    h1 = compute_optimizer_param_group_names_hash(model, opt_ab)
+    h2 = compute_optimizer_param_group_names_hash(model, opt_ba)
+    assert isinstance(h1, str) and len(h1) == 64
+    assert h1 != h2
+
+    # External parameter not belonging to model -> None
+    external = nn.Parameter(torch.ones(2))
+    opt_ext = torch.optim.AdamW([{"params": [model.a, external]}], lr=1e-3)
+    assert compute_optimizer_param_group_names_hash(model, opt_ext) is None
+    assert compute_optimizer_param_group_names_hash(object(), opt_ab) is None
+    assert compute_optimizer_param_group_names_hash(model, object()) is None
+
+    # Spec'd unittest mocks spoof isinstance() but must safely return None.
+    from unittest.mock import MagicMock, Mock
+
+    for mock_opt in (Mock(spec=torch.optim.Optimizer), MagicMock(spec=torch.optim.Optimizer)):
+        assert compute_optimizer_param_group_names_hash(model, mock_opt) is None
+    for mock_mod in (Mock(spec=nn.Module), MagicMock(spec=nn.Module)):
+        assert compute_optimizer_param_group_names_hash(mock_mod, opt_ab) is None
+
+
+def test_prepare_optimizer_sgd_accepts_common_schema_keys(monkeypatch):
+    import qqtools as qt
+    from qqtools.plugins.qpipeline.entry_utils.optimizer import prepare_optimizer
+
+    monkeypatch.setattr(qt.qdist, "get_rank", lambda: 0)
+    args = qt.qDict(
+        {
+            "optim": {
+                "optimizer": "sgd",
+                "optimizer_params": {"lr": 0.01, "eps": 1e-8},
+            }
+        }
+    )
+    model = PlainModel()
+    optimizer = prepare_optimizer(args, model)
+    assert isinstance(optimizer, torch.optim.SGD)
+    assert optimizer.defaults["weight_decay"] == 0.0
+    assert optimizer.param_groups[0]["weight_decay"] == 0.0
+    assert optimizer.param_groups[0]["lr"] == 0.01
