@@ -594,55 +594,65 @@ def test_lr_scheduler_pt_supports_expr():
     }
 
 
-def _validate_safe_expr_schema(payload: dict, branch: dict) -> bool:
-    """Deterministic Draft-07 subset evaluator for the qSafeExprLR branch."""
+def _validate_draft7_subset(value, schema: dict) -> bool:
+    """Single deterministic Draft-07 subset evaluator used when optional jsonschema is absent."""
+    import math
     import re
 
-    def _matches(value, subschema: dict) -> bool:
-        expected_type = subschema.get("type")
-        if expected_type == "integer":
-            if type(value) is not int:
-                return False
-            if "minimum" in subschema and value < subschema["minimum"]:
-                return False
-        elif expected_type == "string":
-            if not isinstance(value, str):
-                return False
-            if "minLength" in subschema and len(value) < subschema["minLength"]:
-                return False
-            if "maxLength" in subschema and len(value) > subschema["maxLength"]:
-                return False
-            if "pattern" in subschema and re.search(subschema["pattern"], value) is None:
-                return False
-            if "enum" in subschema and value not in subschema["enum"]:
-                return False
-        if "const" in subschema and value != subschema["const"]:
+    expected_type = schema.get("type")
+    if expected_type == "object" and not isinstance(value, dict):
+        return False
+    if expected_type == "integer":
+        is_int = type(value) is int or (isinstance(value, float) and math.isfinite(value) and value.is_integer())
+        if not is_int:
             return False
-        if "oneOf" in subschema:
-            return sum(_matches(value, option) for option in subschema["oneOf"]) == 1
-        return True
+    elif expected_type == "number" and (isinstance(value, bool) or not isinstance(value, (int, float))):
+        return False
+    elif expected_type == "string" and not isinstance(value, str):
+        return False
+    elif expected_type == "array" and not isinstance(value, list):
+        return False
+    elif expected_type == "boolean" and not isinstance(value, bool):
+        return False
 
-    if not isinstance(payload, dict):
+    if "const" in schema and value != schema["const"]:
         return False
-    if any(key not in payload for key in branch["required"]):
+    if "enum" in schema and value not in schema["enum"]:
         return False
-    if branch.get("additionalProperties") is False and set(payload) - set(branch["properties"]):
+    is_num = not isinstance(value, bool) and isinstance(value, (int, float))
+    if "minimum" in schema and (not is_num or value < schema["minimum"]):
         return False
-    for key, value in payload.items():
-        if not _matches(value, branch["properties"][key]):
+    if "exclusiveMinimum" in schema and (not is_num or value <= schema["exclusiveMinimum"]):
+        return False
+    if "maximum" in schema and (not is_num or value > schema["maximum"]):
+        return False
+    if "minLength" in schema and (not isinstance(value, str) or len(value) < schema["minLength"]):
+        return False
+    if "maxLength" in schema and (not isinstance(value, str) or len(value) > schema["maxLength"]):
+        return False
+    if "pattern" in schema and (not isinstance(value, str) or re.search(schema["pattern"], value) is None):
+        return False
+    if "minItems" in schema and (not isinstance(value, list) or len(value) < schema["minItems"]):
+        return False
+    if "items" in schema and isinstance(value, list):
+        if not all(_validate_draft7_subset(item, schema["items"]) for item in value):
             return False
-    if_schema = branch.get("if")
-    if if_schema is not None:
-        if_req = if_schema.get("required", [])
-        if_match = all(k in payload for k in if_req) and all(
-            _matches(payload[k], prop_schema)
-            for k, prop_schema in if_schema.get("properties", {}).items()
-            if k in payload
-        )
-        if if_match:
-            for k, prop_schema in branch.get("then", {}).get("properties", {}).items():
-                if k in payload and not _matches(payload[k], prop_schema):
-                    return False
+    if isinstance(value, dict):
+        if any(key not in value for key in schema.get("required", ())):
+            return False
+        props = schema.get("properties", {})
+        if schema.get("additionalProperties") is False and set(value) - set(props):
+            return False
+        for k, v in value.items():
+            if k in props and not _validate_draft7_subset(v, props[k]):
+                return False
+    if "oneOf" in schema and sum(_validate_draft7_subset(value, sub) for sub in schema["oneOf"]) != 1:
+        return False
+    if "anyOf" in schema and not any(_validate_draft7_subset(value, sub) for sub in schema["anyOf"]):
+        return False
+    if "if" in schema and _validate_draft7_subset(value, schema["if"]):
+        if "then" in schema and not _validate_draft7_subset(value, schema["then"]):
+            return False
     return True
 
 
@@ -703,9 +713,9 @@ def test_scheduler_json_supports_safe_expr_lr():
     ]
 
     for payload in valid_payloads:
-        assert _validate_safe_expr_schema(payload, expr_branch) is True, payload
+        assert _validate_draft7_subset(payload, expr_branch) is True, payload
     for payload in invalid_payloads:
-        assert _validate_safe_expr_schema(payload, expr_branch) is False, payload
+        assert _validate_draft7_subset(payload, expr_branch) is False, payload
 
     try:
         import jsonschema
@@ -717,3 +727,123 @@ def test_scheduler_json_supports_safe_expr_lr():
         assert validator.is_valid(payload), (payload, list(validator.iter_errors(payload)))
     for payload in invalid_payloads:
         assert not validator.is_valid(payload), payload
+
+
+def test_scheduler_and_warmup_schemas_align_with_runtime_defaults():
+    definitions = Path(__file__).resolve().parents[4] / "src/qqtools/plugins/qConfigGen/schemas/definitions"
+    sched_schema = json.loads((definitions / "scheduler.json").read_text())
+    warmup_schema = json.loads((definitions / "warmup.json").read_text())
+
+    # Plateau schema default min_lr aligns with runtime 0
+    plateau_branch = next(b for b in sched_schema["oneOf"] if "patience" in b.get("properties", {}))
+    assert plateau_branch["properties"]["min_lr"]["default"] == 0
+
+    # Valid scheduler payloads: omitted gamma, explicit step_on
+    valid_scheds = [
+        {"step_size": 30},
+        {"step_size": 30, "step_on": "optimizer_step"},
+        {"step_size": 30, "gamma": 0.5, "step_on": "valid_end"},
+        {"milestones": [10, 20]},
+        {"milestones": [10, 20], "step_on": "valid_end"},
+        {"T_max": 100, "step_on": "optimizer_step"},
+        {"mode": "min", "factor": 0.1, "patience": 5, "step_on": "valid_end"},
+        {"lr_lambda": "lambda e: 0.9 ** e", "step_on": "optimizer_step"},
+    ]
+    for payload in valid_scheds:
+        assert _validate_draft7_subset(payload, sched_schema) is True, payload
+
+    invalid_scheds = [
+        {"mode": "min", "factor": 0.1, "patience": 5, "step_on": "optimizer_step"},
+        {"step_size": 30, "step_on": "batch_end"},
+    ]
+    for payload in invalid_scheds:
+        assert _validate_draft7_subset(payload, sched_schema) is False, payload
+
+    # Warmup schema: epoch-suffix warmup_steps and conditional active warmup_factor > 0
+    valid_warmups = [
+        {},
+        {"warmup_steps": 0, "warmup_factor": 0.0},
+        {"warmup_steps": 0, "warmup_epochs": 0, "warmup_factor": 0.0},
+        {"warmup_steps": 10, "warmup_factor": 0.1},
+        {"warmup_steps": "2epoch", "warmup_factor": 0.1},
+        {"warmup_steps": "0.5epoch", "warmup_factor": 1.0},
+        {"warmup_epochs": 2, "warmup_factor": 0.2},
+        {"warmup_epochs": 1.0, "warmup_factor": 0.2},
+        {"warmup_steps": 0, "warmup_epochs": 2, "warmup_factor": 0.2},
+        {"warmup_steps": 5},
+    ]
+    for payload in valid_warmups:
+        assert _validate_draft7_subset(payload, warmup_schema) is True, payload
+
+    invalid_warmups = [
+        {"warmup_steps": 10, "warmup_factor": 0.0},
+        {"warmup_steps": "2epoch", "warmup_factor": 0.0},
+        {"warmup_epochs": 2, "warmup_factor": 0.0},
+        {"warmup_steps": 0, "warmup_epochs": 2, "warmup_factor": 0.0},
+        {"warmup_steps": "0epoch", "warmup_factor": 0.1},
+        {"warmup_steps": "2EPOCH", "warmup_factor": 0.1},
+        {"warmup_steps": 0, "warmup_factor": -0.1},
+        {"warmup_steps": 0, "warmup_factor": 1.1},
+    ]
+    for payload in invalid_warmups:
+        assert _validate_draft7_subset(payload, warmup_schema) is False, payload
+
+    try:
+        import jsonschema
+    except ImportError:
+        return
+
+    sched_validator = jsonschema.Draft7Validator(sched_schema)
+    warmup_validator = jsonschema.Draft7Validator(warmup_schema)
+    for payload in valid_scheds:
+        assert sched_validator.is_valid(payload), (payload, list(sched_validator.iter_errors(payload)))
+    for payload in invalid_scheds:
+        assert not sched_validator.is_valid(payload), payload
+    for payload in valid_warmups:
+        assert warmup_validator.is_valid(payload), (payload, list(warmup_validator.iter_errors(payload)))
+    for payload in invalid_warmups:
+        assert not warmup_validator.is_valid(payload), payload
+
+
+def test_lr_scheduler_pt_validates_warmup_factor_bounds():
+    from qqtools.plugins.qConfigGen.pts.lrSchedulerPt import prompt_lr_scheduler_params
+
+    # Active warmup rejects 0, negative, >1, nan, inf and accepts 0.2
+    with (
+        mock.patch(
+            "qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt",
+            side_effect=[
+                "yes",
+                "step",
+                "",
+                "",
+                "",
+                "yes",
+                "5",
+                "0",
+                "-0.1",
+                "1.5",
+                "nan",
+                "inf",
+                "0.2",
+            ],
+        ),
+        mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.print_formatted_text") as mock_print,
+    ):
+        res = prompt_lr_scheduler_params()
+
+    assert res["warmup_params"] == {"warmup_steps": 5, "warmup_factor": 0.2}
+    printed = " ".join(" ".join(str(a) for a in call.args) for call in mock_print.call_args_list)
+    assert "(0, 1]" in printed
+
+    # Inactive warmup allows 0.0
+    with (
+        mock.patch(
+            "qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt",
+            side_effect=["yes", "step", "", "", "", "yes", "0", "0", "0.0"],
+        ),
+        mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.print_formatted_text"),
+    ):
+        res_inactive = prompt_lr_scheduler_params()
+
+    assert res_inactive["warmup_params"] == {"warmup_steps": 0, "warmup_epochs": 0, "warmup_factor": 0.0}

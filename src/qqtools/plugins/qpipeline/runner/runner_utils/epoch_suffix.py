@@ -12,7 +12,22 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import torch
 import torch.distributed as dist
 
-__all__ = ["EpochSuffixResolver", "standardize_epoch_suffixes"]
+from ...entry_utils.scheduler import resolve_scheduler_step_on
+
+__all__ = ["EpochSuffixResolver", "compute_steps_per_epoch", "is_epoch_suffix", "standardize_epoch_suffixes"]
+
+
+def compute_steps_per_epoch(train_loader_length: int, accum_grad: Optional[int] = None) -> int:
+    """Compute optimizer update steps per epoch from loader length and gradient accumulation."""
+    effective_accum_grad = accum_grad if accum_grad and accum_grad >= 1 else 1
+    return ceil(train_loader_length / effective_accum_grad)
+
+
+def is_epoch_suffix(value: Any) -> bool:
+    """Return True if value matches valid lowercase epoch-suffix syntax (e.g. '2epoch', '0.5epoch')."""
+    coeff = _parse_epoch_suffix(value)
+    return coeff is not None and coeff > 0
+
 
 _EPOCH_PATTERN = re.compile(r"^(\d+(?:\.\d+)?)epoch$")
 
@@ -85,7 +100,7 @@ class EpochSuffixResolver:
         self.effective_accum_grad = accum_grad if accum_grad and accum_grad >= 1 else 1
         self.distributed = distributed
 
-        self.steps_per_epoch = ceil(train_loader_length / self.effective_accum_grad)
+        self.steps_per_epoch = compute_steps_per_epoch(train_loader_length, self.effective_accum_grad)
 
         self._resolved: Dict[str, Tuple[str, int]] = {}
         self._warmup_resolved = False
@@ -98,9 +113,7 @@ class EpochSuffixResolver:
     def _resolve_effective_step_on(step_on: Optional[str], scheduler_name: Optional[str]) -> str:
         if step_on is not None:
             return step_on
-        if scheduler_name and scheduler_name.lower() == "plateau":
-            return "valid_end"
-        return "optimizer_step"
+        return resolve_scheduler_step_on(scheduler_name or "", None)
 
     def resolve(self, args: Any, runner_fields: Any) -> "ResolveResult":
         """Parse all epoch-suffix fields in args, rewrite to integers, return result."""

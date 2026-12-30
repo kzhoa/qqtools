@@ -36,7 +36,7 @@ class SchedulerParamsConfig:
     factor: float = 0.1
     patience: int = 10
     threshold: float = 1e-4
-    min_lr: float = 1e-6
+    min_lr: float = 0.0
     target: Optional[str] = None
 
     # Lambda LR
@@ -53,7 +53,7 @@ class SchedulerParamsConfig:
 class WarmupParamsConfig:
     """Warmup parameters."""
 
-    warmup_steps: int = 0
+    warmup_steps: Union[int, str] = 0
     warmup_epochs: int = 0
     warmup_factor: float = 0.1
 

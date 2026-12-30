@@ -14,6 +14,7 @@ from qqtools.utils.atomic_file import atomic_output_file
 
 from ...entry_utils.phased_optim import OptimPhaseController, OptimPhasePlan
 from ...entry_utils.qema import qEMA
+from ...entry_utils.scheduler import qSafeExprLR, qWarmupScheduler
 from ...task.qtask import qTaskBase
 from ..hooks import RunnerBoundaryContext, RunnerHooks, ValidationHookContext
 from .common import _is_periodic_trigger
@@ -72,6 +73,19 @@ def _preflight_state_dict(module, state_dict, label):
 def _validate_resume_mode(mode: str) -> None:
     if type(mode) is not str or mode not in ("resume", "fork"):
         raise ValueError("runner.resume_mode must be 'resume' or 'fork'")
+
+
+def _extract_fork_cursor(checkpoint: Mapping[str, Any]) -> dict[str, int]:
+    progress = checkpoint.get("state")
+    if not isinstance(progress, Mapping):
+        raise ValueError("Fork requires checkpoint state")
+    cursor: dict[str, int] = {}
+    for key in ("epoch", "global_step", "batch_idx_in_epoch"):
+        value = progress.get(key)
+        if type(value) is not int or value < 0:
+            raise ValueError(f"Checkpoint state.{key} must be a non-negative integer")
+        cursor[key] = value
+    return cursor
 
 
 @dataclass(frozen=True)
@@ -232,6 +246,8 @@ class CheckpointManager:
         if checkpoint_path is None:
             raise FileNotFoundError("Checkpoint file not found: None")
         checkpoint = self.read_checkpoint(checkpoint_path, map_location=device)
+        if not isinstance(checkpoint, Mapping):
+            raise ValueError("Checkpoint payload must be a mapping.")
         if "optim_phase_state" in checkpoint:
             raise ValueError("Cannot restore a phased optimization checkpoint in standard mode.")
 
@@ -245,10 +261,18 @@ class CheckpointManager:
                 "or use 'init_file' to start a new EMA run from its model weights."
             )
 
+        for required_key in ("model_state_dict", "optimizer_state_dict", "scheduler_state_dict"):
+            if required_key not in checkpoint:
+                raise ValueError(f"Checkpoint '{checkpoint_path}' is missing required key: {required_key!r}")
+
         if resume_mode == "fork":
             for component, key in ((optimizer, "optimizer_state_dict"), (scheduler, "scheduler_state_dict")):
                 if component is not None and checkpoint.get(key) is None:
                     raise ValueError(f"Fork requires {key}")
+            _extract_fork_cursor(checkpoint)
+
+        if checkpoint["scheduler_state_dict"] is not None and isinstance(scheduler, (qWarmupScheduler, qSafeExprLR)):
+            scheduler._validate_state_dict(checkpoint["scheduler_state_dict"])
 
         # Load model state
         model.load_state_dict(checkpoint["model_state_dict"])
@@ -300,15 +324,7 @@ class CheckpointManager:
             ema_model.load_state_dict(checkpoint["ema_state_dict"])
 
         if resume_mode == "fork":
-            progress = checkpoint.get("state")
-            if not isinstance(progress, Mapping):
-                raise ValueError("Fork requires checkpoint state")
-            cursor = {}
-            for key in ("epoch", "global_step", "batch_idx_in_epoch"):
-                value = progress.get(key)
-                if type(value) is not int or value < 0:
-                    raise ValueError(f"Checkpoint state.{key} must be a non-negative integer")
-                cursor[key] = value
+            cursor = _extract_fork_cursor(checkpoint)
             if state is not None:
                 state.from_dict(vars(RunningState(**cursor)))
             self.latest_regular_ckp_file = None

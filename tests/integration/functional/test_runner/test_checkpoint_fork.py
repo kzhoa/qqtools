@@ -246,7 +246,7 @@ def test_dsl_epoch_suffix_and_warning(tmp_path):
     with patch("qqtools.plugins.qpipeline.runner.runner.verify_ddp_startup_agreement") as agreement:
         _run(tmp_path, args, 6)
     descriptor = agreement.call_args.args[0]
-    assert len(descriptor) == 18 and descriptor[8] is True
+    assert len(descriptor) == 19 and descriptor[8] is True and descriptor[-1] is None
     assert (
         "Phased optimization ignores root optim.scheduler_params and optim.warmup_params."
         in (tmp_path / "debug.log").read_text()

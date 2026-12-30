@@ -46,6 +46,7 @@ from .runner_utils.metrics_jsonl import MetricsJsonlLogger, MetricsJsonlObserver
 from .runner_utils.optim_setup import (
     OptimSetup,
     StandardOptimRuntime,
+    build_standard_restore_scheduler_descriptor,
     build_validation_scheduler_step,
     leftover_root_warning,
     validate_checkpoint_restore,
@@ -268,11 +269,12 @@ def _prepare_training_session(
 ) -> StandardOptimRuntime | OptimPhaseController:
     runtime: StandardOptimRuntime | OptimPhaseController
     saved_digest = None
+    standard_scheduler_descriptor = None
     resume_mode = checkpoint_policy.resume_mode
     fork = resume_mode == "fork"
 
     def restore_training_progress() -> None:
-        nonlocal runtime, saved_digest
+        nonlocal runtime, saved_digest, standard_scheduler_descriptor
         total_batches = len(task.train_loader)
         if total_batches <= 0:
             raise ValueError(f"Training requires a non-empty train_loader; len(train_loader)={total_batches}.")
@@ -351,6 +353,8 @@ def _prepare_training_session(
                 logger.info(f"Loaded checkpoint from {path}")
         if plan is None:
             runtime = StandardOptimRuntime(optimizer, scheduler)
+            if config.distributed and optim_setup.restore_requested:
+                standard_scheduler_descriptor = build_standard_restore_scheduler_descriptor(scheduler)
 
     dispatch_protected_boundary(
         restore_training_progress,
@@ -360,7 +364,13 @@ def _prepare_training_session(
     )
 
     if config.distributed and optim_setup.plan is None and optim_setup.restore_requested:
-        verify_ddp_standard_restore_agreement(resume_mode, state, best_model_tracker.state_dict(), config.distributed)
+        verify_ddp_standard_restore_agreement(
+            resume_mode,
+            state,
+            best_model_tracker.state_dict(),
+            config.distributed,
+            standard_scheduler_descriptor,
+        )
     elif config.distributed and isinstance(runtime, OptimPhaseController):
         verify_ddp_restore_agreement(
             optim_setup, state, runtime, saved_digest, config.distributed, best_model_tracker.state_dict(), resume_mode

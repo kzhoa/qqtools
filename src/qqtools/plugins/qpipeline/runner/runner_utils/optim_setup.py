@@ -12,15 +12,20 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
-from qqtools.torch.nn import DoNothing
-
 from ...entry_utils.optimizer import prepare_optimizer
 from ...entry_utils.phased_optim import OptimPhaseController, OptimPhasePlan, ParamGroupLayout, compile_optim_phase_plan
-from ...entry_utils.scheduler import SCHEDULER_STEP_ON_VALID_END, prepare_scheduler, qWarmupScheduler
+from ...entry_utils.scheduler import (
+    SCHEDULER_STEP_ON_VALID_END,
+    NullOptimizer,
+    _normalize_warmup_count,
+    is_disabled_scheduler_name,
+    prepare_scheduler,
+    qWarmupScheduler,
+)
 from ...qlogger import qLogger
 from ...task.qtask import qTaskBase
 from ..contracts import TaskValidationContext
-from .epoch_suffix import standardize_epoch_suffixes
+from .epoch_suffix import compute_steps_per_epoch, is_epoch_suffix, standardize_epoch_suffixes
 from .types import RunConfig, RunMode, RunningState
 
 
@@ -63,6 +68,45 @@ def unwrap_logical_model(model: nn.Module) -> nn.Module:
 
 def _field(obj: Any, key: str) -> Any:
     return obj.get(key) if isinstance(obj, Mapping) else getattr(obj, key, None)
+
+
+def _is_legacy_null_scheduler(scheduler: Any) -> bool:
+    return (
+        isinstance(scheduler, qWarmupScheduler)
+        and isinstance(scheduler.optimizer, NullOptimizer)
+        and scheduler.main_scheduler is None
+        and scheduler.warmup_scheduler is None
+        and scheduler.warmup_steps <= 0
+    )
+
+
+def _validate_scheduler_optimizer_binding(scheduler: Any, optimizer: torch.optim.Optimizer, label: str) -> None:
+    if getattr(scheduler, "optimizer", None) is not optimizer:
+        raise ValueError(f"{label} must be bound to the provided optimizer.")
+    if isinstance(scheduler, qWarmupScheduler):
+        if scheduler.warmup_scheduler is not None:
+            _validate_scheduler_optimizer_binding(scheduler.warmup_scheduler, optimizer, f"{label}.warmup_scheduler")
+        if scheduler.main_scheduler is not None:
+            _validate_scheduler_optimizer_binding(scheduler.main_scheduler, optimizer, f"{label}.main_scheduler")
+    children = getattr(scheduler, "_schedulers", None)
+    if isinstance(children, (list, tuple)):
+        for idx, child in enumerate(children):
+            _validate_scheduler_optimizer_binding(child, optimizer, f"{label}._schedulers[{idx}]")
+
+
+def build_standard_restore_scheduler_descriptor(scheduler: qWarmupScheduler | None) -> tuple[Any, ...]:
+    return (
+        scheduler is not None,
+        None if scheduler is None or scheduler.main_scheduler is None else type(scheduler.main_scheduler).__name__,
+        None if scheduler is None else scheduler.warmup_steps,
+        None if scheduler is None else scheduler.current_step,
+        None if scheduler is None or scheduler.warmup_scheduler is None else scheduler.warmup_scheduler.last_epoch,
+        None
+        if scheduler is None or scheduler.main_scheduler is None
+        else getattr(scheduler.main_scheduler, "last_epoch", None),
+        None if scheduler is None else scheduler.step_on,
+        None if scheduler is None else tuple(float(lr) for lr in scheduler.get_lr()),
+    )
 
 
 def validate_checkpoint_restore(ckp_file: str | Path | None, save_dir: str | Path | None, resume_mode: str) -> None:
@@ -111,6 +155,7 @@ class OptimSetup:
     restore_requested: bool = False
     restore_effective: bool = False
     scheduler_target: str = "val_metric"
+    _legacy_warmup: tuple[int, int] | None = None
 
     @property
     def phased(self) -> bool:
@@ -128,19 +173,25 @@ class OptimSetup:
     ) -> tuple[int | None, int | None, list[str]]:
         optim = _field(self.args, "optim")
         scheduler = _field(optim, "scheduler")
+        self._legacy_warmup = None
         if _field(optim, "phases") is not None and isinstance(scheduler, str) and "->" in scheduler:
             raise ValueError("Combining optim.scheduler with -> and optim.phases is unsupported")
         if self.phased:
             if self.optimizer is not None or self.scheduler is not None:
                 raise ValueError("Phased optimization cannot use a pre-built optimizer or scheduler")
         else:
-            if self.scheduler is not None and self.optimizer is None:
-                raise ValueError(
-                    "Cannot pass scheduler without optimizer. A scheduler must be bound to the optimizer it was created with."
-                )
+            if self.scheduler is not None:
+                if self.optimizer is None:
+                    raise ValueError(
+                        "Cannot pass scheduler without optimizer. A scheduler must be bound to the optimizer it was created with."
+                    )
+                if not _is_legacy_null_scheduler(self.scheduler):
+                    _validate_scheduler_optimizer_binding(self.scheduler, self.optimizer, "Injected scheduler")
+            if self.scheduler is None and not is_disabled_scheduler_name(scheduler) and not isinstance(scheduler, str):
+                raise ValueError(f"Unsupported scheduler: {scheduler!r}.")
             self.resolved_args = copy.deepcopy(self.args)
             self.scheduler_target = _field(_field(optim, "scheduler_params"), "target") or "val_metric"
-        return standardize_epoch_suffixes(
+        resolved_eval, resolved_save, logs = standardize_epoch_suffixes(
             args=self.resolved_args,
             task=task,
             run_mode=run_mode,
@@ -149,6 +200,37 @@ class OptimSetup:
             accum_grad=accum_grad,
             distributed=False,
         )
+        if not self.phased and self.scheduler is None and not is_disabled_scheduler_name(scheduler):
+            warmup_params = _field(_field(self.resolved_args, "optim"), "warmup_params")
+            if warmup_params is not None:
+                raw_steps = _field(warmup_params, "warmup_steps")
+                raw_epochs = _field(warmup_params, "warmup_epochs")
+                if isinstance(raw_steps, str):
+                    if is_epoch_suffix(raw_steps):
+                        raise ValueError(
+                            f"warmup_params.warmup_steps={raw_steps!r} could not be resolved because "
+                            "len(task.train_loader) is unavailable or non-positive."
+                        )
+                    raise ValueError(
+                        f"Invalid warmup_params.warmup_steps={raw_steps!r}. Expected a non-negative integer "
+                        "or positive lowercase epoch-suffix string such as '2epoch'."
+                    )
+                steps_val = _normalize_warmup_count(0 if raw_steps is None else raw_steps, "warmup_steps")
+                epochs_val = _normalize_warmup_count(0 if raw_epochs is None else raw_epochs, "warmup_epochs")
+                if steps_val <= 0 and epochs_val > 0:
+                    try:
+                        train_loader_length = len(task.train_loader)
+                    except (AttributeError, TypeError):
+                        train_loader_length = None
+                    if (
+                        isinstance(train_loader_length, bool)
+                        or not isinstance(train_loader_length, int)
+                        or train_loader_length <= 0
+                    ):
+                        raise ValueError("warmup_epochs requires len(task.train_loader) to be a positive integer.")
+                    steps_per_epoch = compute_steps_per_epoch(train_loader_length, accum_grad)
+                    self._legacy_warmup = (steps_per_epoch, epochs_val * steps_per_epoch)
+        return resolved_eval, resolved_save, logs
 
     def commit_suffixes(self) -> None:
         if self.resolved_args is None:
@@ -186,12 +268,16 @@ class OptimSetup:
         self.restore_requested = restore_path is not None
         self.restore_effective = self.restore_requested
         phased = self.phased
-        length = len(task.train_loader) if phased or uses_epoch_suffix or inferred_steps else None
+        length = (
+            len(task.train_loader)
+            if phased or uses_epoch_suffix or inferred_steps or self._legacy_warmup is not None
+            else None
+        )
         accumulation = config.accum_grad or 1
         if phased:
             if length is None or length <= 0:
                 raise ValueError("Phased optimization requires a non-empty train_loader")
-            steps_per_epoch = math.ceil(length / accumulation)
+            steps_per_epoch = compute_steps_per_epoch(length, accumulation)
             limits = []
             if config.max_steps is not None:
                 limits.append(config.max_steps)
@@ -230,6 +316,7 @@ class OptimSetup:
             early_stop_enabled,
             self.plan.plan_digest if self.plan else None,
             self.groups.param_group_names_hash if self.groups else None,
+            self._legacy_warmup[1] if self._legacy_warmup is not None else None,
         )
 
     def build_standard(self, model: nn.Module, logger: qLogger) -> tuple[torch.optim.Optimizer, qWarmupScheduler]:
@@ -237,13 +324,19 @@ class OptimSetup:
         if optimizer is None:
             optimizer = prepare_optimizer(self.args, model, logger=logger)
         scheduler = self.scheduler
-        if isinstance(scheduler, qWarmupScheduler):
+        if _is_legacy_null_scheduler(scheduler):
+            scheduler = None
+        elif isinstance(scheduler, qWarmupScheduler):
             return optimizer, scheduler
-        if scheduler is None:
-            if _field(_field(self.args, "optim"), "scheduler"):
-                return optimizer, prepare_scheduler(self.args, optimizer)
+        elif scheduler is None:
+            scheduler_name = _field(_field(self.args, "optim"), "scheduler")
+            if not is_disabled_scheduler_name(scheduler_name):
+                return optimizer, prepare_scheduler(
+                    self.args,
+                    optimizer,
+                    batches_per_epoch=self._legacy_warmup[0] if self._legacy_warmup is not None else 0,
+                )
             logger.info("[Scheduler] Learning rate scheduler is disabled")
-            scheduler = DoNothing()
         return optimizer, qWarmupScheduler(
             optimizer=optimizer, warmup_steps=0, warmup_factor=1.0, main_scheduler=scheduler
         )
@@ -273,8 +366,21 @@ def verify_ddp_startup_agreement(
     _verify_agreement("startup_descriptor", descriptor, distributed)
 
 
-def verify_ddp_standard_restore_agreement(resume_mode, state, best_model_state, distributed) -> None:
-    progress = (resume_mode, state.epoch, state.global_step, state.batch_idx_in_epoch, best_model_state)
+def verify_ddp_standard_restore_agreement(
+    resume_mode,
+    state,
+    best_model_state,
+    distributed,
+    scheduler_descriptor: tuple[Any, ...] | None = None,
+) -> None:
+    progress = (
+        resume_mode,
+        state.epoch,
+        state.global_step,
+        state.batch_idx_in_epoch,
+        best_model_state,
+        scheduler_descriptor,
+    )
     _verify_agreement("standard_restore", progress, distributed)
 
 
@@ -314,20 +420,23 @@ def build_validation_scheduler_step(
     if isinstance(runtime, OptimPhaseController):
         return None
     effective_scheduler = runtime.scheduler
+    if effective_scheduler is None or effective_scheduler.step_on != SCHEDULER_STEP_ON_VALID_END:
+        return None
 
     def _step_validation_scheduler(context: TaskValidationContext) -> None:
-        if effective_scheduler is None or effective_scheduler.step_on != SCHEDULER_STEP_ON_VALID_END:
+        if effective_scheduler.is_plateau:
+            metric = context.evaluation.target_value(scheduler_target)
+            if metric is None:
+                logger.debug(
+                    "Plateau scheduler skipped: target=%r default=skip_metric_step epoch=%s step=%s.",
+                    scheduler_target,
+                    context.epoch,
+                    context.global_step,
+                )
+                return
+            effective_scheduler.step_main(metrics=metric)
             return
-        metric = context.evaluation.target_value(scheduler_target)
-        if metric is None:
-            logger.debug(
-                "Plateau scheduler skipped: target=%r default=skip_metric_step epoch=%s step=%s.",
-                scheduler_target,
-                context.epoch,
-                context.global_step,
-            )
-            return
-        effective_scheduler.step_main(metrics=metric)
+        effective_scheduler.step_main()
 
     return _step_validation_scheduler
 
@@ -369,7 +478,7 @@ def validate_phased_restore(
     if max_epochs is not None and plan_budget is not None:
         epoch, cursor = (epoch + 1, 0) if cursor == total_batches else (epoch, cursor)
         if epoch < max_epochs:
-            steps_per_epoch = math.ceil(total_batches / accum_grad)
+            steps_per_epoch = compute_steps_per_epoch(total_batches, accum_grad)
             remaining = math.ceil((total_batches - cursor) / accum_grad) + (max_epochs - epoch - 1) * steps_per_epoch
             projected = step + remaining
             if max_steps is not None:

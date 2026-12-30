@@ -259,7 +259,9 @@ def _trajectory(rank, root, phased, restore=None, phases=None):
         if isinstance(value, tuple) and len(value) == 2 and isinstance(value[0], tuple) and len(value[0]) == 11:
             assert "best_metric" in value[1]
             descriptors.append(value[0])
-        elif isinstance(value, tuple) and len(value) in (18, 11):
+        elif isinstance(value, tuple) and value and value[0] in ("phased", "standard"):
+            descriptors.append(value)
+        elif isinstance(value, tuple) and len(value) == 11:
             descriptors.append(value)
         return original_gather(output, value, *a, **kw)
 
@@ -270,8 +272,12 @@ def _trajectory(rank, root, phased, restore=None, phases=None):
     with patch.object(RunningAgent, "_training_loop", traced_loop), patch.object(dist, "all_gather_object", gather):
         result = _run(root, args, model, task, max_steps=4)
     assert result["final_step"] == 4
-    assert [len(d) for d in descriptors] == ([18, 11] if phased else [18])
+    assert len(descriptors) == (2 if phased else 1)
+    assert descriptors[0][0] == ("phased" if phased else "standard")
+    assert len(descriptors[0]) == 19
+    assert descriptors[0][-1] is None
     if phased:
+        assert len(descriptors[1]) == 11
         assert descriptors[1][0] == ("resume" if restore else "fresh")
         if restore:
             assert descriptors[1][3:7] == (0, 2, 2, 1)
@@ -419,6 +425,124 @@ def test_two_rank_one_minus_sqrt_expr_and_runtime_failure(tmp_path):
     try:
         while not processes.join(timeout=1):
             assert time.monotonic() < deadline, "Two-rank curve/expr DDP test exceeded its deadline"
+    finally:
+        for process in processes.processes:
+            if process.is_alive():
+                process.kill()
+            process.join(timeout=5)
+
+
+def _standard_warmup_and_restore_worker(rank, directory):
+    from qqtools.plugins.qpipeline.entry_utils.scheduler import get_cosine_annealing_lr, get_step_lr, qWarmupScheduler
+    from qqtools.plugins.qpipeline.runner.runner_utils.optim_setup import (
+        build_standard_restore_scheduler_descriptor,
+        verify_ddp_standard_restore_agreement,
+    )
+    from qqtools.plugins.qpipeline.runner.runner_utils.types import RunningState
+
+    root = Path(directory)
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{root / 'rendezvous_std'}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=40),
+    )
+    try:
+        # 1. Startup catches mismatched warmup_epochs loader lengths across ranks without hanging
+        from torch.utils.data import DataLoader, TensorDataset
+
+        torch.manual_seed(11 + rank)
+        model = DistributedDataParallel(nn.Linear(6, 1))
+        task = _Task(16)
+        n_batches = 4 if rank == 0 else 6
+        task.train_loader = DataLoader(
+            TensorDataset(torch.randn(n_batches * 2, 6), torch.randn(n_batches * 2, 1)),
+            batch_size=2,
+            shuffle=False,
+        )
+        assert len(task.train_loader) == n_batches
+        args = _args(rank, phased=False)
+        args.optim.scheduler = "cosine"
+        args.optim.scheduler_params = qt.qDict({"T_max": 10})
+        args.optim.warmup_params = qt.qDict({"warmup_epochs": 2, "warmup_factor": 0.5})
+        with pytest.raises(RuntimeError, match="startup_descriptor mismatch"):
+            _run(root / "warmup_len_mismatch", args, model, task, max_steps=4)
+
+        # 2. Standard restore agreement catches divergent scheduler type, warmup progress
+        #    (including current_step==1 with LinearLR.last_epoch 1 vs 0), step_on, and group LRs.
+        base_state = RunningState(epoch=1, global_step=1, batch_idx_in_epoch=1)
+        best_state = {"best_metric": 1.0}
+
+        def _make_sched(lr=0.01, kind="cosine", warmup_steps=2, step_on="optimizer_step"):
+            m = nn.Linear(4, 1)
+            opt = torch.optim.SGD(m.parameters(), lr=lr)
+            main = (
+                get_cosine_annealing_lr({"T_max": 10}, opt)
+                if kind == "cosine"
+                else get_step_lr({"step_size": 2, "gamma": 0.5}, opt)
+            )
+            return opt, qWarmupScheduler(
+                opt, warmup_steps=warmup_steps, warmup_factor=0.5, main_scheduler=main, step_on=step_on
+            )
+
+        # 2a. Scheduler type mismatch
+        _, s_type = _make_sched(kind="cosine" if rank == 0 else "step")
+        with pytest.raises(RuntimeError, match="standard_restore mismatch"):
+            verify_ddp_standard_restore_agreement(
+                "resume", base_state, best_state, True, build_standard_restore_scheduler_descriptor(s_type)
+            )
+
+        # 2b. Historical current_step==1 with LinearLR.last_epoch 1 (rank 0) vs 0 (rank 1), identical group LR
+        opt_w, s_w = _make_sched(warmup_steps=2)
+        if rank == 0:
+            opt_w.step()
+            s_w.step_after_optimizer_update()  # current_step=1, warmup.last_epoch=1, lr=0.0075
+        else:
+            s_w.current_step = 1  # current_step=1, warmup.last_epoch=0
+            opt_w.param_groups[0]["lr"] = 0.0075  # match rank 0 LR so ONLY warmup_last_epoch differs
+        desc_w = build_standard_restore_scheduler_descriptor(s_w)
+        assert desc_w[-1] == (0.0075,)
+        assert desc_w[3] == 1
+        assert desc_w[4] == (1 if rank == 0 else 0)
+        with pytest.raises(RuntimeError, match="standard_restore mismatch"):
+            verify_ddp_standard_restore_agreement("resume", base_state, best_state, True, desc_w)
+
+        # 2c. step_on mismatch
+        _, s_step_on = _make_sched(step_on="optimizer_step" if rank == 0 else "valid_end")
+        with pytest.raises(RuntimeError, match="standard_restore mismatch"):
+            verify_ddp_standard_restore_agreement(
+                "resume", base_state, best_state, True, build_standard_restore_scheduler_descriptor(s_step_on)
+            )
+
+        # 2d. Group LR mismatch
+        _, s_lr = _make_sched(lr=0.01 if rank == 0 else 0.02)
+        with pytest.raises(RuntimeError, match="standard_restore mismatch"):
+            verify_ddp_standard_restore_agreement(
+                "resume", base_state, best_state, True, build_standard_restore_scheduler_descriptor(s_lr)
+            )
+
+        # 2e. Main-scheduler last_epoch mismatch with identical group LR (e.g. valid_end StepLR 0 vs 1)
+        opt_m, s_m = _make_sched(lr=0.1, kind="step", warmup_steps=0, step_on="valid_end")
+        if rank == 1:
+            opt_m.step()
+            s_m.step_main()  # step_size=2 -> LR stays 0.1, last_epoch advances 0 -> 1
+        desc_m = build_standard_restore_scheduler_descriptor(s_m)
+        assert desc_m[-1] == (0.1,)
+        assert desc_m[5] == (0 if rank == 0 else 1)
+        with pytest.raises(RuntimeError, match="standard_restore mismatch"):
+            verify_ddp_standard_restore_agreement("resume", base_state, best_state, True, desc_m)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux CPU/Gloo integration")
+def test_two_rank_standard_warmup_epochs_and_restore_agreement(tmp_path):
+    processes = mp.spawn(_standard_warmup_and_restore_worker, args=(str(tmp_path),), nprocs=2, join=False)
+    deadline = time.monotonic() + 120
+    try:
+        while not processes.join(timeout=1):
+            assert time.monotonic() < deadline, "Two-rank standard scheduler DDP test exceeded its deadline"
     finally:
         for process in processes.processes:
             if process.is_alive():

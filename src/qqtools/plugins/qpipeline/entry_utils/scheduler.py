@@ -23,10 +23,84 @@ __all__ = [
     "WarmupConfig",
     "SchedulerConfig",
     "resolve_scheduler_step_on",
+    "is_disabled_scheduler_name",
 ]
+
+
+def is_disabled_scheduler_name(scheduler_name: object) -> bool:
+    """Return True only for the specified disabled scheduler values (None or '')."""
+    return scheduler_name is None or scheduler_name == ""
+
+
+def _normalize_warmup_count(value: object, name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return int(value)
+    raise ValueError(f"{name} must be an integer, got {value!r}")
+
+
+def _validate_nested_scheduler_state(state: object, path: str, scheduler: object = None) -> None:
+    if isinstance(scheduler, qSafeExprLR):
+        scheduler._validate_state_dict(state)
+        return
+    if not isinstance(state, dict):
+        raise ValueError(f"{path} must be a dict")
+    if "optimizer" in state:
+        raise ValueError(f"{path} must not contain 'optimizer'")
+    live_children = getattr(scheduler, "_schedulers", None) if scheduler is not None else None
+    if isinstance(live_children, (list, tuple)):
+        if "_schedulers" not in state:
+            raise ValueError(f"{path} is missing required '_schedulers' key")
+        children = state["_schedulers"]
+        if not isinstance(children, (list, tuple)) or len(children) != len(live_children):
+            raise ValueError(
+                f"{path}._schedulers must be a list of length {len(live_children)}, "
+                f"got {type(children).__name__ if not isinstance(children, (list, tuple)) else len(children)}"
+            )
+        for idx, (child_state, live_child) in enumerate(zip(children, live_children)):
+            _validate_nested_scheduler_state(child_state, f"{path}._schedulers[{idx}]", live_child)
+        return
+    children = state.get("_schedulers")
+    if children is not None:
+        if not isinstance(children, (list, tuple)):
+            raise ValueError(f"{path}._schedulers must be a list")
+        for idx, child in enumerate(children):
+            _validate_nested_scheduler_state(child, f"{path}._schedulers[{idx}]")
+
 
 SCHEDULER_STEP_ON_OPTIMIZER_STEP = "optimizer_step"
 SCHEDULER_STEP_ON_VALID_END = "valid_end"
+
+_LINEAR_LR_STATE_KEYS = frozenset(
+    {
+        "start_factor",
+        "end_factor",
+        "total_iters",
+        "base_lrs",
+        "last_epoch",
+        "_step_count",
+        "_is_initial",
+        "_last_lr",
+        "_get_lr_called_within_step",
+        "verbose",
+    }
+)
+
+
+def _validate_warmup_factor(factor: float, *, active: bool, name: str = "warmup_factor") -> float:
+    if isinstance(factor, bool) or not isinstance(factor, (int, float)) or not math.isfinite(factor):
+        bound = "(0, 1]" if active else "[0, 1]"
+        raise ValueError(f"{name} must be a finite number in {bound}, got {factor!r}")
+    factor_f = float(factor)
+    if active:
+        if not (0.0 < factor_f <= 1.0):
+            raise ValueError(f"{name} must be in (0, 1] when warmup is active, got {factor}")
+    elif not (0.0 <= factor_f <= 1.0):
+        raise ValueError(f"{name} must be in [0, 1], got {factor}")
+    return factor_f
 
 
 # ============================================================================
@@ -52,8 +126,10 @@ class WarmupConfig:
 
     def __post_init__(self) -> None:
         """Validate configuration."""
-        if not (0 <= self.initial_factor <= 1.0):
-            raise ValueError(f"initial_factor must be in [0, 1], got {self.initial_factor}")
+        self.steps = _normalize_warmup_count(self.steps, "warmup_steps")
+        self.epochs = _normalize_warmup_count(self.epochs, "warmup_epochs")
+        active = (self.steps > 0) or (self.epochs > 0)
+        _validate_warmup_factor(self.initial_factor, active=active, name="initial_factor")
 
     @classmethod
     def from_dict(cls, config_dict: Optional[Dict]) -> "WarmupConfig":
@@ -115,8 +191,8 @@ class SchedulerConfig:
 
     def __post_init__(self) -> None:
         """Validate configuration."""
-        if self.name.lower() not in SCHEDULER_GETTERS:
-            raise ValueError(f"Unsupported scheduler: '{self.name}'. Supported: {list(SCHEDULER_GETTERS.keys())}")
+        if not isinstance(self.name, str) or self.name.lower() not in SCHEDULER_GETTERS:
+            raise ValueError(f"Unsupported scheduler: {self.name!r}. Supported: {list(SCHEDULER_GETTERS.keys())}")
         if self.params is None:
             self.params = {}
         if self.warmup is None:
@@ -150,6 +226,8 @@ class SchedulerConfig:
 
 
 def resolve_scheduler_step_on(scheduler_name: str, step_on: Optional[str]) -> str:
+    if not isinstance(scheduler_name, str):
+        raise ValueError(f"Unsupported scheduler: {scheduler_name!r}. Supported: {list(SCHEDULER_GETTERS.keys())}")
     scheduler_name_lower = scheduler_name.lower()
     if scheduler_name_lower == "plateau":
         resolved_step_on = SCHEDULER_STEP_ON_VALID_END if step_on is None else step_on
@@ -277,9 +355,12 @@ class qSafeExprLR(LRScheduler):
             if not isinstance(state_dict["verbose"], (bool, str)):
                 raise ValueError("scheduler_state.verbose must be a bool or str")
 
+    def _apply_validated_state_dict(self, state_dict: Dict) -> None:
+        super().load_state_dict(state_dict)
+
     def load_state_dict(self, state_dict: Dict) -> None:
         self._validate_state_dict(state_dict)
-        super().load_state_dict(state_dict)
+        self._apply_validated_state_dict(state_dict)
 
 
 # ============================================================================
@@ -292,14 +373,14 @@ def get_cosine_annealing_lr(scheduler_params: dict, optimizer: Optimizer) -> LRS
     Create a CosineAnnealingLR scheduler with specified parameters.
 
     Args:
-        scheduler_params: Configuration dict containing 'T_max' and 'eta_min' keys.
+        scheduler_params: Configuration dict containing 'T_max' and optional 'eta_min' (default: 0.0).
         optimizer: The optimizer instance to be scheduled.
 
     Returns:
         A configured CosineAnnealingLR scheduler instance.
     """
     T_max = scheduler_params["T_max"]
-    eta_min = scheduler_params["eta_min"]
+    eta_min = scheduler_params.get("eta_min", 0.0)
 
     return torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=T_max, eta_min=eta_min)
 
@@ -309,7 +390,7 @@ def get_step_lr(scheduler_params: dict, optimizer: Optimizer) -> LRScheduler:
     Create a StepLR scheduler with specified parameters.
 
     Args:
-        scheduler_params: Configuration dict with required keys:
+        scheduler_params: Configuration dict with keys:
             - step_size: Period of learning rate decay.
             - gamma: Multiplicative factor of learning rate decay (default: 0.1).
         optimizer: The optimizer instance to be scheduled.
@@ -318,7 +399,7 @@ def get_step_lr(scheduler_params: dict, optimizer: Optimizer) -> LRScheduler:
         A configured StepLR scheduler instance.
     """
     step_size = scheduler_params["step_size"]
-    gamma = scheduler_params["gamma"]
+    gamma = scheduler_params.get("gamma", 0.1)
 
     return torch.optim.lr_scheduler.StepLR(optimizer, step_size=step_size, gamma=gamma)
 
@@ -328,7 +409,7 @@ def get_multi_step_lr(scheduler_params: dict, optimizer: Optimizer) -> LRSchedul
     Create a MultiStepLR scheduler with specified parameters.
 
     Args:
-        scheduler_params: Configuration dict with required keys:
+        scheduler_params: Configuration dict with keys:
             - milestones: List of epoch indices where learning rate will decrease.
             - gamma: Multiplicative factor of learning rate decay (default: 0.1).
         optimizer: The optimizer instance to be scheduled.
@@ -337,7 +418,7 @@ def get_multi_step_lr(scheduler_params: dict, optimizer: Optimizer) -> LRSchedul
         A configured MultiStepLR scheduler instance.
     """
     milestones = scheduler_params["milestones"]
-    gamma = scheduler_params["gamma"]
+    gamma = scheduler_params.get("gamma", 0.1)
 
     return torch.optim.lr_scheduler.MultiStepLR(optimizer, milestones=milestones, gamma=gamma)
 
@@ -349,9 +430,10 @@ def get_reduce_lr_on_plateau(scheduler_params: dict, optimizer: Optimizer) -> Re
     Args:
         scheduler_params: Configuration dict with common keys:
             - factor: Factor by which learning rate will be reduced (default: 0.1).
-            - patience: Number of checks with no improvement after which lr will be reduced.
-            - mode: One of {'min', 'max'}. In 'min' mode, lr will be reduced when quantity stops decreasing.
-            - min_lr: A threshold value for learning rate.
+            - patience: Number of checks with no improvement after which lr will be reduced (default: 10).
+            - mode: One of {'min', 'max'}. Default: 'min'.
+            - threshold: Threshold for measuring the new optimum (default: 1e-4).
+            - min_lr: A lower bound on the learning rate (default: 0).
         optimizer: The optimizer instance to be scheduled.
 
     Returns:
@@ -360,10 +442,11 @@ def get_reduce_lr_on_plateau(scheduler_params: dict, optimizer: Optimizer) -> Re
     factor = scheduler_params.get("factor", 0.1)
     patience = scheduler_params.get("patience", 10)
     mode = scheduler_params.get("mode", "min")
+    threshold = scheduler_params.get("threshold", 1e-4)
     min_lr = scheduler_params.get("min_lr", 0)
 
     return torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, factor=factor, patience=patience, mode=mode, min_lr=min_lr
+        optimizer, factor=factor, patience=patience, mode=mode, threshold=threshold, min_lr=min_lr
     )
 
 
@@ -493,15 +576,20 @@ def prepare_scheduler(args: qt.qDict, optimizer: Optimizer, batches_per_epoch: i
     warmup_params: qt.qDict = optim_args.warmup_params
 
     # Handle disabled scheduler
-    if scheduler_name is None or scheduler_name == "":
-        return build_null_scheduler()
+    if is_disabled_scheduler_name(scheduler_name):
+        return qWarmupScheduler(optimizer, warmup_steps=0, warmup_factor=1.0, main_scheduler=None)
+    if not isinstance(scheduler_name, str):
+        raise ValueError(f"Unsupported scheduler: {scheduler_name!r}. Supported: {list(SCHEDULER_GETTERS.keys())}")
 
     # Build warmup config from yaml parameters
     if warmup_params is not None:
         warmup_params = warmup_params.to_dict()
-        warmup_steps = warmup_params.get("warmup_steps", 0)
-        warmup_epochs = warmup_params.get("warmup_epochs", 0)
-        warmup_factor = warmup_params.get("warmup_factor", 0.1)
+        raw_warmup_steps = warmup_params.get("warmup_steps", 0)
+        raw_warmup_epochs = warmup_params.get("warmup_epochs", 0)
+        raw_warmup_factor = warmup_params.get("warmup_factor", 0.1)
+        warmup_steps = _normalize_warmup_count(0 if raw_warmup_steps is None else raw_warmup_steps, "warmup_steps")
+        warmup_epochs = _normalize_warmup_count(0 if raw_warmup_epochs is None else raw_warmup_epochs, "warmup_epochs")
+        warmup_factor = 0.1 if raw_warmup_factor is None else raw_warmup_factor
 
         # Convert warmup_epochs to steps if warmup_steps is not set
         if warmup_steps <= 0 and warmup_epochs > 0:
@@ -520,7 +608,7 @@ def prepare_scheduler(args: qt.qDict, optimizer: Optimizer, batches_per_epoch: i
     else:
         warmup_config = WarmupConfig(steps=0, epochs=0)
 
-    # Build scheduler config from yaml parameters
+    # Build and validate scheduler config before mutating optimizer
     resolved_scheduler_params = dict(scheduler_params) if scheduler_params else {}
     step_on = resolved_scheduler_params.pop("step_on", None)
     scheduler_config = SchedulerConfig(
@@ -530,14 +618,11 @@ def prepare_scheduler(args: qt.qDict, optimizer: Optimizer, batches_per_epoch: i
         step_on=step_on,
     )
 
-    # Create main scheduler using the corresponding getter function
     scheduler_name_lower = scheduler_name.lower()
-    if scheduler_name_lower not in SCHEDULER_GETTERS:
-        raise ValueError(f"Unsupported scheduler: '{scheduler_name}'. Supported: {list(SCHEDULER_GETTERS.keys())}")
+    resolved_step_on = resolve_scheduler_step_on(scheduler_name_lower, scheduler_config.step_on)
 
     getter = SCHEDULER_GETTERS[scheduler_name_lower]
     main_scheduler = getter(scheduler_config.params, optimizer)
-    resolved_step_on = resolve_scheduler_step_on(scheduler_name_lower, scheduler_config.step_on)
 
     # Wrap with warmup scheduler
     return qWarmupScheduler(
@@ -553,26 +638,40 @@ def build_null_scheduler() -> LRScheduler:
     """
     Create a null scheduler (no learning rate adjustment).
 
+    Deprecated: scheduled for removal in 1.6.0. Bind ``qWarmupScheduler`` to the
+    real optimizer with ``main_scheduler=None`` or leave ``optim.scheduler`` unset.
+
     Returns:
         A qWarmupScheduler instance that performs no scheduling operations.
     """
-    main_scheduler = DoNothing()
-    warmup_steps = -1
-    warmup_factor = 0
-    optimizer = NullOptimizer()
-    return qWarmupScheduler(optimizer, warmup_steps, warmup_factor, main_scheduler)
+    warnings.warn(
+        "build_null_scheduler() is deprecated and will be removed in 1.6.0; "
+        "use qWarmupScheduler(optimizer, warmup_steps=0, warmup_factor=1.0, main_scheduler=None) "
+        "or leave optim.scheduler unset.",
+        FutureWarning,
+        stacklevel=2,
+    )  # QQTOOLS-COMPAT-0045
+    optimizer = NullOptimizer(_emit_warning=False)
+    return qWarmupScheduler(optimizer, warmup_steps=-1, warmup_factor=0.0, main_scheduler=None)
 
 
 class NullOptimizer(Optimizer, DoNothing):
     """
     A no-op optimizer for null scheduler scenarios.
 
-    This optimizer performs no parameter updates and maintains an empty parameter group list.
-    It is used when learning rate scheduling is disabled.
+    Deprecated: scheduled for removal in 1.6.0. Bind ``qWarmupScheduler`` to the
+    real optimizer with ``main_scheduler=None`` instead.
     """
 
-    def __init__(self, *args, **kwargs) -> None:
+    def __init__(self, *args, _emit_warning: bool = True, **kwargs) -> None:
         """Initialize NullOptimizer with empty parameter groups."""
+        if _emit_warning:
+            warnings.warn(
+                "NullOptimizer is deprecated and will be removed in 1.6.0; "
+                "bind qWarmupScheduler to the real optimizer with main_scheduler=None instead.",
+                FutureWarning,
+                stacklevel=2,
+            )  # QQTOOLS-COMPAT-0045
         self.param_groups: List[Dict] = []
         self.defaults: Dict = {}
 
@@ -606,7 +705,7 @@ class qWarmupScheduler(LRScheduler):
         optimizer: Optimizer,
         warmup_steps: int,
         warmup_factor: float,
-        main_scheduler: Union[LRScheduler, ReduceLROnPlateau, object],
+        main_scheduler: Optional[Union[LRScheduler, ReduceLROnPlateau, DoNothing]],
         step_on: Optional[str] = None,
         last_epoch: int = -1,
     ) -> None:
@@ -615,66 +714,68 @@ class qWarmupScheduler(LRScheduler):
 
         Args:
             optimizer: The optimizer to schedule.
-            warmup_steps: Number of warmup steps (-1 to disable warmup).
-            warmup_factor: Starting learning rate factor (0.0-1.0).
-            main_scheduler: The main scheduler to use after warmup phase.
+            warmup_steps: Number of warmup steps (<= 0 to disable warmup).
+            warmup_factor: Starting learning rate factor in (0, 1] when active, [0, 1] when inactive.
+            main_scheduler: The main scheduler to use after warmup phase (or None / DoNothing).
             step_on: Scheduler trigger policy for the main phase.
             last_epoch: The index of last epoch (default: -1).
 
         Raises:
             TypeError: If main_scheduler is not a valid scheduler type.
-            ValueError: If warmup_factor is not in valid range.
+            ValueError: If warmup_factor or step_on is invalid.
         """
-        if not isinstance(main_scheduler, (LRScheduler, ReduceLROnPlateau, DoNothing)):
+        if main_scheduler is not None and not isinstance(main_scheduler, (LRScheduler, ReduceLROnPlateau, DoNothing)):
             raise TypeError(
                 f"main_scheduler must be an instance of LRScheduler, ReduceLROnPlateau, "
-                f"or DoNothing, got {type(main_scheduler).__name__}"
+                f"DoNothing, or None, got {type(main_scheduler).__name__}"
             )
 
-        if warmup_steps > 0 and not (0 <= warmup_factor <= 1.0):
-            raise ValueError(f"warmup_factor must be in [0, 1], got {warmup_factor}")
+        normalized_main: Optional[Union[LRScheduler, ReduceLROnPlateau]] = (
+            None if isinstance(main_scheduler, DoNothing) else main_scheduler
+        )
+        warmup_steps = _normalize_warmup_count(warmup_steps, "warmup_steps")
+        _validate_warmup_factor(warmup_factor, active=(warmup_steps > 0), name="warmup_factor")
+
+        is_plateau = isinstance(normalized_main, ReduceLROnPlateau)
+        scheduler_name = (
+            "plateau" if is_plateau else (type(normalized_main).__name__ if normalized_main is not None else "None")
+        )
+        resolved_step_on = resolve_scheduler_step_on(scheduler_name, step_on)
 
         self.warmup_factor = warmup_factor
+        self.main_scheduler: Optional[Union[LRScheduler, ReduceLROnPlateau]] = normalized_main
+        self.current_step = 0
+        self.warmup_steps = warmup_steps
+        self.step_on = resolved_step_on
 
-        # Initialize warmup scheduler
+        # Initialize warmup scheduler after all validation succeeds
         if warmup_steps > 0:
-            if isinstance(main_scheduler, qSafeExprLR):
-                for group, base_lr in zip(optimizer.param_groups, main_scheduler.base_lrs):
+            if isinstance(normalized_main, qSafeExprLR):
+                for group, base_lr in zip(optimizer.param_groups, normalized_main.base_lrs):
                     group["lr"] = base_lr
-            self.warmup_scheduler = LinearLR(
+            self.warmup_scheduler: Optional[LinearLR] = LinearLR(
                 optimizer,
                 start_factor=warmup_factor,
                 end_factor=1.0,
                 total_iters=warmup_steps,
             )
         else:
-            self.warmup_scheduler = DoNothing()
-
-        self.main_scheduler: Union[LRScheduler, ReduceLROnPlateau, object] = main_scheduler
-        self.current_step = 0
-        self.warmup_steps = warmup_steps
-        self._is_plateau = isinstance(main_scheduler, ReduceLROnPlateau)
-        scheduler_name = "plateau" if self._is_plateau else type(main_scheduler).__name__
-        self.step_on = resolve_scheduler_step_on(scheduler_name, step_on)
+            self.warmup_scheduler = None
 
         # Call parent class initializer after all instance variables are set
         super().__init__(optimizer, last_epoch)
 
     @property
     def is_plateau(self) -> bool:
-        return self._is_plateau
+        return isinstance(self.main_scheduler, ReduceLROnPlateau)
 
-    def _is_donothing(self, obj: object) -> bool:
-        """
-        Check if an object is a DoNothing instance.
+    @property
+    def _is_plateau(self) -> bool:
+        return self.is_plateau
 
-        Args:
-            obj: Object to check.
-
-        Returns:
-            True if the object is a DoNothing instance, False otherwise.
-        """
-        return isinstance(obj, DoNothing) or obj.__class__.__name__ == "DoNothing"
+    @property
+    def warming_up(self) -> bool:
+        return self.warmup_scheduler is not None and self.current_step < self.warmup_steps
 
     def _initial_step(self) -> None:
         """
@@ -708,7 +809,7 @@ class qWarmupScheduler(LRScheduler):
         if self.current_step >= self.warmup_steps:
             return
 
-        if not self._is_donothing(self.warmup_scheduler):
+        if self.warmup_scheduler is not None:
             self.warmup_scheduler.step()
 
         self.current_step += 1
@@ -727,10 +828,10 @@ class qWarmupScheduler(LRScheduler):
         if self.current_step < self.warmup_steps:
             return
 
-        if self._is_donothing(self.main_scheduler):
+        if self.main_scheduler is None:
             return
 
-        if self._is_plateau:
+        if self.is_plateau:
             self.main_scheduler.step(metrics)
         else:
             self.main_scheduler.step()
@@ -741,7 +842,7 @@ class qWarmupScheduler(LRScheduler):
             self.step_warmup()
             return
 
-        if self._is_plateau:
+        if self.is_plateau:
             return
 
         if self.step_on == SCHEDULER_STEP_ON_OPTIMIZER_STEP:
@@ -749,29 +850,22 @@ class qWarmupScheduler(LRScheduler):
 
     def get_lr(self) -> List[float]:
         """
-        Get the current learning rates.
+        Get the current learning rates from the bound optimizer.
 
-        Returns the learning rate from the appropriate scheduler (warmup or main).
+        Note:
+            Effective LR continuity across checkpoint restore requires restoring
+            both optimizer and scheduler state dicts.
 
         Returns:
             List of learning rates for each parameter group.
         """
-        if self.current_step < self.warmup_steps:
-            if self._is_donothing(self.warmup_scheduler):
-                return self.base_lrs
-            warmup_lr = self.warmup_scheduler.get_last_lr()
-            return warmup_lr if warmup_lr is not None else self.base_lrs
-        else:
-            if self._is_donothing(self.main_scheduler):
-                return self.base_lrs
-            if (
-                self.warmup_steps > 0
-                and isinstance(self.main_scheduler, qSafeExprLR)
-                and self.main_scheduler.last_epoch <= 0
-            ):
-                return [group["lr"] for group in self.optimizer.param_groups]
-            main_lr = self.main_scheduler.get_last_lr()
-            return main_lr if main_lr is not None else self.base_lrs
+        if self.optimizer.param_groups:
+            return [group["lr"] for group in self.optimizer.param_groups]
+        return list(self.base_lrs)
+
+    def get_last_lr(self) -> List[float]:
+        """Get the current learning rates."""
+        return self.get_lr()
 
     def get_current_lr(self) -> List[float]:
         """Get the current learning rates (alias for get_last_lr)."""
@@ -783,26 +877,23 @@ class qWarmupScheduler(LRScheduler):
 
         Returns:
             Dictionary containing warmup state, main scheduler state, current step,
-            and plateau flag.
+            plateau flag, and step_on policy.
         """
         return {
-            "warmup": (self.warmup_scheduler.state_dict() if not self._is_donothing(self.warmup_scheduler) else None),
-            "main": (self.main_scheduler.state_dict() if not self._is_donothing(self.main_scheduler) else None),
+            "warmup": self.warmup_scheduler.state_dict() if self.warmup_scheduler is not None else None,
+            "main": self.main_scheduler.state_dict() if self.main_scheduler is not None else None,
             "current_step": self.current_step,
-            "_is_plateau": self._is_plateau,
+            "_is_plateau": self.is_plateau,
             "step_on": self.step_on,
         }
 
-    def load_state_dict(self, state_dict: Dict) -> None:
-        """
-        Load scheduler state from a checkpoint dictionary.
+    def _validate_state_dict(self, state_dict: Dict) -> tuple[int, str]:
+        if not isinstance(state_dict, dict):
+            raise ValueError("qWarmupScheduler state_dict must be a dict")
 
-        Args:
-            state_dict: Dictionary containing saved scheduler states (from state_dict()).
-        """
         if isinstance(self.main_scheduler, qSafeExprLR):
             expected_keys = {"warmup", "main", "current_step", "_is_plateau", "step_on"}
-            if not isinstance(state_dict, dict) or set(state_dict) != expected_keys:
+            if set(state_dict) != expected_keys:
                 raise ValueError(f"qSafeExprLR checkpoint state must have exact keys {sorted(expected_keys)}")
             if state_dict["main"] is None:
                 raise ValueError("qSafeExprLR checkpoint state requires non-null 'main' scheduler state")
@@ -818,7 +909,7 @@ class qWarmupScheduler(LRScheduler):
                 raise ValueError("qSafeExprLR checkpoint state 'step_on' must be a string")
             resolved_step_on = resolve_scheduler_step_on("expr", raw_step_on)
             warmup_state = state_dict["warmup"]
-            if self._is_donothing(self.warmup_scheduler):
+            if self.warmup_scheduler is None:
                 if warmup_state is not None or current_step != 0:
                     raise ValueError(
                         "qSafeExprLR checkpoint state requires warmup=None and current_step=0 when warmup is disabled"
@@ -826,12 +917,7 @@ class qWarmupScheduler(LRScheduler):
             else:
                 if not isinstance(warmup_state, dict):
                     raise ValueError("qSafeExprLR checkpoint state 'warmup' must be a dict when warmup is active")
-                allowed_warmup_keys = (qSafeExprLR._ALLOWED_STATE_KEYS - {"curve_expr", "T_max"}) | {
-                    "start_factor",
-                    "end_factor",
-                    "total_iters",
-                }
-                unexpected_warmup = sorted(set(warmup_state) - allowed_warmup_keys)
+                unexpected_warmup = sorted(set(warmup_state) - _LINEAR_LR_STATE_KEYS)
                 if unexpected_warmup:
                     raise ValueError(f"qSafeExprLR warmup state_dict contains unexpected keys: {unexpected_warmup}")
                 total_iters = warmup_state.get("total_iters")
@@ -871,33 +957,94 @@ class qWarmupScheduler(LRScheduler):
                         )
                     for lr in warmup_last_lr:
                         check_non_negative_finite(lr, "scheduler_state.warmup._last_lr")
-        else:
-            current_step = state_dict.get("current_step", 0)
-            is_plateau = state_dict.get("_is_plateau", isinstance(self.main_scheduler, ReduceLROnPlateau))
-            resolved_step_on = state_dict.get(
-                "step_on",
-                resolve_scheduler_step_on("plateau" if is_plateau else type(self.main_scheduler).__name__, None),
+            return current_step, resolved_step_on
+
+        required_native_keys = {"warmup", "main", "current_step", "_is_plateau"}
+        missing_keys = sorted(required_native_keys - set(state_dict))
+        if missing_keys:
+            raise ValueError(f"qWarmupScheduler state_dict is missing required keys: {missing_keys}")
+        unexpected_keys = sorted(set(state_dict) - (required_native_keys | {"step_on"}))
+        if unexpected_keys:
+            raise ValueError(f"qWarmupScheduler state_dict contains unexpected keys: {unexpected_keys}")
+
+        current_step = state_dict["current_step"]
+        if type(current_step) is not int or current_step < 0:
+            raise ValueError("scheduler_state.current_step must be a non-negative integer")
+
+        saved_is_plateau = state_dict["_is_plateau"]
+        if type(saved_is_plateau) is not bool or saved_is_plateau != self.is_plateau:
+            raise ValueError(
+                f"scheduler_state._is_plateau ({saved_is_plateau!r}) does not match scheduler ({self.is_plateau!r})"
             )
 
+        scheduler_name = (
+            "plateau"
+            if self.is_plateau
+            else (type(self.main_scheduler).__name__ if self.main_scheduler is not None else "None")
+        )
+        if "step_on" in state_dict:
+            raw_step_on = state_dict["step_on"]
+            if not isinstance(raw_step_on, str):
+                raise ValueError(f"scheduler_state.step_on must be a string, got {raw_step_on!r}")
+            resolved_step_on = resolve_scheduler_step_on(scheduler_name, raw_step_on)
+        else:
+            resolved_step_on = resolve_scheduler_step_on(scheduler_name, None)
+
+        warmup_state = state_dict["warmup"]
+        if warmup_state is not None:
+            _validate_nested_scheduler_state(warmup_state, "scheduler_state.warmup", self.warmup_scheduler)
+            if "last_epoch" in warmup_state:
+                warmup_last_epoch = warmup_state["last_epoch"]
+                if type(warmup_last_epoch) is not int or warmup_last_epoch < -1:
+                    raise ValueError("scheduler_state.warmup.last_epoch must be an integer >= -1")
+
+        main_state = state_dict["main"]
+        if main_state is None:
+            if self.main_scheduler is not None:
+                raise ValueError("scheduler_state.main cannot be None when main_scheduler is configured")
+        else:
+            _validate_nested_scheduler_state(main_state, "scheduler_state.main", self.main_scheduler)
+
+        return current_step, resolved_step_on
+
+    def load_state_dict(self, state_dict: Dict) -> None:
+        """
+        Load scheduler state from a checkpoint dictionary.
+
+        Args:
+            state_dict: Dictionary containing saved scheduler states (from state_dict()).
+        """
+        current_step, resolved_step_on = self._validate_state_dict(state_dict)
+
         if "warmup" in state_dict and state_dict["warmup"] is not None:
-            if not self._is_donothing(self.warmup_scheduler):
+            if self.warmup_scheduler is not None:
                 self.warmup_scheduler.load_state_dict(state_dict["warmup"])
 
         if "main" in state_dict and state_dict["main"] is not None:
-            if not self._is_donothing(self.main_scheduler):
+            if isinstance(self.main_scheduler, qSafeExprLR):
+                self.main_scheduler._apply_validated_state_dict(state_dict["main"])
+            elif self.main_scheduler is not None:
                 self.main_scheduler.load_state_dict(state_dict["main"])
 
         self.current_step = current_step
-        self._is_plateau = is_plateau
         self.step_on = resolved_step_on
 
     def re_init(self, lr: float) -> None:
         """
         Reinitialize the main scheduler with a new base learning rate.
 
+        Deprecated: scheduled for removal in 1.6.0. Use ``optim.phases`` for
+        multi-phase learning rate schedules or rebuild the scheduler explicitly.
+
         Args:
             lr: The new base learning rate.
         """
+        warnings.warn(
+            "qWarmupScheduler.re_init() is deprecated and will be removed in 1.6.0; "
+            "use optim.phases for multi-phase learning rate schedules or rebuild the scheduler explicitly.",
+            FutureWarning,
+            stacklevel=2,
+        )  # QQTOOLS-COMPAT-0044
         base_lrs: List[float] = self.main_scheduler.base_lrs
         new_base_lrs = [lr] * len(base_lrs)
         if isinstance(self.main_scheduler, qSafeExprLR):

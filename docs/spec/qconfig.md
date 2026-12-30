@@ -376,7 +376,7 @@ optim:
 | `T_max`   | Integer or string | ≥ 1   | None    | Period length in scheduler-step units. Supports epoch-suffix (e.g., `"5epoch"`, `"0.5epoch"`)      |
 | `eta_min` | Float             | ≥ 0   | 0       | Minimum learning rate                      |
 
-- **Effect**: Learning rate decays from initial value to `eta_min` following cosine curve over `T_max` scheduler steps
+- **Effect**: Learning rate decays from initial value to `eta_min` following cosine curve over `T_max` scheduler steps (PyTorch `CosineAnnealingLR` periodic behavior beyond `T_max`; use [`optim.phases`](#phased-optimization) for exact clamped finite-budget cosine schedules)
 - **Default Unit**: completed optimizer updates (`step_on=optimizer_step`)
 - **Epoch-Suffix**: Only allowed when `step_on=optimizer_step`. Not allowed with `step_on=valid_end`.
 - **Applicable For**: Tasks requiring gradual learning rate reduction
@@ -411,10 +411,10 @@ optim:
     gamma: 0.1 # Decay factor
 ```
 
-| Parameter    | Type                    | Description                               |
-| ------------ | ----------------------- | ----------------------------------------- |
-| `milestones` | Integer/string Array    | List of scheduler steps where learning rate decays. Supports epoch-suffix per element (e.g., `["0.3epoch", "0.6epoch", "0.9epoch"]`) |
-| `gamma`      | Float                   | Decay factor                              |
+| Parameter    | Type                 | Range | Default | Description                                                                                                                          |
+| ------------ | -------------------- | ----- | ------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `milestones` | Integer/string Array | ≥ 1   | None    | List of scheduler steps where learning rate decays. Supports epoch-suffix per element (e.g., `["0.3epoch", "0.6epoch", "0.9epoch"]`) |
+| `gamma`      | Float                | 0-1   | 0.1     | Decay factor                                                                                                                         |
 
 - **Effect**: Adjust learning rate at specified scheduler steps
 - **Default Unit**: completed optimizer updates (`step_on=optimizer_step`)
@@ -439,7 +439,7 @@ optim:
 | `factor`    | Float   | 0-1     | 0.1     | Decay factor                                 |
 | `patience`  | Integer | ≥ 1     | 10      | Validation-end checks to wait before decaying |
 | `threshold` | Float   | ≥ 0     | 1e-4    | Minimum threshold for improvement            |
-| `min_lr`    | Float   | ≥ 0     | 1e-6    | Minimum learning rate lower bound            |
+| `min_lr`    | Float   | ≥ 0     | 0       | Minimum learning rate lower bound (`qConfigGen` interactive preset: `1e-6`) |
 
 - **Effect**: When monitored metric shows no improvement for `patience` validation-end checks, multiply learning rate by `factor`
 - **Step Policy**: always driven by validation end (`step_on=valid_end`)
@@ -547,8 +547,8 @@ optim:
 | Parameter       | Type              | Range | Default | Description                                         |
 | --------------- | ----------------- | ----- | ------- | --------------------------------------------------- |
 | `warmup_steps`  | Integer or string | ≥ 0   | 0       | Warmup steps. Supports epoch-suffix (e.g., `"0.1epoch"`). Higher priority than `warmup_epochs` |
-| `warmup_epochs` | Integer           | ≥ 0   | 0       | Warmup epochs (only used if `warmup_steps` ≤ 0)     |
-| `warmup_factor` | Float             | 0-1   | 0.1     | Initial learning rate factor (relative to base lr)  |
+| `warmup_epochs` | Integer           | ≥ 0     | 0       | Warmup epochs (only used if `warmup_steps` ≤ 0)     |
+| `warmup_factor` | Float             | (0, 1] when active; [0, 1] when disabled | 0.1     | Initial learning rate factor (relative to base lr). For zero-start warmup (`start_factor=0.0`), use [`optim.phases`](#phased-optimization) / WSD arrow DSL `warmup(...)` |
 
 - **Effect**:
   - Step 0: lr = base_lr × warmup_factor
@@ -556,7 +556,7 @@ optim:
   - Linear interpolation between
 - **Relation**:
   - `warmup_steps > 0`: Use directly, ignore `warmup_epochs`
-  - `warmup_steps ≤ 0 && warmup_epochs > 0`: Convert to steps (requires batches_per_epoch)
+  - `warmup_steps ≤ 0 && warmup_epochs > 0`: Convert to steps (`warmup_epochs × ceil(len(train_loader) / accum_grad)` in `train_runner()`, or via `batches_per_epoch` in direct `prepare_scheduler()`)
   - Both ≤ 0: Warmup disabled
 
 - **Recommendation**:

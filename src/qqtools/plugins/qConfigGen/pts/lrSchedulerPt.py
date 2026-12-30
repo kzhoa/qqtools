@@ -5,6 +5,8 @@ Key point: Display corresponding parameters dynamically based on scheduler type,
 avoid prompting for irrelevant fields
 """
 
+import math
+
 from prompt_toolkit import print_formatted_text, prompt
 from prompt_toolkit.completion import WordCompleter
 
@@ -227,17 +229,24 @@ def prompt_lr_scheduler_params():
             print_formatted_text(f"  ✓ warmup_steps={warmup_params['warmup_steps']}, warmup_epochs will be ignored.")
 
         # warmup_factor (always needed)
+        warmup_active = warmup_params["warmup_steps"] > 0 or warmup_params.get("warmup_epochs", 0) > 0
         while True:
             default_val = WARMUP_DEFAULTS["warmup_factor"]
             value = prompt(f"  warmup_factor (default: {default_val}): ").strip()
             if not value:
-                warmup_params["warmup_factor"] = default_val
-                break
-            try:
-                warmup_params["warmup_factor"] = float(value)
-                break
-            except ValueError:
-                print_formatted_text("❌ Must be a float.")
+                factor = default_val
+            else:
+                try:
+                    factor = float(value)
+                except ValueError:
+                    print_formatted_text("❌ Must be a float.")
+                    continue
+            if not math.isfinite(factor) or factor > 1.0 or (factor <= 0.0 if warmup_active else factor < 0.0):
+                bound = "(0, 1]" if warmup_active else "[0, 1]"
+                print_formatted_text(f"❌ warmup_factor must be a finite number in {bound}.")
+                continue
+            warmup_params["warmup_factor"] = factor
+            break
 
         result["warmup_params"] = warmup_params
 

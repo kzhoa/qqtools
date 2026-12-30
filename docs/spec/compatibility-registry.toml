@@ -1,4 +1,4 @@
-next_id = 44
+next_id = 46
 
 [[items]]
 id = "QQTOOLS-COMPAT-0033"
@@ -66,6 +66,37 @@ introduced_in = "1.5.5"
 legacy_removed_in = "1.6.0"
 transition_purged_in = "1.6.0"
 marker = "QQTOOLS-COMPAT-0043"
+owner = "qpipeline"
+verification = [
+  "tests/unit/plugins/qpipeline/test_scheduler_config.py",
+  "tests/integration/functional/test_qpipeline/test_entry_utils_config_flow.py",
+]
+extensions = []
+
+[[items]]
+id = "QQTOOLS-COMPAT-0044"
+component = "qpipeline.scheduler.re_init"
+kind = "public_api"
+status = "compatibility_active"
+summary = "qWarmupScheduler.re_init() emits FutureWarning at method entry and will be removed in 1.6.0; use optim.phases for multi-phase schedules or rebuild the scheduler explicitly."
+introduced_in = "1.5.5"
+legacy_removed_in = "1.6.0"
+transition_purged_in = "1.6.0"
+marker = "QQTOOLS-COMPAT-0044"
+owner = "qpipeline"
+verification = ["tests/unit/plugins/qpipeline/test_scheduler_config.py"]
+extensions = []
+
+[[items]]
+id = "QQTOOLS-COMPAT-0045"
+component = "qpipeline.scheduler.null_scheduler"
+kind = "public_api"
+status = "compatibility_active"
+summary = "build_null_scheduler() and NullOptimizer emit FutureWarning and will be removed in 1.6.0; bind qWarmupScheduler to the real optimizer with main_scheduler=None or leave optim.scheduler unset."
+introduced_in = "1.5.5"
+legacy_removed_in = "1.6.0"
+transition_purged_in = "1.6.0"
+marker = "QQTOOLS-COMPAT-0045"
 owner = "qpipeline"
 verification = [
   "tests/unit/plugins/qpipeline/test_scheduler_config.py",

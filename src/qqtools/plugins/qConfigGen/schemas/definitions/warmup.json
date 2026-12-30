@@ -4,23 +4,74 @@
     "type": "object",
     "properties": {
         "warmup_steps": {
-            "type": "integer",
-            "minimum": 0,
-            "default": 0,
-            "description": "Absolute number of warmup steps. If > 0, this overrides warmup_epochs. If <= 0 and warmup_epochs > 0, will be converted to steps (requires batches_per_epoch to be provided)."
+            "oneOf": [
+                {
+                    "type": "integer",
+                    "minimum": 0,
+                    "default": 0
+                },
+                {
+                    "type": "string",
+                    "pattern": "^(?:[1-9][0-9]*(?:[.][0-9]+)?|0[.]0*[1-9][0-9]*)epoch$"
+                }
+            ],
+            "description": "Absolute number of warmup steps or positive epoch-suffix string (e.g. '2epoch'). If > 0, overrides warmup_epochs. If <= 0 and warmup_epochs > 0, warmup_epochs is converted to steps."
         },
         "warmup_epochs": {
             "type": "integer",
             "minimum": 0,
             "default": 0,
-            "description": "Number of warmup epochs. Only used when warmup_steps <= 0. Converted to steps by multiplying with batches_per_epoch. Ignored if warmup_steps > 0."
+            "description": "Number of warmup epochs. Only used when warmup_steps <= 0. Converted to steps by multiplying with steps per epoch. Ignored if warmup_steps > 0."
         },
         "warmup_factor": {
             "type": "number",
             "minimum": 0,
             "maximum": 1,
             "default": 0.1,
-            "description": "Starting learning rate factor (0.0-1.0). E.g., 0.1 means start from 0.1x of base learning rate."
+            "description": "Starting learning rate factor in (0, 1] when warmup is active, or [0, 1] when warmup is disabled. E.g., 0.1 means start from 0.1x of base learning rate."
+        }
+    },
+    "if": {
+        "anyOf": [
+            {
+                "required": [
+                    "warmup_steps"
+                ],
+                "properties": {
+                    "warmup_steps": {
+                        "oneOf": [
+                            {
+                                "type": "integer",
+                                "minimum": 1
+                            },
+                            {
+                                "type": "string"
+                            }
+                        ]
+                    }
+                }
+            },
+            {
+                "required": [
+                    "warmup_epochs"
+                ],
+                "properties": {
+                    "warmup_epochs": {
+                        "type": "integer",
+                        "minimum": 1
+                    },
+                    "warmup_steps": {
+                        "const": 0
+                    }
+                }
+            }
+        ]
+    },
+    "then": {
+        "properties": {
+            "warmup_factor": {
+                "exclusiveMinimum": 0
+            }
         }
     },
     "additionalProperties": false

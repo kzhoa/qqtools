@@ -180,12 +180,12 @@ class RunningAgent:
         self._current_accum_loss_count = 0.0
         self._latest_train_loss: Optional[float] = None
 
-        self._should_reset_avg_after_warmup = (
-            self.scheduler is not None and getattr(self.scheduler, "warmup_steps", 0) > 0
+        self._should_reset_avg_after_warmup = self.scheduler is not None and bool(
+            getattr(self.scheduler, "warming_up", False)
         )
 
     def _reset_avg_after_warmup(self) -> None:
-        if self.scheduler.current_step >= self.scheduler.warmup_steps:
+        if not getattr(self.scheduler, "warming_up", False):
             self.train_avg_bank.reset()
             self.logger.info(
                 f"Warmup completed at step {self.scheduler.warmup_steps}. Training metrics have been reset."
