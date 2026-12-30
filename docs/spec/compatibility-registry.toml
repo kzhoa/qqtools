@@ -1,4 +1,4 @@
-next_id = 46
+next_id = 47
 
 [[items]]
 id = "QQTOOLS-COMPAT-0033"
@@ -101,5 +101,21 @@ owner = "qpipeline"
 verification = [
   "tests/unit/plugins/qpipeline/test_scheduler_config.py",
   "tests/integration/functional/test_qpipeline/test_entry_utils_config_flow.py",
+]
+extensions = []
+
+[[items]]
+id = "QQTOOLS-COMPAT-0046"
+component = "qpipeline.extra_ckp_caches"
+kind = "public_api"
+status = "legacy_removed"
+summary = "qPipeline.regist_extra_ckp_caches(), qPipeline.extra_ckp_caches, and train_runner(extra_ckp_caches=...) fail fast with RuntimeError without writing to checkpoints and will be removed in 1.6.0; persist task/run metadata via qTaskBase.state_dict() (saved in checkpoint['task_state_dict']) or model state_dict()."
+introduced_in = "1.5.5"
+legacy_removed_in = "1.5.6"
+transition_purged_in = "1.6.0"
+marker = "QQTOOLS-COMPAT-0046"
+owner = "qpipeline"
+verification = [
+  "tests/integration/functional/test_qpipeline/test_qpipeline_core_and_infer.py",
 ]
 extensions = []

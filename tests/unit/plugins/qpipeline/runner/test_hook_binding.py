@@ -352,7 +352,7 @@ def test_resolve_batch_forward_accepts_ctx_rejects_descriptor_wrapped_prebound_p
     with pytest.raises(ValueError, match="already pre-bound via functools.partial"):
         resolve_batch_forward_accepts_ctx(_ClassMethodPreboundTask())
 
-    # middleware_bspm_support-style instance-level staticmethod without prebound ctx still returns False.
+    # Instance-level staticmethod without prebound ctx still returns False.
     plain_task = _Task()
     plain_task.batch_forward = staticmethod(_legacy_fwd)
     assert resolve_batch_forward_accepts_ctx(plain_task) is False

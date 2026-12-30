@@ -15,7 +15,6 @@ from .entry_utils.phased_optim import OptimPhasePlan as OptimPhasePlan
 from .entry_utils.phased_optim import ParamGroupLayout as ParamGroupLayout
 from .entry_utils.phased_optim import compile_optim_phase_plan as compile_optim_phase_plan
 from .entry_utils.scheduler import prepare_scheduler as prepare_scheduler
-from .middleware.ef import middleware_extra_ckp_caches as middleware_extra_ckp_caches
 from .qpipeline import qPipeline as qPipeline
 from .task.qtask import PotentialTaskBase as PotentialTaskBase
 from .task.qtask import qTaskBase as qTaskBase

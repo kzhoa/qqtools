@@ -23,7 +23,6 @@ parse_comboloss_params = LazyImport("qqtools.plugins.qpipeline.entry_utils.loss"
 parse_loss_name = LazyImport("qqtools.plugins.qpipeline.entry_utils.loss", "parse_loss_name")
 prepare_loss = LazyImport("qqtools.plugins.qpipeline.entry_utils.loss", "prepare_loss")
 prepare_scheduler = LazyImport("qqtools.plugins.qpipeline.entry_utils.scheduler", "prepare_scheduler")
-middleware_extra_ckp_caches = LazyImport("qqtools.plugins.qpipeline.middleware.ef", "middleware_extra_ckp_caches")
 
 _lazy_export(
     ".entry_utils.phased_optim",
