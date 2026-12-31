@@ -17,6 +17,7 @@ from .components import (
     Table,
     TableColumn,
     format_display_path,
+    format_display_paths,
     format_duration,
     format_placeholder,
     format_version_label,
@@ -79,7 +80,45 @@ def _humanize_idle_detail(raw_detail: Any) -> str:
     return text
 
 
-def _idle_job_cue(idle_summary: Any, style: StyleContext, *, compact_scope: bool = False) -> str | None:
+def _extract_idle_source(payload: Any) -> Any:
+    idle_src = _get(payload, "idle_summary")
+    if idle_src is None:
+        caps = _get(payload, "capabilities")
+        idle_src = caps.get("idle_job") if isinstance(caps, Mapping) else None
+    return idle_src
+
+
+def _format_idle_gpus(idle_summary: Any) -> str:
+    gpus = [text for g in _seq(_get(idle_summary, "resolved_gpu_ids")) if (text := sanitize_text(g, empty=""))]
+    if not gpus:
+        return ""
+    label = "GPU" if len(gpus) == 1 else "GPUs"
+    return f" ({label} {','.join(gpus)})"
+
+
+def _idle_job_healthy_text(idle_summary: Any) -> str:
+    lease_phase = sanitize_text(_get(idle_summary, "lease_phase"), empty="").upper()
+    advisory = sanitize_text(_get(idle_summary, "advisory_state"), empty="").lower()
+    gpu_suffix = _format_idle_gpus(idle_summary)
+    if lease_phase in {"RUNNING", "ARMED"}:
+        return f"Idle job running{gpu_suffix}"
+    if lease_phase == "STOPPING":
+        return f"Idle job stopping{gpu_suffix}"
+    if lease_phase == "PREPARING":
+        return "Idle job preparing"
+    if advisory == "waiting":
+        return "Idle job waiting"
+    return "Idle job healthy"
+
+
+def _idle_job_line(
+    idle_summary: Any,
+    style: StyleContext,
+    *,
+    compact_scope: bool = False,
+    show_unconfigured: bool = False,
+    as_cue: bool = False,
+) -> str | None:
     if idle_summary is None:
         return None
     raw_status = _get(idle_summary, "capability_status")
@@ -87,9 +126,18 @@ def _idle_job_cue(idle_summary: Any, style: StyleContext, *, compact_scope: bool
         raw_status = _get(idle_summary, "state")
     cap = sanitize_text(raw_status, empty="unknown").lower()
     if cap == "disabled":
-        return None
+        if not show_unconfigured:
+            return None
+        configured_enabled = _get(idle_summary, "configured_enabled")
+        status_word = "disabled" if configured_enabled is False else "not configured"
+        if as_cue:
+            return render_cue(Cue(f"Idle job {status_word}", tone="info"), style)
+        return rail_indent(f"Idle job {style.dim(status_word)}", style)
     if cap == "healthy":
-        return render_cue(Cue("Idle job healthy", tone="info"), style)
+        healthy_text = _idle_job_healthy_text(idle_summary)
+        if as_cue:
+            return render_cue(Cue(healthy_text, tone="info"), style)
+        return rail_indent(healthy_text, style)
     impact = _get(idle_summary, "training_admission_impact")
     if compact_scope and impact != "may_block":
         return None
@@ -100,6 +148,10 @@ def _idle_job_cue(idle_summary: Any, style: StyleContext, *, compact_scope: bool
         Cue(text, command=_IDLE_JOB_REMEDIATION_CMD, tone="blocking" if cap == "blocked" else "advisory"),
         style,
     )
+
+
+def _idle_job_cue(idle_summary: Any, style: StyleContext, *, compact_scope: bool = False) -> str | None:
+    return _idle_job_line(idle_summary, style, compact_scope=compact_scope, show_unconfigured=False, as_cue=True)
 
 
 def _version_cue(payload: Any, style: StyleContext) -> str | None:
@@ -132,11 +184,7 @@ def _health_cues(
     if _get(payload, "progress_evidence_stale"):
         cues.append(render_cue(Cue("Progress evidence is stale", tone="advisory"), style))
     if include_idle:
-        idle_src = _get(payload, "idle_summary")
-        if idle_src is None:
-            caps = _get(payload, "capabilities")
-            idle_src = caps.get("idle_job") if isinstance(caps, Mapping) else None
-        if idle_cue := _idle_job_cue(idle_src, style, compact_scope=compact_scope):
+        if idle_cue := _idle_job_cue(_extract_idle_source(payload), style, compact_scope=compact_scope):
             cues.append(idle_cue)
     cues.extend(_hint_cues(payload, style))
     for reason in _seq(_get(payload, "reasons")):
@@ -328,7 +376,7 @@ def render_machine_status(payload: Any, ctx: RenderContext) -> str:
     meta = _dedup_coverage_meta(state, cov_state)
     head = [
         render_hero(Hero(state, f"Machine {name}", meta=meta), style),
-        *_health_cues(payload, ctx, style, compact_scope=compact_scope),
+        *_health_cues(payload, ctx, style, include_idle=False, compact_scope=compact_scope),
     ]
     held_gpus = _seq(_get(payload, "held_gpu_ids"))
     held_cpus = _get(payload, "held_cpu_slots")
@@ -341,6 +389,10 @@ def render_machine_status(payload: Any, ctx: RenderContext) -> str:
     cpu_txt = f"{held_cpus} reserved" if verified and held_cpus is not None else style.placeholder()
     ctx_parts = [f"Agent {agent_txt}", f"GPUs {gpu_txt}", f"CPUs {cpu_txt}"]
     head.append(render_context_line(ContextLine(tuple(ctx_parts)), style))
+    if idle_line := _idle_job_line(
+        _extract_idle_source(payload), style, compact_scope=compact_scope, show_unconfigured=False
+    ):
+        head.append(idle_line)
     blocks: list[str | None] = ["\n".join(head)]
 
     proj_info = _get(payload, "project")
@@ -511,7 +563,7 @@ def render_status(payload: Any, ctx: RenderContext) -> str:
     meta = _dedup_coverage_meta(state, cov_state)
     head = [
         render_hero(Hero(state, f"Machine {name}", meta=meta), style),
-        *_health_cues(payload, ctx, style, compact_scope=compact_scope),
+        *_health_cues(payload, ctx, style, include_idle=False, compact_scope=compact_scope),
     ]
     held_gpus = _seq(_get(payload, "held_gpu_ids"))
     agent_txt = (
@@ -533,6 +585,10 @@ def render_status(payload: Any, ctx: RenderContext) -> str:
             style,
         )
     )
+    if idle_line := _idle_job_line(
+        _extract_idle_source(payload), style, compact_scope=compact_scope, show_unconfigured=False
+    ):
+        head.append(idle_line)
     blocks: list[str | None] = ["\n".join(head)]
     if isinstance((project_block := _get(payload, "project")), Mapping):
         p_path = _unwrap_str(project_block.get("shared_root") or project_block.get("path"))
@@ -584,49 +640,133 @@ def render_status(payload: Any, ctx: RenderContext) -> str:
 def render_agent_status(payload: Any, ctx: RenderContext) -> str:
     """Render hero-first ``qexp agent status`` view (``OutputKind.AGENT_STATUS``)."""
     style = _style(ctx)
-    cov_state, *_ = _coverage_info(payload)
+    cov_state, cov_reason, *_ = _coverage_info(payload)
     verified = _is_verified(cov_state)
     alive = _get(payload, "process_alive")
+    cov_reason_code = _unwrap_str(_get(cov_reason, "code")) if cov_reason is not None else None
+    cleanly_stopped = alive is False and (verified or cov_reason_code == "telemetry_unavailable")
     state = (
-        "unknown"
-        if not verified
-        else ("running" if alive is True else ("stopped" if alive is False else _honest_health_state(payload)))
+        "stopped"
+        if cleanly_stopped
+        else (
+            "unknown"
+            if not verified
+            else ("running" if alive is True else ("stopped" if alive is False else _honest_health_state(payload)))
+        )
     )
     ver = _unwrap_str(_get(payload, "agent_version"))
-    meta = [
-        p
-        for p in (f"PID {_get(payload, 'pid')}" if _get(payload, "pid") is not None else "", _coverage_tag(cov_state))
-        if p
-    ]
+    cli_ver = _unwrap_str(_get(payload, "cli_version"))
+    meta: list[str] = []
+    if _get(payload, "pid") is not None:
+        meta.append(f"PID {_get(payload, 'pid')}")
+    if (not ver or alive is False) and cli_ver:
+        meta.append(f"CLI {format_version_label(cli_ver)}")
+    if not cleanly_stopped and (cov_tag := _coverage_tag(cov_state)):
+        meta.append(cov_tag)
+
     head = [
         render_hero(
             Hero(state, f"qexp agent {format_version_label(ver)}" if ver else "qexp agent", meta=tuple(meta)), style
         ),
-        *_health_cues(payload, ctx, style),
     ]
-    if isinstance((faults := _get(payload, "active_fault_count", 0)), int) and faults > 0:
-        head.append(render_cue(Cue(f"{faults} active fault(s)", tone="blocking"), style))
-    if isinstance((overflow := _get(payload, "overflow_count", 0)), int) and overflow > 0:
-        head.append(render_cue(Cue(f"Diagnostic overflow ({overflow})", tone="advisory"), style))
-    head.append(
-        render_context_line(
-            ContextLine(
-                (
-                    f"Health {sanitize_text(_get(payload, 'summary_health_state'), empty='unknown') if verified else 'unknown'}",
-                    f"Telemetry {sanitize_text(_get(payload, 'telemetry_coverage'), empty='unavailable')}",
-                )
-            ),
-            style,
-        )
+    cues: list[str] = []
+    tel_cov = sanitize_text(_get(payload, "telemetry_coverage"), empty="").lower()
+    tel_advisory: str | None = None
+    if alive is True:
+        if tel_cov == "partial":
+            tel_advisory = render_cue(
+                Cue(f"Diagnostics incomplete {style.dash} some agent health data is missing", tone="advisory"),
+                style,
+            )
+        elif tel_cov == "unavailable" and (verified or cov_reason_code == "telemetry_unavailable"):
+            tel_advisory = render_cue(
+                Cue(
+                    "Agent diagnostics unavailable",
+                    command=None if ctx.details else "qexp agent status --details",
+                    tone="advisory",
+                ),
+                style,
+            )
+    suppress_cov_cue = cleanly_stopped or (
+        tel_advisory is not None and cov_reason_code in {"telemetry_partial", "telemetry_unavailable"}
     )
+    if not suppress_cov_cue and (cov_cue := _coverage_cue(payload, style)):
+        cues.append(cov_cue)
+    for item in (_version_cue(payload, style), _unsupervised_cue(payload, ctx, style)):
+        if item:
+            cues.append(item)
+    if _get(payload, "progress_evidence_stale"):
+        cues.append(render_cue(Cue("Progress evidence is stale", tone="advisory"), style))
+    if tel_advisory is not None:
+        cues.append(tel_advisory)
+    cues.extend(_hint_cues(payload, style))
+    for reason in _seq(_get(payload, "reasons")):
+        cues.append(render_cue(Cue(_reason_text(reason, empty=style.dash), tone="advisory"), style))
+    if isinstance((faults := _get(payload, "active_fault_count", 0)), int) and faults > 0:
+        cues.append(render_cue(Cue(f"{faults} active fault(s)", tone="blocking"), style))
+    if isinstance((overflow := _get(payload, "overflow_count", 0)), int) and overflow > 0:
+        cues.append(render_cue(Cue(f"Diagnostic overflow ({overflow})", tone="advisory"), style))
+    head.extend(cues)
+
+    machine_name = _unwrap_str(_get(payload, "machine_name")) or _unwrap_str(
+        _get(_get(payload, "meta"), "machine_name")
+    )
+    ctx_parts: list[str] = []
+    if machine_name:
+        ctx_parts.append(f"Machine {sanitize_text(machine_name)}")
+    if not cleanly_stopped:
+        raw_health = (
+            sanitize_text(_get(payload, "summary_health_state"), empty="unknown").lower() if verified else "unknown"
+        )
+        if raw_health == "healthy":
+            ctx_parts.append("Healthy")
+        else:
+            ctx_parts.append(style.state_text(raw_health, label=raw_health.capitalize()))
+    if ctx_parts:
+        head.append(render_context_line(ContextLine(tuple(ctx_parts)), style))
+    if idle_line := _idle_job_line(_extract_idle_source(payload), style, compact_scope=False, show_unconfigured=True):
+        head.append(idle_line)
+
     blocks: list[str | None] = ["\n".join(head)]
     if projects := _seq(_get(payload, "projects")):
-        blocks.append(
-            "\n".join(
-                f"{list_anchor(bool(_get(p, 'enabled', True)), style)}{sanitize_text(_unwrap(_get(p, 'shared_root', _get(p, 'project_id'))))}"
-                for p in projects
-            )
+        raw_paths: list[str] = []
+        row_meta: list[tuple[bool, list[str]]] = []
+        for p in projects:
+            raw_root = _unwrap_str(_get(p, "shared_root"))
+            clean_path = _clean_project_dir(raw_root) if raw_root else sanitize_text(_unwrap(_get(p, "project_id")))
+            raw_paths.append(clean_path)
+            enabled = bool(_get(p, "enabled", True))
+            status_val = sanitize_text(_unwrap(_get(p, "status")), empty="").lower()
+            has_mismatch = status_val == "name_mismatch" or isinstance(_get(p, "name_mismatch"), Mapping)
+            tags: list[str] = []
+            if not enabled:
+                tags.append("disabled")
+            if has_mismatch:
+                tags.append("name mismatch")
+            row_meta.append((enabled and not has_mismatch, tags))
+        max_tag_w = max((len(f" ({', '.join(tags)})") if tags else 0 for _, tags in row_meta), default=0)
+        shown_paths = format_display_paths(
+            raw_paths,
+            max_width=max(1, style.width - 4 - max_tag_w),
+            style=style,
+            allow_elide=not ctx.details,
         )
+        proj_lines = [style.bold(f"Projects ({len(projects)}):")]
+        for shown, (active, tags) in zip(shown_paths, row_meta, strict=True):
+            tag_str = ", ".join(tags)
+            suffix = f" {style.dim(f'({tag_str})')}" if tag_str else ""
+            proj_lines.append(f"{list_anchor(active, style)}{shown}{suffix}")
+        blocks.append("\n".join(proj_lines))
+    else:
+        roster_known = _get(payload, "roster_known")
+        warnings = _seq(_get(payload, "warnings"))
+        roster_unreadable = roster_known is False or any(
+            sanitize_text(_unwrap(w), empty="").startswith("registry_unreadable") for w in warnings
+        )
+        if roster_unreadable:
+            blocks.append(f"{style.bold('Projects:')} {style.dim('unavailable')}")
+        elif roster_known is True:
+            blocks.append(f"{style.bold('Projects:')} {style.dim('none')}")
     hint_lines = _hints(
         OutputKind.AGENT_STATUS,
         {
@@ -650,6 +790,7 @@ def render_agent_status(payload: Any, ctx: RenderContext) -> str:
                     ("Boot ID", _get(payload, "boot_id")),
                     ("Sample seq", _get(payload, "sample_seq")),
                     ("Lifecycle state", _get(payload, "lifecycle_state")),
+                    ("Telemetry coverage", _get(payload, "telemetry_coverage")),
                     ("Lanes", _get(payload, "lanes") or None),
                 ),
                 style,

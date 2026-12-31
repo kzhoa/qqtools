@@ -129,13 +129,18 @@ blocked, rather than disabled.
 
 `qexp status` and `qexp doctor` also surface `capabilities.idle_job` (`disabled`,
 `healthy`, `degraded`, `blocked`, or `unknown`) independently of primary task
-intake: human output stays quiet when `disabled`, prints a single compact line
-when `healthy`, and shows translated guidance with a `Next:` command (plus an
-admission-impact warning when unresolved ownership or cleanup faults can block
-GPU or CPU training admission) when unhealthy. Compact `-p` project status and
-`qexp status --check` stay focused on the selected scope unless a
-`training_admission_impact: "may_block"` warning applies, and `qexp status --check`
-and `qexp doctor --fix` remain strictly isolated from Idle Job capability status.
+intake: human `status` stays quiet when `disabled`, prints a single compact
+runtime phase line below the regular context line when `healthy` (such as
+`Idle job running (GPU 7)`, `Idle job stopping`, `Idle job preparing`, or
+`Idle job waiting`), and shows translated guidance with a `Next:` command (plus
+an admission-impact warning when unresolved ownership or cleanup faults can block
+GPU or CPU training admission) when unhealthy. `qexp agent status` renders the
+same live phase and unhealthy guidance below the agent health line, and also
+reports `Idle job not configured` or `Idle job disabled` when inactive. Compact
+`-p` project status and `qexp status --check` stay focused on the selected scope
+unless a `training_admission_impact: "may_block"` warning applies, and
+`qexp status --check` and `qexp doctor --fix` remain strictly isolated from Idle
+Job capability status.
 
 When `reason=unknown_demand`, check the latest dispatch errors and local
 ownership evidence. Inspect any reported unregistered partition path under

@@ -1,14 +1,48 @@
 {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "$id": "scheduler.json",
-    "oneOf": [
-        {
+    "definitions": {
+        "epoch_suffix": {
+            "type": "string",
+            "pattern": "^\\s*(?:0*[1-9][0-9]*(?:\\.[0-9]+)?|0+\\.0*[1-9][0-9]*)epoch\\s*$"
+        },
+        "step_on_non_plateau": {
+            "type": [
+                "string",
+                "null"
+            ],
+            "enum": [
+                "optimizer_step",
+                "valid_end",
+                null
+            ],
+            "default": "optimizer_step"
+        },
+        "step_on_plateau": {
+            "type": [
+                "string",
+                "null"
+            ],
+            "enum": [
+                "valid_end",
+                null
+            ],
+            "default": "valid_end"
+        },
+        "step": {
             "type": "object",
             "properties": {
                 "step_size": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "default": 30
+                    "oneOf": [
+                        {
+                            "type": "integer",
+                            "minimum": 1,
+                            "default": 30
+                        },
+                        {
+                            "$ref": "#/definitions/epoch_suffix"
+                        }
+                    ]
                 },
                 "gamma": {
                     "type": "number",
@@ -17,28 +51,48 @@
                     "default": 0.1
                 },
                 "step_on": {
-                    "type": "string",
-                    "enum": [
-                        "optimizer_step",
-                        "valid_end"
-                    ],
-                    "default": "optimizer_step"
+                    "$ref": "#/definitions/step_on_non_plateau"
                 }
             },
             "required": [
                 "step_size"
             ],
+            "if": {
+                "properties": {
+                    "step_on": {
+                        "const": "valid_end"
+                    }
+                },
+                "required": [
+                    "step_on"
+                ]
+            },
+            "then": {
+                "properties": {
+                    "step_size": {
+                        "type": "integer",
+                        "minimum": 1
+                    }
+                }
+            },
             "additionalProperties": false,
             "description": "StepLR scheduler parameters"
         },
-        {
+        "multi_step": {
             "type": "object",
             "properties": {
                 "milestones": {
                     "type": "array",
                     "items": {
-                        "type": "integer",
-                        "minimum": 1
+                        "oneOf": [
+                            {
+                                "type": "integer",
+                                "minimum": 1
+                            },
+                            {
+                                "$ref": "#/definitions/epoch_suffix"
+                            }
+                        ]
                     },
                     "minItems": 1,
                     "default": [
@@ -54,43 +108,51 @@
                     "default": 0.1
                 },
                 "step_on": {
-                    "type": "string",
-                    "enum": [
-                        "optimizer_step",
-                        "valid_end"
-                    ],
-                    "default": "optimizer_step"
+                    "$ref": "#/definitions/step_on_non_plateau"
                 }
             },
             "required": [
                 "milestones"
             ],
+            "if": {
+                "properties": {
+                    "step_on": {
+                        "const": "valid_end"
+                    }
+                },
+                "required": [
+                    "step_on"
+                ]
+            },
+            "then": {
+                "properties": {
+                    "milestones": {
+                        "type": "array",
+                        "items": {
+                            "type": "integer",
+                            "minimum": 1
+                        },
+                        "minItems": 1
+                    }
+                }
+            },
             "additionalProperties": false,
             "description": "MultiStepLR scheduler parameters"
         },
-        {
-            "type": "object",
-            "properties": {
-                "gamma": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 1,
-                    "default": 0.1
-                }
-            },
-            "required": [
-                "gamma"
-            ],
-            "additionalProperties": false,
-            "description": "ExponentialLR scheduler parameters"
-        },
-        {
+        "cosine": {
             "type": "object",
             "properties": {
                 "T_max": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "default": 10
+                    "oneOf": [
+                        {
+                            "type": "integer",
+                            "minimum": 1,
+                            "default": 100
+                        },
+                        {
+                            "$ref": "#/definitions/epoch_suffix"
+                        }
+                    ]
                 },
                 "eta_min": {
                     "type": "number",
@@ -98,21 +160,34 @@
                     "default": 0
                 },
                 "step_on": {
-                    "type": "string",
-                    "enum": [
-                        "optimizer_step",
-                        "valid_end"
-                    ],
-                    "default": "optimizer_step"
+                    "$ref": "#/definitions/step_on_non_plateau"
                 }
             },
             "required": [
                 "T_max"
             ],
+            "if": {
+                "properties": {
+                    "step_on": {
+                        "const": "valid_end"
+                    }
+                },
+                "required": [
+                    "step_on"
+                ]
+            },
+            "then": {
+                "properties": {
+                    "T_max": {
+                        "type": "integer",
+                        "minimum": 1
+                    }
+                }
+            },
             "additionalProperties": false,
             "description": "CosineAnnealingLR scheduler parameters"
         },
-        {
+        "lambda": {
             "type": "object",
             "properties": {
                 "lr_lambda": {
@@ -120,12 +195,7 @@
                     "description": "Deprecated (scheduled for removal in 1.6.0; no longer generated by qConfigGen). Top-level string expressions execute via eval() on trusted inputs only; use optim.phases scheduler 'expr' for fixed-budget curves or pass a pre-built LambdaLR via qWarmupScheduler to train_runner()."
                 },
                 "step_on": {
-                    "type": "string",
-                    "enum": [
-                        "optimizer_step",
-                        "valid_end"
-                    ],
-                    "default": "optimizer_step"
+                    "$ref": "#/definitions/step_on_non_plateau"
                 }
             },
             "required": [
@@ -134,7 +204,7 @@
             "additionalProperties": false,
             "description": "LambdaLR scheduler parameters (deprecated; scheduled for removal in 1.6.0)"
         },
-        {
+        "plateau": {
             "type": "object",
             "properties": {
                 "mode": {
@@ -147,8 +217,8 @@
                 },
                 "factor": {
                     "type": "number",
-                    "minimum": 0,
-                    "maximum": 1,
+                    "exclusiveMinimum": 0,
+                    "exclusiveMaximum": 1,
                     "default": 0.1
                 },
                 "patience": {
@@ -166,105 +236,30 @@
                     "minimum": 0,
                     "default": 0
                 },
-                "step_on": {
-                    "type": "string",
-                    "enum": [
-                        "valid_end"
+                "target": {
+                    "type": [
+                        "string",
+                        "null"
                     ],
-                    "default": "valid_end"
+                    "enum": [
+                        "train_metric",
+                        "val_metric",
+                        "test_metric",
+                        "ema_val_metric",
+                        "ema_test_metric",
+                        null
+                    ],
+                    "default": "val_metric",
+                    "description": "Framework ScoreTarget key monitored by ReduceLROnPlateau (defaults to 'val_metric')"
+                },
+                "step_on": {
+                    "$ref": "#/definitions/step_on_plateau"
                 }
             },
-            "required": [
-                "mode",
-                "factor",
-                "patience"
-            ],
             "additionalProperties": false,
             "description": "ReduceLROnPlateau scheduler parameters"
         },
-        {
-            "type": "object",
-            "properties": {
-                "base_lr": {
-                    "type": "number",
-                    "minimum": 0,
-                    "default": 0.001
-                },
-                "max_lr": {
-                    "type": "number",
-                    "minimum": 0,
-                    "default": 0.1
-                },
-                "step_size_up": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "default": 2000
-                },
-                "step_size_down": {
-                    "type": [
-                        "integer",
-                        "null"
-                    ],
-                    "default": null
-                },
-                "mode": {
-                    "type": "string",
-                    "enum": [
-                        "triangular",
-                        "triangular2",
-                        "exp_range"
-                    ],
-                    "default": "triangular"
-                }
-            },
-            "required": [
-                "base_lr",
-                "max_lr"
-            ],
-            "additionalProperties": false,
-            "description": "CyclicLR scheduler parameters"
-        },
-        {
-            "type": "object",
-            "properties": {
-                "max_lr": {
-                    "type": "number",
-                    "minimum": 0,
-                    "default": 0.1
-                },
-                "total_steps": {
-                    "type": [
-                        "integer",
-                        "null"
-                    ],
-                    "default": null
-                },
-                "pct_start": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 1,
-                    "default": 0.3
-                },
-                "anneal_strategy": {
-                    "type": "string",
-                    "enum": [
-                        "cos",
-                        "linear"
-                    ],
-                    "default": "cos"
-                },
-                "cycle_momentum": {
-                    "type": "boolean",
-                    "default": true
-                }
-            },
-            "required": [
-                "max_lr"
-            ],
-            "additionalProperties": false,
-            "description": "OneCycleLR scheduler parameters"
-        },
-        {
+        "expr": {
             "type": "object",
             "properties": {
                 "expr": {
@@ -283,18 +278,12 @@
                             "default": 100
                         },
                         {
-                            "type": "string",
-                            "pattern": "^(?:[1-9][0-9]*(?:[.][0-9]+)?|0[.]0*[1-9][0-9]*)epoch$"
+                            "$ref": "#/definitions/epoch_suffix"
                         }
                     ]
                 },
                 "step_on": {
-                    "type": "string",
-                    "enum": [
-                        "optimizer_step",
-                        "valid_end"
-                    ],
-                    "default": "optimizer_step"
+                    "$ref": "#/definitions/step_on_non_plateau"
                 }
             },
             "required": [
@@ -321,6 +310,26 @@
             },
             "additionalProperties": false,
             "description": "qSafeExprLR scheduler parameters"
+        }
+    },
+    "oneOf": [
+        {
+            "$ref": "#/definitions/step"
+        },
+        {
+            "$ref": "#/definitions/multi_step"
+        },
+        {
+            "$ref": "#/definitions/cosine"
+        },
+        {
+            "$ref": "#/definitions/lambda"
+        },
+        {
+            "$ref": "#/definitions/plateau"
+        },
+        {
+            "$ref": "#/definitions/expr"
         }
     ]
 }

@@ -546,15 +546,26 @@ def test_real_config_schema():
     }
     assert props["scheduler"]["enum"] == ["constant", "linear", "cosine", "one_minus_sqrt", "expr"]
     patch = props["optimizer_params"]
+    assert patch["type"] == ["object", "null"]
     assert "required" not in patch and patch["additionalProperties"] is False
     assert patch["properties"]["lr"]["minimum"] == 0
     root = optim["properties"]["optimizer_params"]
     assert root["required"] == ["lr"] and root["additionalProperties"] is False
-    assert set(root["properties"]) == {"lr", "weight_decay", "eps", "betas", "amsgrad", "momentum"}
+    assert set(root["properties"]) == {
+        "lr",
+        "weight_decay",
+        "eps",
+        "betas",
+        "amsgrad",
+        "momentum",
+        "dampening",
+        "nesterov",
+        "alpha",
+    }
     assert root["properties"]["lr"]["minimum"] == 1e-8
-    assert set(patch["properties"]) == set(root["properties"]) | {"dampening", "nesterov"}
-    assert props["scheduler_params"] == {"type": "object"}
-    assert "allOf" in phase and len(phase["allOf"]) == 4
+    assert set(patch["properties"]) == set(root["properties"]) - {"alpha"}
+    assert props["scheduler_params"] == {"type": ["object", "null"]}
+    assert "allOf" in phase and len(phase["allOf"]) == 6
     assert props["ema_decay"] == {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}
     assert props["reset_optimizer"] == {"type": "boolean"}
     assert props["until"] == {"$ref": "#/properties/phases/additionalProperties/properties/steps"}

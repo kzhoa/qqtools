@@ -12,22 +12,65 @@ import pytest
 import yaml
 
 
+def _schemas_dir() -> Path:
+    return Path(__file__).resolve().parents[4] / "src/qqtools/plugins/qConfigGen/schemas"
+
+
 def _load_runner_schema():
-    schema_path = Path(__file__).resolve().parents[4] / "src/qqtools/plugins/qConfigGen/schemas/definitions/runner.json"
-    with open(schema_path, "r") as f:
+    with open(_schemas_dir() / "definitions/runner.json", "r") as f:
         return json.load(f)
 
 
 def _load_optim_schema():
-    schema_path = Path(__file__).resolve().parents[4] / "src/qqtools/plugins/qConfigGen/schemas/definitions/optim.json"
-    with open(schema_path, "r") as f:
+    with open(_schemas_dir() / "definitions/optim.json", "r") as f:
         return json.load(f)
 
 
 def _load_qconfig_schema():
-    schema_path = Path(__file__).resolve().parents[4] / "src/qqtools/plugins/qConfigGen/schemas/qConfigSchema.json"
-    with open(schema_path, "r") as f:
+    with open(_schemas_dir() / "qConfigSchema.json", "r") as f:
         return json.load(f)
+
+
+def _build_full_qconfig_validator():
+    """Return a Draft-07 validator with local file-URI registry (or None if jsonschema/referencing absent)."""
+    try:
+        import jsonschema
+        from referencing import Registry, Resource
+        from referencing.jsonschema import DRAFT7
+    except ImportError:
+        return None
+
+    schema_dir = _schemas_dir().resolve()
+    resources = []
+    for path in [schema_dir / "qConfigSchema.json", *(schema_dir / "definitions").glob("*.json")]:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        uri = path.as_uri()
+        if path.name == "qConfigSchema.json":
+            doc = {**doc, "$id": uri}
+        resources.append((uri, Resource.from_contents(doc, default_specification=DRAFT7)))
+    registry = Registry().with_resources(resources)
+    root_doc = json.loads((schema_dir / "qConfigSchema.json").read_text(encoding="utf-8"))
+    root_doc["$id"] = (schema_dir / "qConfigSchema.json").as_uri()
+    return jsonschema.Draft7Validator(root_doc, registry=registry)
+
+
+def _load_yaml_no_duplicate_keys(text: str):
+    """Parse YAML strictly rejecting duplicate mapping keys at every nesting level."""
+
+    class _StrictKeyLoader(yaml.SafeLoader):
+        pass
+
+    def _construct_mapping(loader, node, deep=False):
+        mapping = {}
+        for key_node, value_node in node.value:
+            key = loader.construct_object(key_node, deep=deep)
+            if key in mapping:
+                raise ValueError(f"Duplicate YAML mapping key detected: {key!r}")
+            mapping[key] = loader.construct_object(value_node, deep=deep)
+        return mapping
+
+    _StrictKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_mapping)
+    return yaml.load(text, Loader=_StrictKeyLoader)
 
 
 def test_qcgen_import():
@@ -47,7 +90,11 @@ def test_qcgen_main_callable():
 
 @pytest.mark.parametrize(
     ("prompt_values", "expected_auto_offload"),
-    [(["yes", "", ""], False), (["yes", "", "no"], False), (["yes", "", "yes"], True)],
+    [
+        (["yes", "", "", "", ""], False),
+        (["yes", "", "cpu", "none", "no"], False),
+        (["yes", "", "cpu", "none", "yes"], True),
+    ],
 )
 def test_prompt_ema_params_configures_auto_offload(prompt_values, expected_auto_offload):
     from qqtools.plugins.qConfigGen.pts.optimizerPt import prompt_ema_params
@@ -59,6 +106,8 @@ def test_prompt_ema_params_configures_auto_offload(prompt_values, expected_auto_
         params = prompt_ema_params()
 
     assert params["ema"] is True
+    assert params["device"] == "cpu"
+    assert params["accum_dtype"] is None
     assert params["auto_offload"] is expected_auto_offload
 
 
@@ -239,11 +288,17 @@ def test_runner_schema_requires_mode_specific_boundaries():
     assert "max_steps" not in epoch_branch["required"]
     assert "max_steps" not in step_branch["required"]
     assert "anyOf" in step_branch
-    assert step_branch["properties"]["max_steps"]["type"] == "integer"
+    assert step_branch["properties"]["max_steps"]["type"] == ["integer", "null"]
     assert step_branch["properties"]["max_steps"]["minimum"] == 1
-    assert step_branch["properties"]["max_epochs"]["type"] == "integer"
-    assert {"required": ["max_steps"]} in step_branch["anyOf"]
-    assert {"required": ["max_epochs"]} in step_branch["anyOf"]
+    assert step_branch["properties"]["max_epochs"]["type"] == ["integer", "null"]
+    assert {
+        "required": ["max_steps"],
+        "properties": {"max_steps": {"type": "integer", "minimum": 1}},
+    } in step_branch["anyOf"]
+    assert {
+        "required": ["max_epochs"],
+        "properties": {"max_epochs": {"type": "integer", "minimum": 1}},
+    } in step_branch["anyOf"]
 
 
 def test_runner_schema_describes_step_mode_max_steps_inference():
@@ -320,75 +375,88 @@ def test_prompt_runner_params_can_disable_regular_latest_only():
     from qqtools.plugins.qConfigGen.pts.runnerPt import prompt_runner_params
 
     prompt_values = [
-        "",
-        "",
-        "",
-        "",
-        "",
-        "",
-        "n",
-        "",
-        "",
+        "",  # run_mode (epoch)
+        "",  # max_epochs
+        "",  # eval_interval
+        "",  # clip_grad
+        "",  # accum_grad
+        "",  # save_interval
+        "",  # completion.eval
+        "",  # completion.save
+        "n",  # regular_latest_only
+        "",  # customize checkpoint metric (no)
     ]
 
     with (
         mock.patch("qqtools.plugins.qConfigGen.pts.runnerPt.prompt", side_effect=prompt_values),
         mock.patch("qqtools.plugins.qConfigGen.pts.runnerPt.print_formatted_text"),
-        mock.patch("qqtools.plugins.qConfigGen.pts.runnerPt.prompt_early_stop", return_value={}),
+        mock.patch(
+            "qqtools.plugins.qConfigGen.pts.runnerPt.prompt_early_stop",
+            return_value={"enabled": True, "target": "ema_val_metric", "mode": "max", "min_delta": 0.01, "patience": 5},
+        ),
     ):
         params = prompt_runner_params()
 
-    assert params["regular_latest_only"] is False
+    assert params["checkpoint"] == {
+        "target": "ema_val_metric",
+        "mode": "max",
+        "min_delta": 0.01,
+        "regular_latest_only": False,
+    }
 
 
 def test_prompt_runner_params_accepts_step_mode_secondary_max_epochs():
     from qqtools.plugins.qConfigGen.pts.runnerPt import prompt_runner_params
 
     prompt_values = [
-        "step",
-        "500",
-        "7",
-        "",
-        "",
-        "",
-        "",
-        "y",
-        "",
-        "",
+        "step",  # run_mode
+        "500",  # max_steps
+        "7",  # max_epochs
+        "",  # eval_interval
+        "",  # clip_grad
+        "",  # accum_grad
+        "",  # save_interval
+        "",  # completion.eval
+        "",  # completion.save
+        "y",  # regular_latest_only
+        "",  # customize checkpoint metric (no)
     ]
 
     with (
         mock.patch("qqtools.plugins.qConfigGen.pts.runnerPt.prompt", side_effect=prompt_values),
         mock.patch("qqtools.plugins.qConfigGen.pts.runnerPt.print_formatted_text"),
-        mock.patch("qqtools.plugins.qConfigGen.pts.runnerPt.prompt_early_stop", return_value={}),
+        mock.patch("qqtools.plugins.qConfigGen.pts.runnerPt.prompt_early_stop", return_value={"enabled": False}),
     ):
         params = prompt_runner_params()
 
     assert params["run_mode"] == "step"
     assert params["max_steps"] == 500
     assert params["max_epochs"] == 7
+    assert params["early_stop"] == {"enabled": False}
+    assert "checkpoint" not in params
 
 
 def test_prompt_runner_params_allows_inferred_step_mode_max_steps():
     from qqtools.plugins.qConfigGen.pts.runnerPt import RUN_MODE_DEFAULTS, prompt_runner_params
 
     prompt_values = [
-        "step",
-        "",
-        "7",
-        "",
-        "",
-        "",
-        "",
-        "y",
-        "",
-        "",
+        "step",  # run_mode
+        "",  # max_steps
+        "7",  # max_epochs
+        "",  # eval_interval
+        "",  # clip_grad
+        "",  # accum_grad
+        "",  # save_interval
+        "",  # completion.eval
+        "",  # completion.save
+        "y",  # regular_latest_only
+        "",  # customize checkpoint metric (no)
     ]
 
     with (
         mock.patch("qqtools.plugins.qConfigGen.pts.runnerPt.prompt", side_effect=prompt_values),
         mock.patch("qqtools.plugins.qConfigGen.pts.runnerPt.print_formatted_text"),
-        mock.patch("qqtools.plugins.qConfigGen.pts.runnerPt.prompt_early_stop", return_value={}),
+        mock.patch("qqtools.plugins.qConfigGen.pts.runnerPt.prompt_early_stop", return_value={"enabled": False}),
     ):
         params = prompt_runner_params()
 
@@ -495,29 +563,35 @@ def test_optim_json_loss_schema_structure_and_draft7_validation():
     assert len(defs["combo_loss_head"]["oneOf"]) == 2
 
     loss_prop = optim_schema["properties"]["loss"]
-    assert loss_prop["oneOf"][0] == {"type": "string", "minLength": 1, "pattern": r"\S"}
-    assert loss_prop["oneOf"][1] == {
+    assert loss_prop["oneOf"][0] == {"$ref": "#/definitions/loss_name_leaf"}
+    assert loss_prop["oneOf"][1] == {"$ref": "#/definitions/loss_name_composite"}
+    assert loss_prop["oneOf"][2] == {
         "type": "object",
         "minProperties": 1,
         "additionalProperties": {"$ref": "#/definitions/dict_loss_head"},
     }
 
     all_of = optim_schema["allOf"]
-    assert len(all_of) == 7
-    combo_cond, dict_cond = all_of[:2]
-    combo_pattern = combo_cond["if"]["properties"]["loss"]["pattern"]
-    assert combo_pattern == defs["loss_name_leaf"]["not"]["pattern"]
+    combo_cond = next(
+        rule
+        for rule in all_of
+        if rule.get("if", {}).get("properties", {}).get("loss") == {"$ref": "#/definitions/loss_name_composite"}
+    )
+    dict_cond = next(
+        rule for rule in all_of if rule.get("if", {}).get("properties", {}).get("loss") == {"type": "object"}
+    )
+    combo_pattern = defs["loss_name_composite"]["pattern"]
+    leaf_pattern = defs["loss_name_leaf"]["pattern"]
     for alias in COMPOSITE_ALIASES:
         assert re.search(combo_pattern, alias) is not None
         assert re.search(combo_pattern, alias.upper()) is not None
+        assert re.search(leaf_pattern, alias) is None
     for leaf in LEAF_LOSS_NAMES:
         assert re.search(combo_pattern, leaf) is None
         assert re.search(combo_pattern, leaf.upper()) is None
+        assert re.search(leaf_pattern, leaf) is not None
+        assert re.search(leaf_pattern, leaf.upper()) is not None
 
-    assert combo_cond["if"] == {
-        "properties": {"loss": {"type": "string", "pattern": combo_pattern}},
-        "required": ["loss"],
-    }
     assert combo_cond["then"]["required"] == ["loss_params"]
     assert combo_cond["then"]["properties"]["loss_params"] == {
         "type": "object",
@@ -588,6 +662,8 @@ def test_optim_json_loss_schema_structure_and_draft7_validation():
         {**base_opt, "loss": {"energy": {"name": "huber", "params": {"delta": 0}}}},
         {**base_opt, "loss": {"cls": {"name": "ce", "params": {"label_smoothing": 2}}}},
         {**base_opt, "loss": {"cls": {"name": "FOCAL_LOSS", "params": {"alpha": 0}}}},
+        {**base_opt, "loss": "msse"},
+        {**base_opt, "loss": {"energy": "msse"}},
         {**base_opt, "loss": {"energy": "mse"}, "loss_params": {"delta": 0.1}},
     ]
     for payload in valid_payloads:
@@ -607,7 +683,12 @@ def test_optim_json_builtin_loss_schema_matches_runtime_catalog():
 
     optim_schema = _load_optim_schema()
     defs = optim_schema["definitions"]
-    single_rules = optim_schema["allOf"][2:]
+    single_rules = [
+        rule
+        for rule in optim_schema["allOf"]
+        if isinstance(rule.get("if", {}).get("properties", {}).get("loss"), dict)
+        and "pattern" in rule["if"]["properties"]["loss"]
+    ]
     head_rules = defs["dict_loss_head"]["oneOf"][1]["allOf"]
     assert len(single_rules) == len(head_rules) == 5
 
@@ -727,12 +808,13 @@ def test_prompt_lr_scheduler_params_plateau_forces_valid_end():
     prompt_values = [
         "yes",
         "plateau",
-        "",
-        "",
-        "",
-        "",
-        "",
-        "no",
+        "",  # mode
+        "",  # factor
+        "",  # patience
+        "",  # threshold
+        "",  # min_lr
+        "",  # target
+        "no",  # warmup
     ]
 
     with (
@@ -743,6 +825,7 @@ def test_prompt_lr_scheduler_params_plateau_forces_valid_end():
 
     assert result["scheduler"] == "plateau"
     assert result["scheduler_params"]["mode"] == "min"
+    assert result["scheduler_params"]["target"] == "val_metric"
     assert result["scheduler_params"]["step_on"] == "valid_end"
 
 
@@ -754,13 +837,13 @@ def test_runner_resume_mode_schema():
 
 
 def test_early_stop_enabled_schema():
-    definitions = Path(__file__).resolve().parents[4] / "src/qqtools/plugins/qConfigGen/schemas/definitions"
+    definitions = _schemas_dir() / "definitions"
     schema = json.loads((definitions / "earlystopper.json").read_text())
     assert schema["properties"]["enabled"] == {"type": "boolean", "default": True}
     assert "required" not in schema
     assert schema["if"] == {"properties": {"enabled": {"const": False}}, "required": ["enabled"]}
     assert schema["then"] == {}
-    assert schema["else"]["required"] == ["target", "patience"]
+    assert schema["else"]["required"] == ["patience"]
 
 
 def test_lr_scheduler_pt_removes_lambda():
@@ -796,9 +879,9 @@ def test_lr_scheduler_pt_removes_lambda():
 
 
 def test_scheduler_json_marks_lambda_deprecated():
-    definitions = Path(__file__).resolve().parents[4] / "src/qqtools/plugins/qConfigGen/schemas/definitions"
+    definitions = _schemas_dir() / "definitions"
     schema = json.loads((definitions / "scheduler.json").read_text())
-    lambda_branch = next(branch for branch in schema["oneOf"] if "lr_lambda" in branch.get("properties", {}))
+    lambda_branch = schema["definitions"]["lambda"]
 
     assert "deprecated" in lambda_branch["description"].lower()
     assert "1.6.0" in lambda_branch["description"]
@@ -822,7 +905,7 @@ def test_lr_scheduler_pt_supports_expr():
     assert "Safe AST" in SCHEDULER_DESCRIPTIONS["expr"]
     assert parse_scheduler_input("1 - sqrt(u)", "1 / sqrt(1 + 9 * u)") == "1 - sqrt(u)"
 
-    # Default values
+    # Default values (step_on is prompted first)
     with (
         mock.patch(
             "qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt",
@@ -841,11 +924,11 @@ def test_lr_scheduler_pt_supports_expr():
         },
     }
 
-    # Custom expression and T_max
+    # Custom expression and T_max with valid_end (step_on prompted before expr and T_max)
     with (
         mock.patch(
             "qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt",
-            side_effect=["yes", "expr", "1 - sqrt(u)", "25", "valid_end", "no"],
+            side_effect=["yes", "expr", "valid_end", "1 - sqrt(u)", "25", "no"],
         ),
         mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.print_formatted_text"),
     ):
@@ -861,14 +944,22 @@ def test_lr_scheduler_pt_supports_expr():
     }
 
 
-def _validate_draft7_subset(value, schema: dict) -> bool:
+def _validate_draft7_subset(value, schema: dict, *, root: dict | None = None) -> bool:
     """Single deterministic Draft-07 subset evaluator used when optional jsonschema is absent."""
     import math
     import re
 
+    root = schema if root is None else root
+    if "$ref" in schema:
+        ref = schema["$ref"]
+        if ref.startswith("#/definitions/"):
+            target_name = ref.split("/", 2)[-1]
+            return _validate_draft7_subset(value, root["definitions"][target_name], root=root)
+        raise ValueError(f"Unsupported $ref in subset validator: {ref}")
+
     expected_type = schema.get("type")
     if isinstance(expected_type, list):
-        if not any(_validate_draft7_subset(value, {**schema, "type": t}) for t in expected_type):
+        if not any(_validate_draft7_subset(value, {**schema, "type": t}, root=root) for t in expected_type):
             return False
         expected_type = None
     if expected_type == "null" and value is not None:
@@ -893,25 +984,28 @@ def _validate_draft7_subset(value, schema: dict) -> bool:
     if "enum" in schema and value not in schema["enum"]:
         return False
     is_num = not isinstance(value, bool) and isinstance(value, (int, float))
-    if "minimum" in schema and (not is_num or value < schema["minimum"]):
-        return False
-    if "exclusiveMinimum" in schema and (not is_num or value <= schema["exclusiveMinimum"]):
-        return False
-    if "maximum" in schema and (not is_num or value > schema["maximum"]):
-        return False
-    if "exclusiveMaximum" in schema and (not is_num or value >= schema["exclusiveMaximum"]):
-        return False
-    if "minLength" in schema and (not isinstance(value, str) or len(value) < schema["minLength"]):
-        return False
-    if "maxLength" in schema and (not isinstance(value, str) or len(value) > schema["maxLength"]):
-        return False
-    if "pattern" in schema and (not isinstance(value, str) or re.search(schema["pattern"], value) is None):
-        return False
-    if "minItems" in schema and (not isinstance(value, list) or len(value) < schema["minItems"]):
-        return False
-    if "items" in schema and isinstance(value, list):
-        if not all(_validate_draft7_subset(item, schema["items"]) for item in value):
+    if value is not None:
+        if "minimum" in schema and (not is_num or value < schema["minimum"]):
             return False
+        if "exclusiveMinimum" in schema and (not is_num or value <= schema["exclusiveMinimum"]):
+            return False
+        if "maximum" in schema and (not is_num or value > schema["maximum"]):
+            return False
+        if "exclusiveMaximum" in schema and (not is_num or value >= schema["exclusiveMaximum"]):
+            return False
+    if isinstance(value, str):
+        if "minLength" in schema and len(value) < schema["minLength"]:
+            return False
+        if "maxLength" in schema and len(value) > schema["maxLength"]:
+            return False
+        if "pattern" in schema and re.search(schema["pattern"], value) is None:
+            return False
+    if isinstance(value, list):
+        if "minItems" in schema and len(value) < schema["minItems"]:
+            return False
+        if "items" in schema:
+            if not all(_validate_draft7_subset(item, schema["items"], root=root) for item in value):
+                return False
     if isinstance(value, dict):
         if any(key not in value for key in schema.get("required", ())):
             return False
@@ -919,14 +1013,14 @@ def _validate_draft7_subset(value, schema: dict) -> bool:
         if schema.get("additionalProperties") is False and set(value) - set(props):
             return False
         for k, v in value.items():
-            if k in props and not _validate_draft7_subset(v, props[k]):
+            if k in props and not _validate_draft7_subset(v, props[k], root=root):
                 return False
-    if "oneOf" in schema and sum(_validate_draft7_subset(value, sub) for sub in schema["oneOf"]) != 1:
+    if "oneOf" in schema and sum(_validate_draft7_subset(value, sub, root=root) for sub in schema["oneOf"]) != 1:
         return False
-    if "anyOf" in schema and not any(_validate_draft7_subset(value, sub) for sub in schema["anyOf"]):
+    if "anyOf" in schema and not any(_validate_draft7_subset(value, sub, root=root) for sub in schema["anyOf"]):
         return False
-    if "if" in schema and _validate_draft7_subset(value, schema["if"]):
-        if "then" in schema and not _validate_draft7_subset(value, schema["then"]):
+    if "if" in schema and _validate_draft7_subset(value, schema["if"], root=root):
+        if "then" in schema and not _validate_draft7_subset(value, schema["then"], root=root):
             return False
     return True
 
@@ -934,9 +1028,9 @@ def _validate_draft7_subset(value, schema: dict) -> bool:
 def test_scheduler_json_supports_safe_expr_lr():
     from qqtools.plugins.qConfigGen.pts.lrSchedulerPt import prompt_lr_scheduler_params
 
-    definitions = Path(__file__).resolve().parents[4] / "src/qqtools/plugins/qConfigGen/schemas/definitions"
+    definitions = _schemas_dir() / "definitions"
     schema = json.loads((definitions / "scheduler.json").read_text())
-    expr_branch = next(branch for branch in schema["oneOf"] if "expr" in branch.get("properties", {}))
+    expr_branch = schema["definitions"]["expr"]
 
     assert expr_branch["required"] == ["expr", "T_max"]
     assert expr_branch["additionalProperties"] is False
@@ -946,11 +1040,7 @@ def test_scheduler_json_supports_safe_expr_lr():
     assert expr_branch["properties"]["expr"]["maxLength"] == 128
     assert expr_branch["properties"]["expr"]["pattern"] == r"\S"
     assert expr_branch["properties"]["expr"]["default"] == "1 / sqrt(1 + 9 * u)"
-    assert expr_branch["properties"]["step_on"] == {
-        "type": "string",
-        "enum": ["optimizer_step", "valid_end"],
-        "default": "optimizer_step",
-    }
+    assert expr_branch["properties"]["step_on"] == {"$ref": "#/definitions/step_on_non_plateau"}
     assert expr_branch["properties"]["T_max"]["oneOf"][0] == {"type": "integer", "minimum": 1, "default": 100}
 
     with (
@@ -965,7 +1055,7 @@ def test_scheduler_json_supports_safe_expr_lr():
     with (
         mock.patch(
             "qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt",
-            side_effect=["yes", "expr", "1 - sqrt(u)", "25", "valid_end", "no"],
+            side_effect=["yes", "expr", "valid_end", "1 - sqrt(u)", "25", "no"],
         ),
         mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.print_formatted_text"),
     ):
@@ -976,6 +1066,7 @@ def test_scheduler_json_supports_safe_expr_lr():
         valid_end_payload,
         {"expr": "1 - sqrt(u)", "T_max": "2epoch"},
         {"expr": "1 - sqrt(u)", "T_max": "0.5epoch", "step_on": "optimizer_step"},
+        {"expr": "1 - sqrt(u)", "T_max": "01epoch", "step_on": None},
     ]
     invalid_payloads = [
         {"expr": "1 - sqrt(u)", "T_max": "2epoch", "step_on": "valid_end"},
@@ -988,16 +1079,17 @@ def test_scheduler_json_supports_safe_expr_lr():
     ]
 
     for payload in valid_payloads:
-        assert _validate_draft7_subset(payload, expr_branch) is True, payload
+        assert _validate_draft7_subset(payload, expr_branch, root=schema) is True, payload
     for payload in invalid_payloads:
-        assert _validate_draft7_subset(payload, expr_branch) is False, payload
+        assert _validate_draft7_subset(payload, expr_branch, root=schema) is False, payload
 
     try:
         import jsonschema
     except ImportError:
         return
 
-    validator = jsonschema.Draft7Validator(expr_branch)
+    expr_root = {**expr_branch, "definitions": schema["definitions"]}
+    validator = jsonschema.Draft7Validator(expr_root)
     for payload in valid_payloads:
         assert validator.is_valid(payload), (payload, list(validator.iter_errors(payload)))
     for payload in invalid_payloads:
@@ -1005,23 +1097,29 @@ def test_scheduler_json_supports_safe_expr_lr():
 
 
 def test_scheduler_and_warmup_schemas_align_with_runtime_defaults():
-    definitions = Path(__file__).resolve().parents[4] / "src/qqtools/plugins/qConfigGen/schemas/definitions"
+    definitions = _schemas_dir() / "definitions"
     sched_schema = json.loads((definitions / "scheduler.json").read_text())
     warmup_schema = json.loads((definitions / "warmup.json").read_text())
 
-    # Plateau schema default min_lr aligns with runtime 0
-    plateau_branch = next(b for b in sched_schema["oneOf"] if "patience" in b.get("properties", {}))
+    # Plateau schema default min_lr aligns with runtime 0 and factor is strictly in (0, 1)
+    plateau_branch = sched_schema["definitions"]["plateau"]
     assert plateau_branch["properties"]["min_lr"]["default"] == 0
+    assert plateau_branch["properties"]["factor"]["exclusiveMinimum"] == 0
+    assert plateau_branch["properties"]["factor"]["exclusiveMaximum"] == 1
 
-    # Valid scheduler payloads: omitted gamma, explicit step_on
+    # Valid scheduler payloads: omitted gamma, explicit/null step_on, epoch-suffixes, empty plateau
     valid_scheds = [
+        {},
         {"step_size": 30},
+        {"step_size": "2epoch"},
         {"step_size": 30, "step_on": "optimizer_step"},
         {"step_size": 30, "gamma": 0.5, "step_on": "valid_end"},
         {"milestones": [10, 20]},
+        {"milestones": [10, "2epoch"], "step_on": "optimizer_step"},
         {"milestones": [10, 20], "step_on": "valid_end"},
         {"T_max": 100, "step_on": "optimizer_step"},
-        {"mode": "min", "factor": 0.1, "patience": 5, "step_on": "valid_end"},
+        {"T_max": "5epoch", "step_on": None},
+        {"mode": "min", "factor": 0.1, "patience": 5, "target": "val_metric", "step_on": "valid_end"},
         {"lr_lambda": "lambda e: 0.9 ** e", "step_on": "optimizer_step"},
     ]
     for payload in valid_scheds:
@@ -1029,6 +1127,12 @@ def test_scheduler_and_warmup_schemas_align_with_runtime_defaults():
 
     invalid_scheds = [
         {"mode": "min", "factor": 0.1, "patience": 5, "step_on": "optimizer_step"},
+        {"mode": "min", "factor": 1.0, "patience": 5},
+        {"mode": "min", "factor": 0.0, "patience": 5},
+        {"target": "val_loss"},
+        {"step_size": "2epoch", "step_on": "valid_end"},
+        {"T_max": "5epoch", "step_on": "valid_end"},
+        {"milestones": [10, "2epoch"], "step_on": "valid_end"},
         {"step_size": 30, "step_on": "batch_end"},
     ]
     for payload in invalid_scheds:
@@ -1195,14 +1299,921 @@ def test_optim_schema_validates_ema_params_strictly():
 def test_prompt_ema_params_validates_open_interval_decay():
     from qqtools.plugins.qConfigGen.pts.optimizerPt import prompt_ema_params
 
-    prompt_values = ["yes", "0", "1", "nan", "inf", "0.999", ""]
+    prompt_values = ["yes", "0", "1", "nan", "inf", "0.999", "", "", ""]
     with (
         mock.patch("qqtools.plugins.qConfigGen.pts.optimizerPt.prompt", side_effect=prompt_values) as mock_prompt,
         mock.patch("qqtools.plugins.qConfigGen.pts.optimizerPt.print_formatted_text") as mock_print,
     ):
         params = prompt_ema_params()
 
-    assert params == {"ema": True, "ema_decay": 0.999, "auto_offload": False}
+    assert params == {
+        "ema": True,
+        "ema_decay": 0.999,
+        "device": "cpu",
+        "accum_dtype": None,
+        "auto_offload": False,
+    }
     assert mock_prompt.call_count == len(prompt_values)
     printed = " ".join(" ".join(str(a) for a in call.args) for call in mock_print.call_args_list)
     assert "(0, 1)" in printed
+
+
+def test_score_target_enum_matches_runtime_across_schemas_and_validators():
+    from qqtools.plugins.qConfigGen.pts._validators import SCORE_TARGET_CHOICES
+    from qqtools.plugins.qpipeline.runner.runner_utils.evaluation import ScoreTarget
+
+    expected = [target.value for target in ScoreTarget]
+    assert list(SCORE_TARGET_CHOICES) == expected
+
+    earlystop_schema = json.loads((_schemas_dir() / "definitions/earlystopper.json").read_text())
+    runner_schema = _load_runner_schema()
+    scheduler_schema = json.loads((_schemas_dir() / "definitions/scheduler.json").read_text())
+
+    assert earlystop_schema["properties"]["target"]["type"] == "string"
+    assert earlystop_schema["properties"]["target"]["enum"] == expected
+    assert runner_schema["properties"]["checkpoint"]["properties"]["target"]["enum"] == expected
+    assert scheduler_schema["definitions"]["plateau"]["properties"]["target"]["enum"] == [*expected, None]
+
+
+def test_qconfig_schema_structural_invariants():
+    root_schema = _load_qconfig_schema()
+    assert set(root_schema["required"]) == {"seed", "log_dir", "task", "optim", "runner"}
+    assert root_schema["properties"]["print_freq"]["minimum"] == 1
+    assert root_schema["properties"]["render_type"]["enum"] == ["auto", "plain", "tqdm", "rich"]
+    assert "use_warmup" not in _load_optim_schema()["properties"]
+
+
+def test_full_qconfig_schema_draft7_matrix():
+    validator = _build_full_qconfig_validator()
+    if validator is None:
+        pytest.skip("jsonschema/referencing not installed in this environment")
+
+    base = {
+        "seed": 42,
+        "log_dir": "./logs/exp",
+        "print_freq": 10,
+        "render_type": "auto",
+        "task": {"dataset": "qm9", "dataloader": {"batch_size": 32}},
+        "optim": {"loss": "mse", "optimizer": "adamw", "optimizer_params": {"lr": 1e-3}},
+        "runner": {"run_mode": "epoch", "max_epochs": 10, "early_stop": {"patience": 5}},
+    }
+
+    valid_docs = [
+        base,
+        {**base, "ckp_file": None, "init_file": None, "model": None},
+        {
+            **base,
+            "task": {"dataset": "qm9", "target": "homo", "dataloader": {"batch_size": 32, "eval_batch_size": None}},
+        },
+        {
+            **base,
+            "optim": {
+                **base["optim"],
+                "scheduler": None,
+                "scheduler_params": None,
+                "warmup_params": None,
+                "ema_params": None,
+            },
+        },
+        {**base, "optim": {**base["optim"], "scheduler": None, "scheduler_params": {"step_on": "optimizer_step"}}},
+        {**base, "optim": {**base["optim"], "scheduler": "", "scheduler_params": {"step_on": "optimizer_step"}}},
+        {
+            **base,
+            "optim": {
+                **base["optim"],
+                "scheduler": None,
+                "scheduler_params": {"step_on": "optimizer_step"},
+                "phases": {"hold": {"scheduler": "constant"}},
+            },
+        },
+        {
+            **base,
+            "optim": {
+                **base["optim"],
+                "scheduler": None,
+                "phases": {
+                    "a": {"scheduler": "constant", "optimizer_params": None, "scheduler_params": None},
+                    "b": {"scheduler": "linear", "scheduler_params": None},
+                    "c": {"scheduler": "cosine", "scheduler_params": None},
+                    "d": {"scheduler": "one_minus_sqrt", "scheduler_params": None},
+                },
+            },
+        },
+        {
+            **base,
+            "optim": {
+                **base["optim"],
+                "optimizer": "sgd",
+                "optimizer_params": {"lr": 1e-2, "momentum": 0.9},
+                "phases": {"a": {"scheduler": "constant", "optimizer_params": {"nesterov": True}}},
+            },
+        },
+        {**base, "optim": {**base["optim"], "scheduler": "step", "scheduler_params": {"step_size": "2epoch"}}},
+        {
+            **base,
+            "optim": {**base["optim"], "scheduler": "cosine", "scheduler_params": {"T_max": "5epoch", "step_on": None}},
+        },
+        {
+            **base,
+            "optim": {
+                **base["optim"],
+                "scheduler": "multi_step",
+                "scheduler_params": {"milestones": [10, "01epoch", " 2epoch "]},
+            },
+        },
+        {**base, "optim": {**base["optim"], "scheduler": "plateau"}},
+        {**base, "optim": {**base["optim"], "scheduler": "plateau", "scheduler_params": None}},
+        {
+            **base,
+            "optim": {
+                **base["optim"],
+                "scheduler": "plateau",
+                "scheduler_params": {"target": "ema_val_metric", "factor": 0.5},
+            },
+        },
+        {
+            **base,
+            "optim": {**base["optim"], "scheduler": "lambda", "scheduler_params": {"lr_lambda": "lambda e: 0.95 ** e"}},
+        },
+        {
+            **base,
+            "optim": {
+                **base["optim"],
+                "optimizer": "sgd",
+                "optimizer_params": {"lr": 1e-2, "momentum": 0.9, "dampening": 0.0, "nesterov": True},
+            },
+        },
+        {
+            **base,
+            "optim": {
+                **base["optim"],
+                "optimizer": "rmsprop",
+                "optimizer_params": {"lr": 1e-3, "alpha": 0.99, "momentum": 0.0},
+            },
+        },
+        {
+            **base,
+            "optim": {
+                **base["optim"],
+                "scheduler": None,
+                "phases": {"hold": {"scheduler": "constant", "optimizer_params": None, "scheduler_params": None}},
+            },
+        },
+        {
+            **base,
+            "optim": {
+                **base["optim"],
+                "ema_params": {"ema": True, "device": "model", "accum_dtype": "float64", "auto_offload": False},
+                "phases": {"hold": {"scheduler": "constant", "ema_decay": 0.995}},
+            },
+        },
+        {
+            **base,
+            "optim": {**base["optim"], "loss": {"loss1": "mae", "loss2": {"name": "huber", "params": {"delta": 0.1}}}},
+        },
+        {
+            **base,
+            "runner": {
+                "run_mode": "step",
+                "max_steps": None,
+                "max_epochs": 10,
+                "eval_interval": "0.5epoch",
+                "save_interval": "1epoch",
+                "early_stop": {"enabled": False},
+                "checkpoint": None,
+            },
+        },
+        {
+            **base,
+            "runner": {
+                "run_mode": "step",
+                "max_steps": 500,
+                "max_epochs": None,
+                "early_stop": {"enabled": True, "patience": 3},
+            },
+        },
+        {**base, "ckp_file": "./parent/ckp.pt", "runner": {**base["runner"], "resume_mode": "fork"}},
+    ]
+
+    invalid_docs = [
+        {k: v for k, v in base.items() if k != "task"},
+        {**base, "task": {"dataloader": {"batch_size": 32}}},
+        {**base, "task": {"dataset": "", "dataloader": {"batch_size": 32}}},
+        {**base, "print_freq": 0},
+        {**base, "render_type": "fancy"},
+        {**base, "ckp_file": ""},
+        {**base, "runner": {**base["runner"], "resume_mode": "fork"}},
+        {**base, "ckp_file": None, "runner": {**base["runner"], "resume_mode": "fork"}},
+        {**base, "optim": {**base["optim"], "use_warmup": True}},
+        {**base, "optim": {**base["optim"], "loss": "msse"}},
+        {**base, "optim": {**base["optim"], "loss": {"loss1": "msse"}}},
+        {**base, "optim": {**base["optim"], "scheduler": "step"}},
+        {**base, "optim": {**base["optim"], "scheduler": "step", "scheduler_params": {}}},
+        {**base, "optim": {**base["optim"], "scheduler": "multi_step", "scheduler_params": None}},
+        {**base, "optim": {**base["optim"], "scheduler": "expr", "scheduler_params": {"T_max": 100}}},
+        {**base, "optim": {**base["optim"], "scheduler": "plateau", "scheduler_params": {"step_size": 10}}},
+        {**base, "optim": {**base["optim"], "scheduler": "plateau", "scheduler_params": {"factor": 1.0}}},
+        {**base, "optim": {**base["optim"], "scheduler": "plateau", "scheduler_params": {"target": "val_loss"}}},
+        {**base, "optim": {**base["optim"], "optimizer": "adamw", "optimizer_params": {"lr": 1e-3, "momentum": 0.9}}},
+        {
+            **base,
+            "optim": {**base["optim"], "optimizer": "sgd", "optimizer_params": {"lr": 1e-2, "betas": [0.9, 0.999]}},
+        },
+        {
+            **base,
+            "optim": {**base["optim"], "optimizer": "rmsprop", "optimizer_params": {"lr": 1e-3, "nesterov": True}},
+        },
+        {**base, "optim": {**base["optim"], "optimizer": "rmsprop", "phases": {"hold": {"scheduler": "constant"}}}},
+        {**base, "optim": {**base["optim"], "optimizer": "rmsprop", "scheduler": "warmup(10) -> cosine(10)"}},
+        {**base, "optim": {**base["optim"], "phases": {"hold": {"scheduler": "constant", "ema_decay": 0.99}}}},
+        {
+            **base,
+            "optim": {
+                **base["optim"],
+                "ema_params": {"ema": False},
+                "phases": {"hold": {"scheduler": "constant", "ema_decay": 0.99}},
+            },
+        },
+        {**base, "optim": {**base["optim"], "ema_params": {"ema": True, "device": "model", "auto_offload": True}}},
+        {**base, "seed": 4294967296},
+        {**base, "optim": {**base["optim"], "scheduler": None, "scheduler_params": {"target": "val_loss"}}},
+        {
+            **base,
+            "optim": {
+                **base["optim"],
+                "phases": {"a": {"scheduler": "constant", "optimizer": "adam", "optimizer_params": {"momentum": 0.9}}},
+            },
+        },
+        {
+            **base,
+            "optim": {
+                **base["optim"],
+                "phases": {
+                    "a": {"scheduler": "constant", "optimizer": "sgd", "optimizer_params": {"betas": [0.9, 0.999]}}
+                },
+            },
+        },
+        {**base, "optim": {**base["optim"], "optimizer": "sgd", "optimizer_params": {"lr": 1e-2, "nesterov": True}}},
+        {
+            **base,
+            "optim": {
+                **base["optim"],
+                "optimizer": "sgd",
+                "optimizer_params": {"lr": 1e-2, "momentum": 0.0, "nesterov": True},
+            },
+        },
+        {
+            **base,
+            "optim": {
+                **base["optim"],
+                "optimizer": "sgd",
+                "optimizer_params": {"lr": 1e-2, "momentum": 0.9, "dampening": 0.1, "nesterov": True},
+            },
+        },
+        {
+            **base,
+            "optim": {
+                **base["optim"],
+                "optimizer": "sgd",
+                "optimizer_params": {"lr": 1e-2, "momentum": 0.9},
+                "phases": {"a": {"scheduler": "constant", "optimizer_params": {"momentum": 0.0, "nesterov": True}}},
+            },
+        },
+        {
+            **base,
+            "optim": {
+                **base["optim"],
+                "optimizer": "sgd",
+                "optimizer_params": {"lr": 1e-2, "momentum": 0.9},
+                "phases": {"a": {"scheduler": "constant", "optimizer_params": {"dampening": 0.1, "nesterov": True}}},
+            },
+        },
+        {**base, "optim": {**base["optim"], "phases": {"a": {"scheduler": "expr", "scheduler_params": None}}}},
+        {
+            **base,
+            "optim": {
+                **base["optim"],
+                "phases": {"a": {"scheduler": "linear", "scheduler_params": {"end_factor": 0.1, "eta_min": 0.0}}},
+            },
+        },
+        {**base, "runner": {**base["runner"], "early_stop": {"target": None, "patience": 5}}},
+        {**base, "runner": {**base["runner"], "early_stop": {"target": "val_loss", "patience": 5}}},
+        {**base, "runner": {**base["runner"], "checkpoint": {"target": "val_auc"}}},
+        {**base, "runner": {**base["runner"], "eval_interval": "0.5epoch"}},
+        {**base, "runner": {**base["runner"], "save_interval": "1epoch"}},
+        {
+            **base,
+            "runner": {"run_mode": "step", "max_steps": None, "max_epochs": None, "early_stop": {"enabled": False}},
+        },
+    ]
+
+    for doc in valid_docs:
+        assert validator.is_valid(doc), (doc, list(validator.iter_errors(doc)))
+    for doc in invalid_docs:
+        assert not validator.is_valid(doc), doc
+
+
+def test_prompt_early_stop_emits_explicit_disabled_and_validates_score_targets():
+    from qqtools.plugins.qConfigGen.pts.earlystopPt import prompt_early_stop
+
+    with (
+        mock.patch("qqtools.plugins.qConfigGen.pts.earlystopPt.prompt", side_effect=["no"]),
+        mock.patch("qqtools.plugins.qConfigGen.pts.earlystopPt.print_formatted_text"),
+    ):
+        assert prompt_early_stop() == {"enabled": False}
+
+    with (
+        mock.patch(
+            "qqtools.plugins.qConfigGen.pts.earlystopPt.prompt",
+            side_effect=[
+                "yes",
+                "val_loss",
+                "ema_val_metric",
+                "max",
+                "0",
+                "8",
+                "-1",
+                "0.01",
+                "nan",
+                "0.1",
+                "0.05",
+                "0.9",
+            ],
+        ),
+        mock.patch("qqtools.plugins.qConfigGen.pts.earlystopPt.print_formatted_text"),
+    ):
+        enabled = prompt_early_stop()
+
+    assert enabled == {
+        "enabled": True,
+        "target": "ema_val_metric",
+        "mode": "max",
+        "patience": 8,
+        "min_delta": 0.01,
+        "lower_bound": 0.1,
+        "upper_bound": 0.9,
+    }
+
+
+def test_prompt_ema_device_model_disables_auto_offload_and_supports_accum_dtype():
+    from qqtools.plugins.qConfigGen.pts.optimizerPt import prompt_ema_params
+
+    with (
+        mock.patch(
+            "qqtools.plugins.qConfigGen.pts.optimizerPt.prompt",
+            side_effect=["yes", "0.995", "gpu", "model", "fp64", "float64"],
+        ),
+        mock.patch("qqtools.plugins.qConfigGen.pts.optimizerPt.print_formatted_text"),
+    ):
+        params = prompt_ema_params()
+
+    assert params == {
+        "ema": True,
+        "ema_decay": 0.995,
+        "device": "model",
+        "accum_dtype": "float64",
+        "auto_offload": False,
+    }
+
+
+def test_prompt_optimizer_validates_betas_and_sgd_nesterov_rules():
+    from qqtools.plugins.qConfigGen.pts.optimizerPt import prompt_optimizer_params
+
+    # AdamW rejects 3-element betas and beta >= 1, accepts valid list[float] and explicit 'y' bool
+    with (
+        mock.patch(
+            "qqtools.plugins.qConfigGen.pts.optimizerPt.prompt",
+            side_effect=["adamw", "nan", "1e-3", "-1", "0", "0.9, 1.0", "0.9, 0.98, 0.99", "0.9, 0.98", "", "y"],
+        ),
+        mock.patch("qqtools.plugins.qConfigGen.pts.optimizerPt.print_formatted_text"),
+    ):
+        adamw = prompt_optimizer_params()
+
+    assert adamw == {
+        "optimizer": "adamw",
+        "optimizer_params": {
+            "lr": 1e-3,
+            "weight_decay": 0.0,
+            "betas": [0.9, 0.98],
+            "eps": 1e-8,
+            "amsgrad": True,
+        },
+    }
+
+    # SGD rejects nesterov=True when dampening > 0, accepts False
+    with (
+        mock.patch(
+            "qqtools.plugins.qConfigGen.pts.optimizerPt.prompt",
+            side_effect=["sgd", "0.01", "0.9", "0.1", "0.0", "yes", "no"],
+        ),
+        mock.patch("qqtools.plugins.qConfigGen.pts.optimizerPt.print_formatted_text"),
+    ):
+        sgd = prompt_optimizer_params()
+
+    assert sgd == {
+        "optimizer": "sgd",
+        "optimizer_params": {
+            "lr": 0.01,
+            "momentum": 0.9,
+            "dampening": 0.1,
+            "weight_decay": 0.0,
+            "nesterov": False,
+        },
+    }
+
+
+def test_prompt_lr_scheduler_multistep_ints_epoch_suffix_and_phased_rmsprop_guard():
+    from qqtools.plugins.qConfigGen.pts.lrSchedulerPt import prompt_lr_scheduler_params
+    from qqtools.plugins.qConfigGen.templates import TEMPLATE_OPTIM_PHASES
+
+    # Multi-step milestones parse as ints and epoch-suffix strings (never floats), and warmup accepts epoch suffix
+    with (
+        mock.patch(
+            "qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt",
+            side_effect=[
+                "standard",
+                "multi_step",
+                "optimizer_step",
+                "30, 2epoch, 90",
+                "0.2",
+                "yes",
+                "0.1epoch",
+                "0",
+                "0.05",
+            ],
+        ),
+        mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.print_formatted_text"),
+    ):
+        ms = prompt_lr_scheduler_params()
+
+    assert ms == {
+        "scheduler": "multi_step",
+        "scheduler_params": {
+            "step_on": "optimizer_step",
+            "milestones": [30, "2epoch", 90],
+            "gamma": 0.2,
+        },
+        "warmup_params": {
+            "warmup_steps": "0.1epoch",
+            "warmup_factor": 0.05,
+        },
+    }
+    assert type(ms["scheduler_params"]["milestones"][0]) is int
+
+    # Phased mode rejects rmsprop, succeeds for adamw
+    templates_rmsprop: list[str] = []
+    with (
+        mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt", side_effect=["phased", "none"]),
+        mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.print_formatted_text") as mock_print,
+    ):
+        assert prompt_lr_scheduler_params(optimizer="rmsprop", templates_out=templates_rmsprop) == {}
+    assert templates_rmsprop == []
+    printed = " ".join(" ".join(str(a) for a in call.args) for call in mock_print.call_args_list)
+    assert "rmsprop" in printed
+
+    templates_adamw: list[str] = []
+    with (
+        mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt", side_effect=["phased"]),
+        mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.print_formatted_text"),
+    ):
+        assert prompt_lr_scheduler_params(optimizer="adamw", templates_out=templates_adamw) == {}
+    assert templates_adamw == [TEMPLATE_OPTIM_PHASES]
+
+
+def test_prompt_runner_fork_validation_and_epoch_suffix_intervals(tmp_path):
+    from qqtools.plugins.qConfigGen.pts.runnerPt import prompt_runner_params
+
+    parent_dir = tmp_path / "parent"
+    parent_dir.mkdir()
+    ckp = parent_dir / "ckp.pt"
+    ckp.write_text("stub", encoding="utf-8")
+    child_dir = tmp_path / "child"
+
+    # Same log_dir rejects fork, falls back to resume
+    with (
+        mock.patch(
+            "qqtools.plugins.qConfigGen.pts.runnerPt.prompt",
+            side_effect=[
+                "fork",  # rejected: same dir
+                "resume",
+                "epoch",
+                "10",
+                "0.5epoch",  # rejected in epoch mode
+                "2",
+                "0.01",  # rejected: clip_grad < 0.1
+                "1.0",
+                "",  # accum_grad
+                "",  # save_interval
+                "",  # completion.eval
+                "",  # completion.save
+                "y",  # regular_latest_only
+                "n",  # customize checkpoint
+            ],
+        ),
+        mock.patch("qqtools.plugins.qConfigGen.pts.runnerPt.print_formatted_text"),
+        mock.patch("qqtools.plugins.qConfigGen.pts.runnerPt.prompt_early_stop", return_value={"enabled": False}),
+    ):
+        resumed = prompt_runner_params(ckp_file=str(ckp), log_dir=str(parent_dir))
+
+    assert "resume_mode" not in resumed
+    assert resumed["eval_interval"] == 2
+    assert resumed["clip_grad"] == 1.0
+
+    # Distinct child dir accepts fork and step-mode epoch-suffix intervals
+    with (
+        mock.patch(
+            "qqtools.plugins.qConfigGen.pts.runnerPt.prompt",
+            side_effect=[
+                "fork",
+                "step",
+                "1000",
+                "",  # max_epochs
+                "0.5epoch",  # eval_interval
+                "",  # clip_grad
+                "2",  # accum_grad
+                "1epoch",  # save_interval
+                "y",  # completion.eval
+                "y",  # completion.save
+                "y",  # regular_latest_only
+                "y",  # customize checkpoint
+                "ema_val_metric",
+                "min",
+                "0.001",
+            ],
+        ),
+        mock.patch("qqtools.plugins.qConfigGen.pts.runnerPt.print_formatted_text"),
+        mock.patch("qqtools.plugins.qConfigGen.pts.runnerPt.prompt_early_stop", return_value={"enabled": False}),
+    ):
+        forked = prompt_runner_params(ckp_file=str(ckp), log_dir=str(child_dir))
+
+    assert forked["resume_mode"] == "fork"
+    assert forked["eval_interval"] == "0.5epoch"
+    assert forked["save_interval"] == "1epoch"
+    assert forked["checkpoint"] == {
+        "target": "ema_val_metric",
+        "mode": "min",
+        "min_delta": 0.001,
+        "regular_latest_only": True,
+    }
+
+
+def test_prompt_global_and_task_validation_and_clean_defaults(tmp_path):
+    from qqtools.plugins.qConfigGen.pts.globalPt import prompt_global_params
+    from qqtools.plugins.qConfigGen.pts.taskPt import prompt_task_params
+
+    ckp = tmp_path / "model.pt"
+    ckp.write_text("stub", encoding="utf-8")
+
+    # Negative seed, overflow uint32 seed, coercible log_dir, and zero print_freq rejected; init_file skipped when ckp_file is set
+    with (
+        mock.patch(
+            "qqtools.plugins.qConfigGen.pts.globalPt.prompt",
+            side_effect=["-1", "4294967296", "7", "2025e2", "none", "", "0", "20", str(ckp), "rich"],
+        ),
+        mock.patch("qqtools.plugins.qConfigGen.pts.globalPt.print_formatted_text"),
+    ):
+        global_cfg = prompt_global_params()
+
+    assert global_cfg == {
+        "seed": 7,
+        "log_dir": "./logs/experiment",
+        "print_freq": 20,
+        "ckp_file": str(ckp),
+        "render_type": "rich",
+    }
+    assert "init_file" not in global_cfg
+
+    # Dataset rejects 'none' and scientific notation; target rejects '1e-3'
+    with (
+        mock.patch(
+            "qqtools.plugins.qConfigGen.pts.taskPt.prompt",
+            side_effect=["none", "1e-3", "", "1e-3", "energy", "", "", "", ""],
+        ),
+        mock.patch("qqtools.plugins.qConfigGen.pts.taskPt.print_formatted_text"),
+    ):
+        task_cfg = prompt_task_params()
+
+    assert task_cfg == {
+        "dataset": "custom",
+        "target": "energy",
+        "dataloader": {"batch_size": 32, "num_workers": 4, "pin_memory": True},
+    }
+    assert "node_aligned_output_keys" not in task_cfg
+
+
+def test_dump_yaml_with_gaps_comments_and_edge_cases(tmp_path):
+    from qqtools.plugins.qConfigGen.main import dump_yaml_with_gaps
+    from qqtools.plugins.qConfigGen.templates import (
+        HEADER_BASE_COMMENT,
+        TASK_NODE_ALIGNED_COMMENT,
+        TEMPLATE_OPTIM_MULTI_HEAD_LOSS,
+        TEMPLATE_OPTIM_PHASES,
+        build_section_comments,
+    )
+
+    cfg = {
+        "seed": 42,
+        "log_dir": "./logs",
+        "task": {"dataset": "qm9", "dataloader": {"batch_size": 16}},
+        "optim": {"loss": {"loss1": "mae", "loss2": "mse"}, "optimizer": "adamw", "optimizer_params": {"lr": 1e-3}},
+        "runner": {"run_mode": "epoch", "max_epochs": 10, "early_stop": {"enabled": False}},
+    }
+    out = tmp_path / "out.yaml"
+    section_comments = build_section_comments([TEMPLATE_OPTIM_PHASES, TEMPLATE_OPTIM_MULTI_HEAD_LOSS])
+    dump_yaml_with_gaps(
+        cfg,
+        str(out),
+        order=["seed", "log_dir", "runner", "task", "optim"],
+        gap_lines=0,
+        header_comment=HEADER_BASE_COMMENT,
+        section_comments=section_comments,
+    )
+
+    text = out.read_text(encoding="utf-8")
+    assert text.startswith("# Optional config inheritance:")
+    assert "# $BASE: ./base.yaml\n" in text
+    assert TASK_NODE_ALIGNED_COMMENT in text
+    assert "--- Multi-Head Loss Guidance ---" in text
+    assert "--- Phased Optimization Standard Examples" in text
+    assert text.endswith("\n") and not text.endswith("\n\n")
+    # Custom order puts runner before task before optim
+    assert text.index("runner:") < text.index("task:") < text.index("optim:")
+    parsed = _load_yaml_no_duplicate_keys(text)
+    assert parsed == cfg
+
+    # Partial or empty order preserves unspecified sections and deduplicates repeated keys
+    partial_out = tmp_path / "partial_order.yaml"
+    dump_yaml_with_gaps(cfg, str(partial_out), order=["seed", "seed", "log_dir"], gap_lines=1)
+    assert _load_yaml_no_duplicate_keys(partial_out.read_text(encoding="utf-8")) == cfg
+
+    empty_out = tmp_path / "empty_order.yaml"
+    dump_yaml_with_gaps(cfg, str(empty_out), order=[], gap_lines=1)
+    assert _load_yaml_no_duplicate_keys(empty_out.read_text(encoding="utf-8")) == cfg
+
+    # Nonstandard section comment is preserved with default order=None as well as explicit order
+    nonstandard_out = tmp_path / "nonstandard_comment.yaml"
+    dump_yaml_with_gaps(cfg, str(nonstandard_out), order=None, section_comments={"seed": "# custom seed note"})
+    nonstandard_text = nonstandard_out.read_text(encoding="utf-8")
+    assert "# custom seed note" in nonstandard_text
+    assert _load_yaml_no_duplicate_keys(nonstandard_text) == cfg
+
+
+def test_prompt_lr_scheduler_expr_rejects_bare_numeric_and_roundtrips_with_load_yaml(tmp_path):
+    import torch
+
+    import qqtools as qt
+    from qqtools.plugins.qConfigGen.main import dump_yaml_with_gaps
+    from qqtools.plugins.qConfigGen.pts.lrSchedulerPt import prompt_lr_scheduler_params
+    from qqtools.plugins.qpipeline.entry_utils.scheduler import prepare_scheduler, qSafeExprLR
+
+    with (
+        mock.patch(
+            "qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt",
+            side_effect=["standard", "expr", "optimizer_step", "1e-3", "none", "(1e-3)", "20", "no"],
+        ),
+        mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.print_formatted_text") as mock_print,
+    ):
+        sched_cfg = prompt_lr_scheduler_params()
+
+    assert sched_cfg["scheduler_params"]["expr"] == "(1e-3)"
+    printed = " ".join(" ".join(str(a) for a in call.args) for call in mock_print.call_args_list)
+    assert "(1e-3)" in printed
+
+    yaml_path = tmp_path / "expr_const.yaml"
+    dump_yaml_with_gaps(
+        {"optim": {**sched_cfg, "loss": "mse", "optimizer": "adamw", "optimizer_params": {"lr": 1e-3}}},
+        str(yaml_path),
+    )
+    loaded = qt.qDict(qt.load_yaml(str(yaml_path)))
+    assert isinstance(loaded.optim.scheduler_params.expr, str)
+    param = torch.nn.Parameter(torch.ones(1))
+    opt = torch.optim.AdamW([param], lr=1e-3)
+    built = prepare_scheduler(loaded, opt)
+    assert isinstance(built.main_scheduler, qSafeExprLR)
+
+
+def _uncomment_template_option(yaml_text: str, start_marker: str, end_marker: str | None) -> str:
+    """Strip exactly one '# ' prefix from YAML lines inside a named template option block."""
+    lines = yaml_text.splitlines()
+    out: list[str] = []
+    in_block = False
+    for line in lines:
+        if start_marker in line:
+            in_block = True
+            out.append(line)
+            continue
+        if in_block and end_marker is not None and end_marker in line:
+            in_block = False
+            out.append(line)
+            continue
+        if in_block:
+            stripped = line.lstrip()
+            # Preserve prose/double-comment lines ('  #', '  # ...' prose, '  ## ...')
+            if stripped == "#" or stripped.startswith("##") or stripped.startswith("# Omit "):
+                out.append(line)
+                continue
+            if line.startswith("  # "):
+                out.append("  " + line[4:])
+                continue
+            in_block = False
+        out.append(line)
+    return "\n".join(out) + "\n"
+
+
+def _run_wizard_with_inputs(inputs: list[str], output_path: Path) -> int:
+    """Run qConfigGen.main end-to-end, mocking only interactive prompt/UI calls."""
+    from contextlib import ExitStack
+
+    from qqtools.plugins.qConfigGen.main import main
+
+    input_iter = iter(inputs)
+
+    def _consume_prompt(*_args, **_kwargs):
+        return next(input_iter)
+
+    prompt_targets = (
+        "qqtools.plugins.qConfigGen.pts.globalPt.prompt",
+        "qqtools.plugins.qConfigGen.pts.taskPt.prompt",
+        "qqtools.plugins.qConfigGen.pts.optimizerPt.prompt",
+        "qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt",
+        "qqtools.plugins.qConfigGen.pts.modelPt.prompt",
+        "qqtools.plugins.qConfigGen.pts.runnerPt.prompt",
+        "qqtools.plugins.qConfigGen.pts.earlystopPt.prompt",
+    )
+    print_targets = (
+        "qqtools.plugins.qConfigGen.main.print_formatted_text",
+        "qqtools.plugins.qConfigGen.pts.globalPt.print_formatted_text",
+        "qqtools.plugins.qConfigGen.pts.taskPt.print_formatted_text",
+        "qqtools.plugins.qConfigGen.pts.optimizerPt.print_formatted_text",
+        "qqtools.plugins.qConfigGen.pts.lrSchedulerPt.print_formatted_text",
+        "qqtools.plugins.qConfigGen.pts.modelPt.print_formatted_text",
+        "qqtools.plugins.qConfigGen.pts.runnerPt.print_formatted_text",
+        "qqtools.plugins.qConfigGen.pts.earlystopPt.print_formatted_text",
+    )
+
+    with ExitStack() as stack:
+        for target in prompt_targets:
+            stack.enter_context(mock.patch(target, side_effect=_consume_prompt))
+        for target in print_targets:
+            stack.enter_context(mock.patch(target))
+        stack.enter_context(mock.patch("qqtools.plugins.qConfigGen.main.pretty.install"))
+        return main(["-o", str(output_path)])
+
+
+def test_end_to_end_wizard_default_and_templates_roundtrip(tmp_path):
+    """Unmocked end-to-end wizard test validating raw YAML, load_yaml(), uncommented templates, schema, and runtime."""
+    import torch.nn as nn
+
+    import qqtools as qt
+    from qqtools.plugins.qpipeline.entry_utils.loss import prepare_loss
+    from qqtools.plugins.qpipeline.entry_utils.phased_optim import compile_optim_phase_plan
+
+    validator = _build_full_qconfig_validator()
+
+    # Case 1: Full default interactive walkthrough
+    default_out = tmp_path / "default.yaml"
+    default_inputs = [
+        "",  # seed
+        "",  # log_dir
+        "",  # print_freq
+        "",  # ckp_file
+        "",  # init_file
+        "",  # render_type
+        "",  # task.dataset (defaults to 'custom')
+        "",  # task.target
+        "",  # batch_size
+        "",  # eval_batch_size
+        "",  # num_workers
+        "",  # pin_memory
+        "",  # loss (mse)
+        "",  # optimizer (adamw)
+        "",  # lr
+        "",  # weight_decay
+        "",  # betas
+        "",  # eps
+        "",  # amsgrad
+        "",  # schedule mode (standard)
+        "",  # scheduler (cosine)
+        "",  # step_on (optimizer_step)
+        "",  # T_max
+        "",  # eta_min
+        "",  # warmup? (yes)
+        "",  # warmup_steps (0)
+        "",  # warmup_epochs (0)
+        "",  # warmup_factor
+        "",  # ema? (no)
+        "",  # add model param? (no)
+        "",  # run_mode (epoch)
+        "",  # max_epochs
+        "",  # eval_interval
+        "",  # clip_grad
+        "",  # accum_grad
+        "",  # save_interval
+        "",  # completion.eval
+        "",  # completion.save
+        "",  # early_stop? (yes)
+        "",  # early_stop.target (val_metric)
+        "",  # early_stop.mode
+        "",  # early_stop.patience
+        "",  # early_stop.min_delta
+        "",  # early_stop.lower_bound
+        "",  # early_stop.upper_bound
+        "",  # regular_latest_only (y)
+        "",  # customize checkpoint? (n)
+    ]
+    assert _run_wizard_with_inputs(default_inputs, default_out) == 0
+
+    default_text = default_out.read_text(encoding="utf-8")
+    assert "# $BASE: ./base.yaml" in default_text
+    assert '# node_aligned_output_keys: ["force"]  # DDP graph eval/infer only' in default_text
+    default_cfg = _load_yaml_no_duplicate_keys(default_text)
+    loaded_default = qt.load_yaml(str(default_out))
+    assert loaded_default == default_cfg
+    assert default_cfg["runner"]["early_stop"]["target"] == "val_metric"
+    assert "checkpoint" not in default_cfg["runner"]
+    assert "node_aligned_output_keys" not in default_cfg["task"]
+    if validator is not None:
+        assert validator.is_valid(default_cfg), list(validator.iter_errors(default_cfg))
+
+    # Case 2: Multi-head loss + Phased optimization template with small lr=1e-7 + EMA disabled + early_stop disabled
+    phased_out = tmp_path / "phased_multihead.yaml"
+    phased_inputs = [
+        "42",  # seed
+        "./logs/phased",  # log_dir
+        "10",  # print_freq
+        "",  # ckp_file
+        "",  # init_file
+        "plain",  # render_type
+        "qm9",  # task.dataset
+        "",  # task.target
+        "32",  # batch_size
+        "",  # eval_batch_size
+        "0",  # num_workers
+        "no",  # pin_memory
+        "multi_head",  # loss
+        "adamw",  # optimizer
+        "1e-7",  # small lr (must still work with template eta_min=0.0!)
+        "0.0",  # weight_decay
+        "",  # betas
+        "",  # eps
+        "",  # amsgrad
+        "phased",  # schedule mode
+        "no",  # ema
+        "no",  # model
+        "step",  # run_mode
+        "601",  # max_steps (exact minimum for 100 + remainder + 500)
+        "",  # max_epochs
+        "100",  # eval_interval
+        "",  # clip_grad
+        "",  # accum_grad
+        "",  # save_interval
+        "no",  # completion.eval
+        "no",  # completion.save
+        "no",  # early_stop -> {enabled: false}
+        "yes",  # regular_latest_only
+        "no",  # customize checkpoint
+    ]
+    assert _run_wizard_with_inputs(phased_inputs, phased_out) == 0
+
+    raw_text = phased_out.read_text(encoding="utf-8")
+    raw_cfg = _load_yaml_no_duplicate_keys(raw_text)
+    assert raw_cfg["optim"]["loss"] == {"loss1": "mae", "loss2": "mse"}
+    assert "scheduler" not in raw_cfg["optim"]
+    assert raw_cfg["runner"]["early_stop"] == {"enabled": False}
+    if validator is not None:
+        assert validator.is_valid(raw_cfg), list(validator.iter_errors(raw_cfg))
+
+    # Runtime multi-head prepare_loss() check (both default 2-head and parameterized head replacement)
+    built_losses = prepare_loss(qt.qDict({**raw_cfg, "distributed": False}))
+    assert isinstance(built_losses["loss1"], nn.L1Loss)
+    assert isinstance(built_losses["loss2"], nn.MSELoss)
+
+    param_head_cfg = {
+        **raw_cfg,
+        "optim": {**raw_cfg["optim"], "loss": {"loss1": "mae", "loss2": {"name": "huber", "params": {"delta": 0.1}}}},
+    }
+    if validator is not None:
+        assert validator.is_valid(param_head_cfg), list(validator.iter_errors(param_head_cfg))
+    built_param_losses = prepare_loss(qt.qDict({**param_head_cfg, "distributed": False}))
+    assert isinstance(built_param_losses["loss2"], nn.HuberLoss)
+    assert built_param_losses["loss2"].delta == pytest.approx(0.1)
+
+    # Anti-rot uncomment Option A (WSD Arrow DSL)
+    opt_a_text = _uncomment_template_option(raw_text, "Option A -", "Option B -")
+    opt_a_cfg = _load_yaml_no_duplicate_keys(opt_a_text)
+    assert "->" in opt_a_cfg["optim"]["scheduler"]
+    if validator is not None:
+        assert validator.is_valid(opt_a_cfg), list(validator.iter_errors(opt_a_cfg))
+    plan_a = compile_optim_phase_plan(opt_a_cfg["optim"], effective_budget=601)
+    assert plan_a.budget == 601
+
+    # Anti-rot uncomment Option B (complete WSD optim.phases; double-commented ## lines stay commented)
+    opt_b_text = _uncomment_template_option(raw_text, "Option B -", None)
+    opt_b_cfg = _load_yaml_no_duplicate_keys(opt_b_text)
+    assert list(opt_b_cfg["optim"]["phases"].keys()) == ["warmup", "stable", "cooldown"]
+    assert "ema_decay" not in opt_b_cfg["optim"]["phases"]["stable"]
+    if validator is not None:
+        assert validator.is_valid(opt_b_cfg), list(validator.iter_errors(opt_b_cfg))
+    plan_b = compile_optim_phase_plan(opt_b_cfg["optim"], effective_budget=601)
+    assert plan_b.budget == 601
+    assert plan_a.plan_digest == plan_b.plan_digest

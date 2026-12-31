@@ -12,16 +12,22 @@
         "num_workers": {
             "type": "integer",
             "description": "Number of worker threads for data loading.",
-            "minimum": 0
+            "minimum": 0,
+            "default": 0
         },
         "pin_memory": {
             "type": "boolean",
-            "description": "Whether to pin memory for faster GPU transfer."
+            "description": "Whether to pin memory for faster GPU transfer.",
+            "default": true
         },
         "eval_batch_size": {
-            "type": "integer",
-            "description": "Batch size for eval/infer data loading. Defaults to batch_size when omitted.",
-            "minimum": 1
+            "type": [
+                "integer",
+                "null"
+            ],
+            "description": "Batch size for eval/infer data loading. Defaults to batch_size when omitted or null.",
+            "minimum": 1,
+            "default": null
         }
     },
     "required": [

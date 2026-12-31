@@ -319,7 +319,9 @@ inspects the agent process and runtime.
   `capabilities.idle_job` (`disabled`, `healthy`, `degraded`, `blocked`, `unknown`)
   reports read-only Idle Job health without affecting `intake`, `requires_action`,
   `issues`, or `--check` exit codes. Human `status` is quiet when `disabled`,
-  renders a compact line when `healthy`, and surfaces translated Tier-1/2 guidance
+  renders a compact phase line below the regular context line when `healthy`
+  (e.g., `Idle job running (GPU 7)`, `Idle job stopping`, `Idle job preparing`,
+  or `Idle job waiting`), and surfaces translated Tier-1/2 guidance
   (plus a training-admission warning when `training_admission_impact: "may_block"`
   and a `Next:` command) when unhealthy; compact `-p` project scope and `--check`
   surface unhealthy capability warnings only when `training_admission_impact: "may_block"`
@@ -740,7 +742,7 @@ that have not yet had a dedicated HCI pass.
 | `qexp project list` | Plumbing | List anchors and collision-safe path elision (`test_cli_views_lifecycle_admin.py`: `test_project_list_anchors_and_collision_safe_elision`). |
 | `qexp project enable` / `disable` / `register` / `remove` | Plumbing | Project operation and registration DTO/mapping (`test_cli_views_lifecycle_admin.py`: `test_project_operation_and_register_dto_and_mapping`; `test_commands_lifecycle_ctl_and_admin.py`). |
 | `qexp project drain` | Plumbing | Local drain command guards and lifecycle (`test_commands_lifecycle_ctl_and_admin.py`: `test_setup_lifecycle_init_plan_up_drain_and_down_guards`). |
-| `qexp agent status` | Plumbing | Concise `qexp agent` hero line with verified Agent/CLI version reporting, single-character TTY status LED (`●`/`○`), understated mismatch cue (`›`), `Machine <name>` context subtitle, Project binding summary, and process-log details (`test_cli_views_core.py`, `test_cli_views_lifecycle_admin.py`, `test_queries_health_and_doctor.py`). |
+| `qexp agent status` | Plumbing | Concise `qexp agent` hero line with verified Agent/CLI version reporting, single-character TTY status LED (`●`/`○`), understated mismatch cue (`›`), `Machine <name>` + health context line (hiding `Telemetry coverage` until `--details` unless abnormal), Idle job status line below regular health (`Idle job not configured` / `disabled` / live phase / unhealthy remediation cue), labelled `Projects (N):` binding list with collision-safe path elision, and process/telemetry details under `--details` (`test_cli_views_core.py`, `test_cli_views_lifecycle_admin.py`, `test_queries_health_and_doctor.py`). |
 | `qexp admin qualify-mount` | Admin | Two-endpoint Class A shared-filesystem mount qualification (`--project`, `--mode`, `--role {alpha,beta}`, `--probe-run-id`) emitting `OutputKind.MOUNT_QUALIFICATION` (`mount-qualification`) and persisting `MountQualificationRecord` for multi-writer Projects (`test_cli_views_lifecycle_admin.py`, `test_commands_lifecycle_ctl_and_admin.py`). |
 | `qexp admin binding` | Admin | Binding inspection view and doctor contract (`test_cli_views_lifecycle_admin.py`: `test_operation_ready_binding_attempts_and_log_read`; `test_queries_health_and_doctor.py`). |
 | `qexp machine list` | Management | Machine query coverage (`test_queries_queue_and_groups.py::test_groups_and_machines_verified_missing_dirty_and_truncated`). *Dedicated peer-observation snapshot audit pending.* |

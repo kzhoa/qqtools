@@ -2,12 +2,21 @@
     "$schema": "http://json-schema.org/draft-07/schema#",
     "$id": "runner.json",
     "type": "object",
+    "definitions": {
+        "epoch_suffix": {
+            "type": "string",
+            "pattern": "^\\s*(?:0*[1-9][0-9]*(?:\\.[0-9]+)?|0+\\.0*[1-9][0-9]*)epoch\\s*$"
+        }
+    },
     "properties": {
         "resume_mode": {
             "type": "string",
-            "enum": ["resume", "fork"],
+            "enum": [
+                "resume",
+                "fork"
+            ],
             "default": "resume",
-            "description": "Fork training from an existing ckp_file in a separate log directory with fresh experiment metrics."
+            "description": "Checkpoint restore policy: 'resume' continues in place; 'fork' branches from an existing ckp_file into a separate log directory with fresh experiment metrics."
         },
         "run_mode": {
             "type": "string",
@@ -19,7 +28,10 @@
             "description": "Training running mode. 'epoch' means evaluation/saving happens at epoch end, 'step' means at specific step intervals"
         },
         "max_epochs": {
-            "type": "integer",
+            "type": [
+                "integer",
+                "null"
+            ],
             "minimum": 1,
             "description": "Maximum number of training epochs. Required when run_mode='epoch'. In step mode, at least one of max_epochs or max_steps must be provided; max_epochs can also act as a secondary stopping boundary."
         },
@@ -33,19 +45,33 @@
             "description": "Maximum number of optimizer steps. In step mode, at least one of max_steps or max_epochs must be provided; max_steps may be omitted only when it can be inferred from max_epochs, train-loader length, and accum_grad. Ignored when run_mode='epoch'."
         },
         "eval_interval": {
-            "type": "integer",
-            "minimum": 1,
+            "oneOf": [
+                {
+                    "type": "integer",
+                    "minimum": 1
+                },
+                {
+                    "$ref": "#/definitions/epoch_suffix"
+                }
+            ],
             "default": 1,
-            "description": "Evaluation interval. Interpreted as epochs if run_mode='epoch', steps if run_mode='step'"
+            "description": "Evaluation interval. Interpreted as epochs if run_mode='epoch' (integer only), or optimizer steps if run_mode='step' (integer or positive lowercase epoch-suffix string)."
         },
         "save_interval": {
-            "type": [
-                "integer",
-                "null"
+            "oneOf": [
+                {
+                    "type": "null"
+                },
+                {
+                    "type": "integer",
+                    "minimum": 1
+                },
+                {
+                    "$ref": "#/definitions/epoch_suffix"
+                }
             ],
-            "minimum": 1,
             "default": null,
-            "description": "Regular checkpoint saving interval. null follows eval_interval, and explicit integer values use the same units as run_mode."
+            "description": "Regular checkpoint saving interval. null follows eval_interval, and explicit values use the same units as run_mode (epoch-suffix strings allowed only in step mode)."
         },
         "completion": {
             "type": "object",
@@ -95,12 +121,22 @@
             "description": "Remove DDP sampler-padding occurrences from eval/infer aggregation."
         },
         "checkpoint": {
-            "type": "object",
+            "type": [
+                "object",
+                "null"
+            ],
             "properties": {
                 "target": {
                     "type": "string",
+                    "enum": [
+                        "train_metric",
+                        "val_metric",
+                        "test_metric",
+                        "ema_val_metric",
+                        "ema_test_metric"
+                    ],
                     "default": "val_metric",
-                    "description": "The metric to monitor for saving the best checkpoint"
+                    "description": "Framework ScoreTarget key to monitor for saving the best checkpoint"
                 },
                 "mode": {
                     "type": "string",
@@ -113,6 +149,7 @@
                 },
                 "min_delta": {
                     "type": "number",
+                    "minimum": 0,
                     "default": 0.0,
                     "description": "Minimum change in the monitored quantity to qualify as an improvement"
                 },
@@ -123,7 +160,7 @@
                 }
             },
             "additionalProperties": false,
-            "description": "Configuration for saving the best checkpoint. If omitted, uses enabled early_stop settings or defaults to minimizing val_metric."
+            "description": "Configuration for saving the best checkpoint. If omitted, null, or empty, uses enabled early_stop settings or defaults to minimizing val_metric."
         }
     },
     "oneOf": [
@@ -131,6 +168,21 @@
             "properties": {
                 "run_mode": {
                     "const": "epoch"
+                },
+                "max_epochs": {
+                    "type": "integer",
+                    "minimum": 1
+                },
+                "eval_interval": {
+                    "type": "integer",
+                    "minimum": 1
+                },
+                "save_interval": {
+                    "type": [
+                        "integer",
+                        "null"
+                    ],
+                    "minimum": 1
                 }
             },
             "required": [
@@ -145,11 +197,17 @@
                     "const": "step"
                 },
                 "max_steps": {
-                    "type": "integer",
+                    "type": [
+                        "integer",
+                        "null"
+                    ],
                     "minimum": 1
                 },
                 "max_epochs": {
-                    "type": "integer",
+                    "type": [
+                        "integer",
+                        "null"
+                    ],
                     "minimum": 1
                 }
             },
@@ -161,12 +219,24 @@
                 {
                     "required": [
                         "max_steps"
-                    ]
+                    ],
+                    "properties": {
+                        "max_steps": {
+                            "type": "integer",
+                            "minimum": 1
+                        }
+                    }
                 },
                 {
                     "required": [
                         "max_epochs"
-                    ]
+                    ],
+                    "properties": {
+                        "max_epochs": {
+                            "type": "integer",
+                            "minimum": 1
+                        }
+                    }
                 }
             ]
         }

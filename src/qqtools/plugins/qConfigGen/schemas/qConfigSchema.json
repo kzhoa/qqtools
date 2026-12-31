@@ -27,16 +27,23 @@
             "properties": {
                 "dataset": {
                     "type": "string",
+                    "minLength": 1,
+                    "pattern": "\\S",
                     "description": "Dataset name"
                 },
                 "target": {
-                    "type": "string",
+                    "type": [
+                        "string",
+                        "null"
+                    ],
                     "description": "Target predict label"
                 },
                 "node_aligned_output_keys": {
                     "type": "array",
                     "items": {
-                        "type": "string"
+                        "type": "string",
+                        "minLength": 1,
+                        "pattern": "\\S"
                     },
                     "default": []
                 },
@@ -44,6 +51,10 @@
                     "$ref": "./definitions/dataloader.json"
                 }
             },
+            "required": [
+                "dataset",
+                "dataloader"
+            ],
             "not": {
                 "required": [
                     "eval"
@@ -51,36 +62,109 @@
             }
         },
         "model": {
-            "type": "object"
+            "type": [
+                "object",
+                "null"
+            ]
         },
         "seed": {
             "type": "integer",
             "minimum": 0,
-            "description": "Random seed"
+            "maximum": 4294967295,
+            "description": "Random seed (uint32 range required by NumPy/freeze_rand)"
         },
         "log_dir": {
             "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
             "description": "Log directory"
         },
         "init_file": {
-            "type": "string",
-            "description": "Initialization checkpoint file path to recover from"
+            "oneOf": [
+                {
+                    "type": "null"
+                },
+                {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "\\S"
+                }
+            ],
+            "default": null,
+            "description": "Initialization checkpoint file path to load model weights from"
         },
         "ckp_file": {
-            "type": "string",
-            "description": "Checkpoint file path to recover from"
+            "oneOf": [
+                {
+                    "type": "null"
+                },
+                {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "\\S"
+                }
+            ],
+            "default": null,
+            "description": "Checkpoint file path to resume or fork training from"
         },
         "print_freq": {
             "type": "integer",
-            "min": 0,
+            "minimum": 1,
+            "default": 10,
             "description": "Number of batches between console information updates"
+        },
+        "render_type": {
+            "type": "string",
+            "enum": [
+                "auto",
+                "plain",
+                "tqdm",
+                "rich"
+            ],
+            "default": "auto",
+            "description": "Log and progress bar rendering style"
         }
     },
     "required": [
-        "optim",
-        "runner",
         "seed",
-        "log_dir"
+        "log_dir",
+        "task",
+        "optim",
+        "runner"
+    ],
+    "allOf": [
+        {
+            "if": {
+                "required": [
+                    "runner"
+                ],
+                "properties": {
+                    "runner": {
+                        "type": "object",
+                        "required": [
+                            "resume_mode"
+                        ],
+                        "properties": {
+                            "resume_mode": {
+                                "const": "fork"
+                            }
+                        }
+                    }
+                }
+            },
+            "then": {
+                "required": [
+                    "ckp_file"
+                ],
+                "properties": {
+                    "ckp_file": {
+                        "type": "string",
+                        "minLength": 1,
+                        "pattern": "\\S"
+                    }
+                }
+            }
+        }
     ],
     "additionalProperties": false
 }

@@ -704,6 +704,29 @@ def test_human_capability_visibility_matrix_and_combined_doctor_dedup() -> None:
     )
     assert "Idle job degraded" in mach_out
     assert mach_out.count("qexp agent config idle-job show") == 1
+    mach_lines = mach_out.splitlines()
+    assert next(i for i, ln in enumerate(mach_lines) if "Idle job degraded" in ln) > next(
+        i for i, ln in enumerate(mach_lines) if "Agent running" in ln
+    )
+
+    running_idle_out = views_health.render_machine_status(
+        {
+            **base_status,
+            "capabilities": {
+                "idle_job": {
+                    "state": "healthy",
+                    "capability_status": "healthy",
+                    "lease_phase": "RUNNING",
+                    "resolved_gpu_ids": [7],
+                }
+            },
+        },
+        ctx,
+    )
+    run_lines = running_idle_out.splitlines()
+    assert next(i for i, ln in enumerate(run_lines) if "Idle job running (GPU 7)" in ln) > next(
+        i for i, ln in enumerate(run_lines) if "Agent running" in ln
+    )
 
     # Compact -p scope and --check suppress non-blocking capability warnings AND promoted next_action.
     proj_quiet = views_health.render_machine_status(

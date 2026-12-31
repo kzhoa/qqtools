@@ -1,43 +1,59 @@
-"""
-Task configuration interactive module: dataset, target variable, data loading parameters
+"""Task configuration interactive module: dataset, optional target, and dataloader settings."""
 
-Key point: When prompting data loading parameters, eval_batch_size defaults to batch_size
-"""
+from __future__ import annotations
 
 from prompt_toolkit import print_formatted_text, prompt
 
+from ._validators import parse_bool, parse_int, parse_safe_yaml_str
+
 DATALOADER_DEFAULTS = {
     "batch_size": 32,
-    "eval_batch_size": None,  # Defaults to batch_size
+    "eval_batch_size": None,
     "num_workers": 4,
     "pin_memory": True,
 }
 
+DEFAULT_DATASET_NAME = "custom"
 
-def prompt_task_params():
-    """
-    Interactive prompt for task parameters
 
-    Logical relationships:
-    1. Prompt dataset name (may be empty)
-    2. Prompt data loading parameters; eval_batch_size defaults to batch_size if not set
+def prompt_task_params() -> dict:
+    """Interactive prompt for task parameters.
 
     Returns:
-        dict: Task config dict with dataset (or None), dataloader parameters
+        Task config dict with required dataset, optional target, and dataloader parameters.
     """
     print_formatted_text("\n" + "=" * 60)
     print_formatted_text("[ Task Configuration ]")
     print_formatted_text("=" * 60)
 
-    params = {}
+    params: dict = {}
 
-    # Dataset name: if user leaves blank, store as None so config serializes to null
-    value = prompt("Dataset Name (optional, press Enter to leave unset/null): ").strip()
-    params["dataset"] = value if value != "" else None
+    # Dataset name (required non-empty string per TaskConfig & qconfig.md)
+    while True:
+        value = prompt(f"Dataset Name (required, default: {DEFAULT_DATASET_NAME}): ").strip()
+        if not value:
+            params["dataset"] = DEFAULT_DATASET_NAME
+            break
+        try:
+            params["dataset"] = parse_safe_yaml_str(value)
+            break
+        except ValueError as exc:
+            print_formatted_text(f"❌ Invalid dataset: {exc}")
+
+    # Optional dataset target label (free-form, independent of framework ScoreTarget)
+    while True:
+        target_val = prompt("Dataset Target Label (optional, press Enter to skip): ").strip()
+        if not target_val or target_val.lower() == "none":
+            break
+        try:
+            params["target"] = parse_safe_yaml_str(target_val)
+            break
+        except ValueError as exc:
+            print_formatted_text(f"❌ Invalid target: {exc}")
 
     # Data loading configuration
     print_formatted_text("\n[ DataLoader Configuration ]")
-    dataloader = {}
+    dataloader: dict = {}
 
     # batch_size (required)
     while True:
@@ -47,34 +63,24 @@ def prompt_task_params():
             dataloader["batch_size"] = default_val
             break
         try:
-            batch_size = int(value)
-            if batch_size < 1:
-                print_formatted_text("❌ batch_size must be >= 1.")
-                continue
-            dataloader["batch_size"] = batch_size
+            dataloader["batch_size"] = parse_int(value, min_value=1)
             break
-        except ValueError:
-            print_formatted_text("❌ Must be an integer.")
+        except ValueError as exc:
+            print_formatted_text(f"❌ Invalid batch_size: {exc}")
 
     # eval_batch_size (optional)
-    # Logic: if user doesn't input, framework uses batch_size
     print_formatted_text(
         f"  💡 Tip: If not specified, eval_batch_size defaults to batch_size ({dataloader['batch_size']})"
     )
     while True:
         value = prompt("  Eval Batch Size (optional, press Enter to use batch_size): ").strip()
         if not value or value.lower() == "none":
-            # Don't add eval_batch_size, let framework use batch_size
             break
         try:
-            eval_batch_size = int(value)
-            if eval_batch_size < 1:
-                print_formatted_text("❌ eval_batch_size must be >= 1.")
-                continue
-            dataloader["eval_batch_size"] = eval_batch_size
+            dataloader["eval_batch_size"] = parse_int(value, min_value=1)
             break
-        except ValueError:
-            print_formatted_text("❌ Must be an integer.")
+        except ValueError as exc:
+            print_formatted_text(f"❌ Invalid eval_batch_size: {exc}")
 
     # num_workers
     while True:
@@ -84,32 +90,24 @@ def prompt_task_params():
             dataloader["num_workers"] = default_val
             break
         try:
-            num_workers = int(value)
-            if num_workers < 0:
-                print_formatted_text("❌ num_workers must be >= 0.")
-                continue
-            dataloader["num_workers"] = num_workers
+            dataloader["num_workers"] = parse_int(value, min_value=0)
             break
-        except ValueError:
-            print_formatted_text("❌ Must be an integer.")
+        except ValueError as exc:
+            print_formatted_text(f"❌ Invalid num_workers: {exc}")
 
     # pin_memory (boolean)
     while True:
         default_val = DATALOADER_DEFAULTS["pin_memory"]
         default_str = "yes" if default_val else "no"
-        value = prompt(f"  Pin Memory (yes/no, default: {default_str}): ").strip().lower()
+        value = prompt(f"  Pin Memory (yes/no, default: {default_str}): ").strip()
         if not value:
             dataloader["pin_memory"] = default_val
             break
-        if value in ("y", "yes"):
-            dataloader["pin_memory"] = True
+        try:
+            dataloader["pin_memory"] = parse_bool(value)
             break
-        elif value in ("n", "no"):
-            dataloader["pin_memory"] = False
-            break
-        else:
-            print_formatted_text("❌ Must be 'yes' or 'no'.")
+        except ValueError as exc:
+            print_formatted_text(f"❌ {exc}")
 
     params["dataloader"] = dataloader
-    params["node_aligned_output_keys"] = []
     return params

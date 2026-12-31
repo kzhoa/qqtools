@@ -44,7 +44,7 @@ runner:
   clip_grad: 1.0
   accum_grad: null
   early_stop:
-    target: val_loss
+    target: val_metric
     patience: 20
     mode: min
 
@@ -702,6 +702,7 @@ In `run_mode: step`, the following values are measured in completed optimizer st
 | `checkpoint.regular_latest_only` | ❌        | Boolean | true/false | true    | Keep only latest regular ckp  |
 | `clip_grad`       | ❌        | Float   | ≥ 0.1      | null    | Gradient clipping threshold   |
 | `accum_grad`      | ❌        | Integer | ≥ 1        | null    | Gradient accumulation factor  |
+| `ddp_eval_dedup`  | ❌        | Boolean | true/false | true    | Remove DDP sampler-padding duplicate samples during eval/infer aggregation |
 | `early_stop`      | ✅        | Object  | -          | -       | Early stopping configuration  |
 | `checkpoint`      | ❌        | Object  | -          | -       | Best checkpoint configuration |
 
@@ -916,21 +917,21 @@ runner:
 
 | Parameter     | Type    | Range   | Default    | Description                                         |
 | ------------- | ------- | ------- | ---------- | --------------------------------------------------- |
-| `target`      | String  | -       | val_metric | Monitored metric name (e.g., `val_loss`, `val_mae`) |
-| `patience`    | Integer | ≥ 1     | -          | Epochs to wait before stopping                      |
+| `target`      | String  | `train_metric` / `val_metric` / `test_metric` / `ema_val_metric` / `ema_test_metric` | val_metric | Framework `ScoreTarget` key to monitor |
+| `patience`    | Integer | ≥ 1     | -          | Evaluation checks to wait before stopping           |
 | `mode`        | String  | min/max | min        | min=lower is better, max=higher is better           |
 | `min_delta`   | Float   | ≥ 0     | 0.0        | Minimum change to qualify as improvement            |
 | `lower_bound` | Float   | -       | null       | Stop if metric falls below this value               |
 | `upper_bound` | Float   | -       | null       | Stop if metric rises above this value               |
 
 - **Effect**:
-  - Stop training when `target` metric shows no improvement for `patience` epochs
+  - Stop training when `target` metric shows no improvement for `patience` evaluation checks
   - Improvement defined as: `old_value - new_value >= min_delta` (mode='min') or `new_value - old_value >= min_delta` (mode='max')
 
 - **Common Configurations**:
-  - Regression: `mode: min, target: val_loss` or `target: val_mae`
-  - Classification: `mode: max, target: val_accuracy`
-  - Ranking: `mode: min, target: val_ndcg`
+  - Standard validation minimization (e.g., loss/MAE): `mode: min, target: val_metric`
+  - Standard validation maximization (e.g., accuracy/AUC): `mode: max, target: val_metric`
+  - EMA validation tracking: `mode: min, target: ema_val_metric`
 
 - **Relation**: Works best with `ReduceLROnPlateau` scheduler
 
@@ -939,14 +940,14 @@ runner:
 ```yaml
 runner:
   checkpoint:
-    target: val_metric # Monitored metric for best model
+    target: val_metric # Monitored ScoreTarget for best model
     mode: min # Optimization direction
     min_delta: 0.0 # Improvement threshold
 ```
 
 | Parameter   | Type   | Range   | Default    | Description                                         |
 | ----------- | ------ | ------- | ---------- | --------------------------------------------------- |
-| `target`    | String | -       | val_metric | Monitored metric name (e.g., `val_loss`, `val_mae`) |
+| `target`    | String | `train_metric` / `val_metric` / `test_metric` / `ema_val_metric` / `ema_test_metric` | val_metric | Framework `ScoreTarget` key to monitor |
 | `mode`      | String | min/max | min        | min=lower is better, max=higher is better           |
 | `min_delta` | Float  | ≥ 0     | 0.0        | Minimum change to qualify as improvement            |
 
@@ -983,7 +984,6 @@ Conversion rules:
 | ----- | -------------------- | --------------------- |
 | `scheduler_params.T_max` | Yes (if `step_on=optimizer_step`) | Yes (if `step_on=optimizer_step`) |
 | `scheduler_params.step_size` | Yes (if `step_on=optimizer_step`) | Yes (if `step_on=optimizer_step`) |
-| `scheduler_params.T_0` | Yes (if `step_on=optimizer_step`) | Yes (if `step_on=optimizer_step`) |
 | `scheduler_params.milestones` | Yes (if `step_on=optimizer_step`) | Yes (if `step_on=optimizer_step`) |
 | `warmup_params.warmup_steps` | Yes | Yes |
 | `runner.eval_interval` | Yes | No |
@@ -1060,11 +1060,12 @@ task:
 
 ### Field Descriptions
 
-| Field        | Type   | Description                                         |
-| ------------ | ------ | --------------------------------------------------- |
-| `dataset`    | String | Dataset identifier (e.g., `maceoff`, `qm9`, `md17`) |
-| `target`     | String | Target variable label (dataset-dependent)           |
-| `dataloader` | Object | Data loading configuration                          |
+| Field                      | Type          | Description                                                                                             |
+| -------------------------- | ------------- | ------------------------------------------------------------------------------------------------------- |
+| `dataset`                  | String        | Dataset identifier (e.g., `maceoff`, `qm9`, `md17`)                                                     |
+| `target`                   | String        | Target variable label (dataset-dependent, free-form)                                                    |
+| `node_aligned_output_keys` | Array[String] | Optional output keys aligned to graph nodes rather than samples (exempt from DDP graph sample-count checks) |
+| `dataloader`               | Object        | Data loading configuration                                                                              |
 
 **Note**: The `task` field can theoretically be customized and extended, except for `dataset` and `dataloader` which are reserved fields (required by the framework). Other fields are determined by the specific implementation.
 
@@ -1140,7 +1141,7 @@ runner:
   eval_interval: 1
   clip_grad: 1.0
   early_stop:
-    target: val_loss
+    target: val_metric
     patience: 20
     mode: min
     min_delta: 1.0e-6
@@ -1197,7 +1198,7 @@ runner:
   clip_grad: 10.0
   accum_grad: 4
   early_stop:
-    target: val_loss
+    target: val_metric
     patience: 3
     mode: min
 ```
@@ -1243,7 +1244,7 @@ runner:
   eval_interval: 2
   clip_grad: 5.0
   early_stop:
-    target: val_loss
+    target: val_metric
     patience: 15
     mode: min
 ```
@@ -1291,7 +1292,7 @@ runner:
   eval_interval: 1
   clip_grad: 1.0
   early_stop:
-    target: val_loss
+    target: val_metric
     patience: 20
     mode: min
 ```
@@ -1338,7 +1339,7 @@ runner:
   eval_interval: 1
   clip_grad: 1.0
   early_stop:
-    target: val_loss
+    target: val_metric
     patience: 10
     mode: min
 ```
@@ -1436,27 +1437,29 @@ optim:
 ```yaml
 runner:
   early_stop:
-    target: val_loss # Monitored metric
+    target: val_metric # Monitored ScoreTarget
     mode: min # Optimization direction
     patience: 20
 
 # Corresponding checkpoint configuration (automatically derived by framework)
 # checkpoint:
-#   target: val_loss
+#   target: val_metric
 #   mode: min
 ```
 
-Set a separate [checkpoint criterion](#checkpoint-best-checkpoint-configuration) to track a different metric or direction.
+Set a separate [checkpoint criterion](#checkpoint-best-checkpoint-configuration) to track a different `ScoreTarget` or direction.
 
 ### 3.1 Default Monitored Target Contract
 
 The framework's canonical default monitored target key is `val_metric`. This key is derived from the task's `post_metrics_to_value(result, *, stage)` hook, which returns a single scalar representing the task's primary validation objective. Existing tasks that implement `post_metrics_to_value(result)` remain supported.
 
+**Allowed `ScoreTarget` values**: `train_metric`, `val_metric`, `test_metric`, `ema_val_metric`, `ema_test_metric`.
+
 **Semantic rules**:
 
-- When `target` is omitted in any runtime component (`early_stop`, `checkpoint`, plateau scheduler), the effective monitored target is `val_metric`
-- `target` is an optional override mechanism for advanced use cases where different components should monitor different metrics (e.g., early stop on `val_loss` for stability while best-checkpoint tracks `val_auc` for business objective)
-- Each component resolves its own `target` independently; there is no global resolution chain
+- When `target` is omitted inside a non-empty component config (`early_stop`, non-empty `checkpoint`, or plateau scheduler), that component defaults to `val_metric`. An omitted, `null`, or empty `runner.checkpoint` block instead inherits `target`, `mode`, and `min_delta` from enabled `early_stop` (falling back to `val_metric`, `min`, `0.0` when early stopping is disabled).
+- `target` is an optional override mechanism for advanced use cases where different components should monitor different `ScoreTarget` streams (e.g., early stop on `val_metric` while best-checkpoint tracks `ema_val_metric`)
+- Non-empty component configs resolve their own `target` independently; there is no global resolution chain
 
 **Per-component defaults**:
 
@@ -1505,7 +1508,7 @@ optim:
 optim:
   scheduler: plateau
   scheduler_params:
-    target: val_loss # Monitored metric (should match early_stop.target)
+    target: val_metric # Monitored ScoreTarget (should match early_stop.target)
     patience: 5
     factor: 0.8
 ```

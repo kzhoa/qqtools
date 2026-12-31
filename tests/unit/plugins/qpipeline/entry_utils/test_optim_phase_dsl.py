@@ -153,12 +153,12 @@ def test_scheduler_schema():
     schema = json.loads(path.read_text())
     assert schema["not"]["allOf"] == [
         {"required": ["phases"], "properties": {"phases": {"type": "object"}}},
-        {"required": ["scheduler"], "properties": {"scheduler": {"pattern": "->"}}},
+        {"required": ["scheduler"], "properties": {"scheduler": {"type": "string", "pattern": "->"}}},
     ]
     scheduler = schema["properties"]["scheduler"]
-    assert scheduler["type"] == "string"
     standard, pipeline_schema = scheduler["oneOf"]
-    assert standard["enum"] == ["step", "cosine", "plateau", "expr"]
+    assert standard["enum"] == [None, "", "step", "cosine", "multi_step", "plateau", "expr", "lambda"]
+    assert pipeline_schema["type"] == "string"
     pattern = pipeline_schema["pattern"]
     assert re.fullmatch(pattern, PIPELINE)
     assert re.fullmatch(pattern, " stable()->cosine(5) ")

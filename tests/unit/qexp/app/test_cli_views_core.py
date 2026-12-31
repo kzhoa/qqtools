@@ -3786,3 +3786,277 @@ def test_queue_boundaries_caps_collisions_machine_names_widths_watch_and_degrade
     assert "Gather ACTIVE t-omitted-01 (2G)" in edge_40
     assert "Local agent is stopped" in edge_40
     assert "Idle job blocked" in edge_40
+
+
+def test_agent_status_and_machine_status_idle_job_hierarchy_and_projects() -> None:
+    long_proj = "/inspire/hdd/tenant_predefaa-9a1b-4522-bb10-8850f313be13/global_user/6168-liuweiqi/proj/ziformer/.qexp"
+    tty_80 = RenderContext(format="human", details=False, color=True, unicode=True, terminal_width=80, is_tty=True)
+    tty_details = RenderContext(format="human", details=True, color=True, unicode=True, terminal_width=80, is_tty=True)
+
+    # 1. Running healthy agent with unconfigured idle job: Machine + Healthy, Idle job below, Projects heading, no telemetry noise.
+    unset_view = AgentStatusView(
+        coverage=_cov(),
+        meta=_meta(),
+        runtime_root="/var/lib/qexp/rt",
+        lifecycle_state="ACTIVE",
+        summary_health_state="healthy",
+        telemetry_coverage="complete",
+        idle_summary=QueueIdleSummary(configured_enabled=None, capability_status="disabled"),
+        pid=9074,
+        process_alive=True,
+        cli_version="1.5.6",
+        agent_version="1.5.6",
+        projects=({"project_id": "p1", "shared_root": long_proj, "enabled": True},),
+    )
+    tty_out = views_health.render_agent_status(unset_view, tty_80)
+    plain_tty = strip_ansi(tty_out)
+    lines = plain_tty.splitlines()
+    assert lines[0] == "● qexp agent v1.5.6 · running · PID 9074"
+    assert lines[1] == "  Machine g3 · Healthy"
+    assert lines[2] == "  Idle job not configured"
+    assert "Health healthy" not in plain_tty
+    assert "Telemetry" not in plain_tty
+    assert "Projects (1):" in plain_tty
+    assert "/.qexp" not in plain_tty
+    assert "/inspire/…/" in plain_tty
+    assert plain_tty.splitlines()[5].endswith("/proj/ziformer")
+    assert all(display_width(ln) <= 80 for ln in plain_tty.splitlines())
+    assert "\x1b[" in tty_out
+
+    plain_out = views_health.render_agent_status(unset_view, _PLAIN)
+    assert "qexp agent v1.5.6 · running · PID 9074" in plain_out
+    assert "Machine g3 · Healthy" in plain_out
+    assert "Idle job not configured" in plain_out
+    assert "Projects (1):" in plain_out
+    assert f"  * {long_proj[: -len('/.qexp')]}" in plain_out
+    assert "Telemetry" not in plain_out
+
+    det_out = strip_ansi(views_health.render_agent_status(unset_view, tty_details))
+    assert "Telemetry coverage" in det_out
+    assert "complete" in det_out
+    assert long_proj[: -len("/.qexp")] in det_out
+
+    # 2. Agent status: disabled idle job + all live healthy idle job phases below Machine context line.
+    for idle_summary, expected_line in (
+        (QueueIdleSummary(configured_enabled=False, capability_status="disabled"), "Idle job disabled"),
+        (
+            QueueIdleSummary(
+                configured_enabled=True,
+                capability_status="healthy",
+                lease_phase="RUNNING",
+                resolved_gpu_ids=(7,),
+            ),
+            "Idle job running (GPU 7)",
+        ),
+        (
+            QueueIdleSummary(
+                configured_enabled=True,
+                capability_status="healthy",
+                lease_phase="ARMED",
+                resolved_gpu_ids=(0, 1),
+            ),
+            "Idle job running (GPUs 0,1)",
+        ),
+        (
+            QueueIdleSummary(
+                configured_enabled=True,
+                capability_status="healthy",
+                lease_phase="STOPPING",
+                resolved_gpu_ids=(7,),
+            ),
+            "Idle job stopping (GPU 7)",
+        ),
+        (
+            QueueIdleSummary(
+                configured_enabled=True,
+                capability_status="healthy",
+                lease_phase="PREPARING",
+            ),
+            "Idle job preparing",
+        ),
+        (
+            QueueIdleSummary(
+                configured_enabled=True,
+                capability_status="healthy",
+                advisory_state="waiting",
+            ),
+            "Idle job waiting",
+        ),
+    ):
+        view = AgentStatusView(
+            coverage=_cov(),
+            meta=_meta(),
+            runtime_root="/var/lib/qexp/rt",
+            lifecycle_state="ACTIVE",
+            summary_health_state="healthy",
+            telemetry_coverage="complete",
+            idle_summary=idle_summary,
+            pid=9074,
+            process_alive=True,
+            cli_version="1.5.6",
+            agent_version="1.5.6",
+        )
+        out_lines = strip_ansi(views_health.render_agent_status(view, _TTY_120)).splitlines()
+        ctx_idx = next(i for i, ln in enumerate(out_lines) if "Machine g3 · Healthy" in ln)
+        idle_idx = next(i for i, ln in enumerate(out_lines) if expected_line in ln)
+        assert idle_idx == ctx_idx + 1
+        assert "Projects: none" not in out_lines
+
+    # 3. Cleanly stopped agent (unverified telemetry_unavailable) renders stopped + CLI version without bogus Health/Telemetry noise.
+    stopped_view = AgentStatusView(
+        coverage=_cov(CoverageState.UNVERIFIED, ReasonRef("agent", "telemetry_unavailable")),
+        meta=_meta(),
+        runtime_root="/var/lib/qexp/rt",
+        lifecycle_state="STOPPED",
+        summary_health_state="unknown",
+        telemetry_coverage="unavailable",
+        idle_summary=QueueIdleSummary(configured_enabled=None, capability_status="disabled"),
+        process_alive=False,
+        cli_version="1.5.6",
+        agent_version=None,
+    )
+    stopped_plain = strip_ansi(views_health.render_agent_status(stopped_view, _TTY_120))
+    stopped_lines = stopped_plain.splitlines()
+    assert stopped_lines[0] == "○ qexp agent · stopped · CLI v1.5.6"
+    assert stopped_lines[1] == "  Machine g3"
+    assert stopped_lines[2] == "  Idle job not configured"
+    assert "(unverified)" not in stopped_plain
+    assert "Health" not in stopped_plain
+    assert "Telemetry" not in stopped_plain
+    assert "Next: qexp agent start" in stopped_plain
+
+    # 4. Degraded health + real partial/unavailable telemetry coverage + disabled/name_mismatch tags + narrow 40-col fit + unreadable registry.
+    degraded_view = AgentStatusView(
+        coverage=_cov(CoverageState.PARTIAL, ReasonRef("agent", "telemetry_partial")),
+        meta=_meta(),
+        runtime_root="/var/lib/qexp/rt",
+        lifecycle_state="ACTIVE",
+        summary_health_state="degraded",
+        telemetry_coverage="partial",
+        idle_summary=QueueIdleSummary(
+            configured_enabled=True,
+            capability_status="degraded",
+            detail="Idle job is waiting to retry after 2 failure(s).",
+        ),
+        pid=9074,
+        process_alive=True,
+        cli_version="1.5.6",
+        agent_version="1.5.6",
+        projects=(
+            {"project_id": "p1", "shared_root": "/shared/proj-a/.qexp", "enabled": False},
+            {"project_id": "p2", "shared_root": "/shared/proj-b/.qexp", "enabled": True, "status": "name_mismatch"},
+        ),
+    )
+    deg_plain = views_health.render_agent_status(degraded_view, _PLAIN)
+    assert "Diagnostics incomplete" in deg_plain
+    assert "Observation partial" not in deg_plain
+    assert "Idle job degraded: Idle job is waiting to retry after 2 failure(s)." in deg_plain
+    assert "qexp agent config idle-job show" in deg_plain
+    assert "Projects (2):" in deg_plain
+    assert "  - /shared/proj-a (disabled)" in deg_plain
+    assert "  - /shared/proj-b (name mismatch)" in deg_plain
+
+    # Verified complete telemetry + degraded health renders "Machine g3 · Degraded" (never "Health degraded").
+    deg_complete = views_health.render_agent_status(
+        AgentStatusView(
+            coverage=_cov(),
+            meta=_meta(),
+            runtime_root="/var/lib/qexp/rt",
+            lifecycle_state="ACTIVE",
+            summary_health_state="degraded",
+            telemetry_coverage="complete",
+            process_alive=True,
+            cli_version="1.5.6",
+            agent_version="1.5.6",
+        ),
+        _PLAIN,
+    )
+    assert "Machine g3 · Degraded" in deg_complete
+    assert "Health degraded" not in deg_complete
+
+    # Real unavailable telemetry on a live process surfaces the plain-language cue without duplicate generic coverage cue,
+    # and unreadable registry renders Projects: unavailable rather than Projects: none.
+    unavail_live = AgentStatusView(
+        coverage=_cov(CoverageState.UNVERIFIED, ReasonRef("agent", "telemetry_unavailable")),
+        meta=_meta(),
+        runtime_root="/var/lib/qexp/rt",
+        lifecycle_state="ACTIVE",
+        summary_health_state="unknown",
+        telemetry_coverage="unavailable",
+        process_alive=True,
+        cli_version="1.5.6",
+        warnings=("registry_unreadable: PermissionError",),
+    )
+    unavail_plain = views_health.render_agent_status(unavail_live, _PLAIN)
+    assert "Agent diagnostics unavailable" in unavail_plain
+    assert "qexp agent status --details" in unavail_plain
+    assert "Observation unverified" not in unavail_plain
+    assert "Projects: unavailable" in unavail_plain
+    assert "Projects: none" not in unavail_plain
+
+    unavail_det = views_health.render_agent_status(unavail_live, _DETAILS)
+    assert "Agent diagnostics unavailable" in unavail_det
+    assert "qexp agent status --details" not in unavail_det
+
+    # Combined disabled + name_mismatch tags respect narrow 40-column TTY budget.
+    tty_40 = RenderContext(format="human", details=False, color=True, unicode=True, terminal_width=40, is_tty=True)
+    narrow_proj = views_health.render_agent_status(
+        {
+            "process_alive": True,
+            "summary_health_state": "healthy",
+            "telemetry_coverage": "complete",
+            "projects": [
+                {
+                    "enabled": False,
+                    "status": "name_mismatch",
+                    "shared_root": "/shared/tenant/other/long/project/myapp/.qexp",
+                }
+            ],
+        },
+        tty_40,
+    )
+    narrow_plain = strip_ansi(narrow_proj)
+    assert all(display_width(ln) <= 40 for ln in narrow_plain.splitlines())
+    assert "myapp (disabled, name mismatch)" in narrow_plain
+
+    # 5. qexp status (render_machine_status & render_status): quiet when disabled/unset, live phase below Agent context line.
+    for renderer in (views_health.render_machine_status, views_health.render_status):
+        quiet_out = renderer(
+            MachineStatusView(
+                coverage=_cov(),
+                runtime_root="/var/lib/qexp/rt",
+                healthy=True,
+                intake="ready",
+                machine_name="g3",
+                agent_running=True,
+                summary_health_state="healthy",
+                idle_summary=QueueIdleSummary(configured_enabled=None, capability_status="disabled"),
+            ),
+            _PLAIN,
+        )
+        assert "Idle job" not in quiet_out
+
+        running_out = strip_ansi(
+            renderer(
+                MachineStatusView(
+                    coverage=_cov(),
+                    runtime_root="/var/lib/qexp/rt",
+                    healthy=True,
+                    intake="ready",
+                    machine_name="g3",
+                    agent_running=True,
+                    summary_health_state="healthy",
+                    idle_summary=QueueIdleSummary(
+                        configured_enabled=True,
+                        capability_status="healthy",
+                        lease_phase="RUNNING",
+                        resolved_gpu_ids=(7,),
+                    ),
+                ),
+                _TTY_120,
+            )
+        )
+        r_lines = running_out.splitlines()
+        agent_idx = next(i for i, ln in enumerate(r_lines) if "Agent running" in ln)
+        idle_idx = next(i for i, ln in enumerate(r_lines) if "Idle job running (GPU 7)" in ln)
+        assert idle_idx == agent_idx + 1
