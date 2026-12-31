@@ -1,5 +1,11 @@
 # History
 
+## Unreleased
+
+- **qpipeline training behavior change** ([migration guide](docs/guides/qpipeline.md#training-loss-and-counts)). Return a local mean and its effective count. Remove task-side DDP scaling before upgrading. The runner now uses that count for ordinary DDP steps and training reports, including unequal batches. For fixed-width `[N, 3]` MSE this corrects a threefold gradient error. A custom cubic example with counts 1 and 3 gives gradient 61.5 instead of 42 with equal rank weights or 91.5 with duplicate scaling.
+- Named loss pairs support independent denominators with accumulation disabled. The guide's example gives 8.5 for independent means and 7 for a shared per-graph mean. Each head has its own `loss.<name>` average. Invalid counts and entirely empty optimizer windows fail before updates. Built-in training means handle empty selections and no longer replace nonfinite predictions.
+- Legacy DDP loss arguments `natoms` and `batch_size` and extra `ComboLoss` keywords warn pending removal in 1.6.0. Operational level L0 from 1.5.5. Upgrade the package for new jobs, using one version across ranks. Checkpoint formats are unchanged. Existing jobs continue with zero interruption and no migration command.
+
 ## v1.5.5
 
 - `qpipeline` and `qConfig` (compatibility level L0):

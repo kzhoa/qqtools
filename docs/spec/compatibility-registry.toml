@@ -1,4 +1,4 @@
-next_id = 47
+next_id = 49
 
 [[items]]
 id = "QQTOOLS-COMPAT-0033"
@@ -118,4 +118,32 @@ owner = "qpipeline"
 verification = [
   "tests/integration/functional/test_qpipeline/test_qpipeline_core_and_infer.py",
 ]
+extensions = []
+
+[[items]]
+id = "QQTOOLS-COMPAT-0047"
+component = "qpipeline.ddp-loss"
+kind = "public_api"
+status = "compatibility_active"
+summary = "DDPMeanReducedLoss.forward accepts natoms and batch_size with FutureWarning. Move application arguments to the task and return a local mean with its count."
+introduced_in = "1.5.6"
+legacy_removed_in = "1.6.0"
+transition_purged_in = "1.6.0"
+marker = "QQTOOLS-COMPAT-0047"
+owner = "qpipeline"
+verification = ["tests/integration/functional/test_qpipeline/test_entry_utils_config_flow.py"]
+extensions = []
+
+[[items]]
+id = "QQTOOLS-COMPAT-0048"
+component = "qpipeline.combo-loss"
+kind = "public_api"
+status = "compatibility_active"
+summary = "ComboLoss.forward forwards extra keyword arguments with FutureWarning. Call children explicitly in the task for custom arguments."
+introduced_in = "1.5.6"
+legacy_removed_in = "1.6.0"
+transition_purged_in = "1.6.0"
+marker = "QQTOOLS-COMPAT-0048"
+owner = "qpipeline"
+verification = ["tests/integration/functional/test_qpipeline/test_entry_utils_config_flow.py"]
 extensions = []

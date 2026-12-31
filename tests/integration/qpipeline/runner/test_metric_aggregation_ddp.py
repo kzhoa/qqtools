@@ -12,9 +12,12 @@ import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 
 import qqtools as qt
+from qqtools.plugins.qpipeline.entry_utils.loss import parse_loss_name
+from qqtools.plugins.qpipeline.runner.agent import RunningAgent
 from qqtools.plugins.qpipeline.runner.eval_runner import evaluate_runner
 from qqtools.plugins.qpipeline.runner.runner_utils.avgbank import AvgBank
 from qqtools.plugins.qpipeline.runner.runner_utils.ddpdeduper import EvalDedupRuntime
+from qqtools.plugins.qpipeline.runner.runner_utils.types import RunConfig
 from qqtools.plugins.qpipeline.task.qtask import qTaskBase
 from qqtools.plugins.qpipeline.types import Stage
 
@@ -130,6 +133,10 @@ def _metric_aggregation_ddp_worker(rank: int, root_dir: str) -> None:
         assert all_reduce_calls[0] == ((3, 2), torch.float64, dist.ReduceOp.SUM)
         assert eval_gathered == pytest.approx({"a": 2.0, "b": 5.0, "c": 9.0})
 
+        _check_named_training_means(rank, all_reduce_calls)
+        _check_uneven_training_means(rank)
+        _check_rejected_losses(rank)
+
         # 4. Standalone evaluate_runner with ddp_eval_dedup=False, equal physical batch counts,
         #    asymmetric metric/cache keys, and both return_outputs=True and False.
         torch.manual_seed(7)
@@ -203,3 +210,205 @@ def test_two_rank_packed_metric_aggregation_and_standalone_eval_symmetry(tmp_pat
             if process.is_alive():
                 process.kill()
             process.join(timeout=5)
+
+
+class _LossTask(qTaskBase):
+    def __init__(self, objective):
+        super().__init__()
+        self.train_loader = []
+        self.objective = objective
+
+    def batch_forward(self, model, batch_data):
+        return model(batch_data)
+
+    def batch_metric(self, out, batch_data):
+        return {}
+
+    def batch_loss(self, out, batch_data, loss_fn):
+        return {"loss": self.objective(out, loss_fn), "aux": (100 * out.sum(), 1)}
+
+    def post_metrics_to_value(self, result, *, stage):
+        return result["loss"]
+
+
+def _loss_agent(rank, objective, *, accum_grad=None, loss_fn=None):
+    model = nn.Linear(1, 1, bias=False, dtype=torch.float64)
+    nn.init.ones_(model.weight)
+    ddp = nn.parallel.DistributedDataParallel(model, find_unused_parameters=False)
+    agent = RunningAgent(
+        model=ddp,
+        task=_LossTask(objective),
+        loss_fn=loss_fn,
+        optimizer=torch.optim.SGD(ddp.parameters(), lr=0.01),
+        config=RunConfig(device="cpu", rank=rank, distributed=True, accum_grad=accum_grad),
+    )
+    agent.state.batch_idx_in_epoch = 1
+    return agent, model.weight
+
+
+def _check_named_training_means(rank, calls):
+    x = torch.ones(1, 1, dtype=torch.float64)
+    a = (1, 3)[rank]
+    b = (2, 8)[rank]
+    agent, weight = _loss_agent(rank, lambda out, _: (out.sum() * (a + b), 1))
+    agent._train_one_batch(x, 1)
+    assert weight.grad.item() == pytest.approx(7)
+    assert agent._finalize_epoch()["train_loss"] == pytest.approx(7)
+
+    # The second head disappears globally and then returns on just one rank.
+    for ca, cb in [(1, 1), (0.2, 0.8)]:
+
+        def named(out, _):
+            first = (ca * a * out.sum(), 1)
+            second = (cb * b * out.sum() if n else out[:0].sum(), torch.tensor(n))
+            return {"b": second, "a": first} if rank else {"a": first, "b": second}
+
+        agent, weight = _loss_agent(rank, named, accum_grad=1)
+        backwards = []
+        weight.register_hook(lambda grad: backwards.append(grad.clone()))
+        expected_weight = 1.0
+        observed = []
+        for step, (counts, mean_b) in enumerate([((1, 3), 6.5), ((0, 0), 0), ((0, 2), 8)], 1):
+            n = counts[rank]
+            observed.append(expected_weight)
+            agent.state.batch_idx_in_epoch = step
+            calls.clear()
+            latest, stepped = agent._train_one_batch(x, 3)
+            assert calls == [((3,), torch.float64, dist.ReduceOp.SUM)]
+            assert stepped and agent.state.global_step == len(backwards) == step
+            assert latest["loss"] == pytest.approx(expected_weight * (ca * a + (cb * b if n else 0)))
+            expected_grad = ca * 2 + cb * mean_b
+            assert weight.grad.item() == pytest.approx(expected_grad)
+            expected_weight -= 0.01 * expected_grad
+            assert weight.item() == pytest.approx(expected_weight)
+            if step == 1:
+                assert agent._gather_train_metrics(agent.train_avg_bank)["loss"] == pytest.approx(ca * 2 + cb * 6.5)
+        mean_a = ca * 2 * sum(observed) / 3
+        mean_b = cb * (26 * observed[0] + 16 * observed[2]) / 6
+        for bank in (agent.train_avg_bank, agent.interval_avg_bank):
+            assert "loss" not in bank.keys()
+            metrics = agent._gather_train_metrics(bank)
+            assert metrics["loss.a"] == pytest.approx(mean_a)
+            assert metrics["loss.b"] == pytest.approx(mean_b)
+            assert metrics["loss"] == pytest.approx(mean_a + mean_b)
+
+
+def _check_uneven_training_means(rank):
+    legacy = parse_loss_name("mse", dpp=True)
+    x = torch.ones(2, 3)
+    assert legacy(x, torch.zeros_like(x)).item() == 3
+    with pytest.warns(FutureWarning, match="batch_size"):
+        assert legacy(x, torch.zeros_like(x), batch_size=3).item() == 2
+
+    class Cubic(nn.Module):
+        def forward(self, x, y):
+            return (x - y).abs().pow(3).mean()
+
+    # Equal physical batches, different valid lengths. Compare to one concatenated batch.
+    full = torch.tensor([[1.0], [2.0], [3.0], [4.0]], dtype=torch.float64)
+    n = (1, 3)[rank]
+    local = full[:1].expand(3, 1) if rank == 0 else full[1:]
+    for name in ("mse", "mae", "bce", "l2mae", "ce", "focal", "custom"):
+        native = Cubic() if name == "custom" else parse_loss_name(name)
+        configured = native if name == "custom" else parse_loss_name(name, dpp=True)
+
+        def objective(out, loss_fn):
+            pred = out.expand(-1, 3)
+            if name == "bce":
+                pred = pred.sigmoid()
+            if name in ("ce", "focal"):
+                pred = torch.cat([out, -out, out * 0], 1)
+                target = torch.zeros(len(out), dtype=torch.long)
+            else:
+                target = torch.zeros_like(pred)
+            return loss_fn(pred, target)
+
+        ref = torch.ones((), dtype=torch.float64, requires_grad=True)
+        expected = objective(ref * full, native)
+        expected.backward()
+        for factor in (1, 3) if name == "mse" else (1,):
+            agent, weight = _loss_agent(rank, lambda out, fn: (objective(out[:n], fn), factor * n), loss_fn=configured)
+            agent._train_one_batch(local, 1)
+            torch.testing.assert_close(weight.grad.squeeze(), ref.grad)
+            torch.testing.assert_close(weight.squeeze(), 1 - 0.01 * ref.grad)
+            assert agent._finalize_epoch()["train_loss"] == pytest.approx(expected.item())
+
+    # All-ignored targets on one rank, then probability targets on both.
+    for probability in (False, True):
+
+        def classification(out, fn):
+            pred = torch.cat((out, -out), dim=1)
+            if probability:
+                return fn(pred[:n], torch.full_like(pred[:n], 0.5)), n
+            target = torch.full((len(out),), -100 if rank == 0 else 0)
+            return fn(pred, target), (target != -100).sum()
+
+        ref = torch.ones((), dtype=torch.float64, requires_grad=True)
+        data = full if probability else full[1:]
+        pred = torch.cat((ref * data, -ref * data), dim=1)
+        target = torch.full_like(pred, 0.5) if probability else torch.zeros(len(data), dtype=torch.long)
+        nn.CrossEntropyLoss()(pred, target).backward()
+        agent, weight = _loss_agent(rank, classification, loss_fn=parse_loss_name("ce", dpp=True))
+        agent._train_one_batch(local, 1)
+        torch.testing.assert_close(weight.grad.squeeze(), ref.grad)
+
+    agent, weight = _loss_agent(rank, lambda out, _: out.mean())
+    agent._train_one_batch(full[:1] if rank == 0 else full[1:], 1)
+    assert weight.grad.item() == pytest.approx(2)
+    assert agent.train_avg_bank.avgMeters["loss"].count == 1
+    count = 2**24 + rank
+    agent, weight = _loss_agent(rank, lambda out, _: (out.sum() * rank, count))
+    agent._train_one_batch(full[:1], 1)
+    assert weight.grad.item() == pytest.approx((2**24 + 1) / (2**25 + 1), abs=1e-13)
+
+
+def _check_rejected_losses(rank):
+    x = torch.ones(1, 1, dtype=torch.float64)
+    for case in ("empty", "pair", "key", "missing", "detached", "nonscalar", "invalid", "zero", "accum", "change"):
+
+        def objective(out, _):
+            pair = (out.sum(), 0 if case == "zero" else 1)
+            if rank == 0:
+                if case == "empty":
+                    return {}
+                if case == "pair":
+                    return {"a": out.sum()}
+                if case == "key":
+                    return {"": pair}
+                if case == "missing" or (case == "change" and agent.state.global_step):
+                    return {"a": pair, "b": pair}
+                if case == "detached":
+                    return {"a": (out.sum().detach(), 1)}
+                if case == "nonscalar":
+                    return {"a": (out.sum(), torch.ones(2))}
+                if case == "invalid":
+                    return {"a": (out.sum(), float("inf"))}
+            return {"a": pair}
+
+        agent, weight = _loss_agent(rank, objective, accum_grad=2 if case == "accum" else None)
+        if case == "change":
+            agent._train_one_batch(x, 2)
+            agent.state.batch_idx_in_epoch = 2
+        before = weight.detach().clone()
+        with pytest.raises(ValueError, match="disable accumulation" if case == "accum" else "loss"):
+            agent._train_one_batch(x, 2)
+        torch.testing.assert_close(weight, before)
+        assert agent.state.global_step == int(case == "change")
+
+    # A bad numeric count has zero reporting weight before a failed tail flush.
+    for bad in (float("nan"), 0):
+
+        def tail(out, _):
+            count = bad if rank == 0 or bad == 0 else 1
+            return out.sum() * 0, count
+
+        agent, weight = _loss_agent(rank, tail, accum_grad=3)
+        agent._train_one_batch(x, 2)
+        for bank in (agent.train_avg_bank, agent.interval_avg_bank):
+            assert bank.avgMeters["loss"].count == (1 if rank and bad != 0 else 0)
+            assert bank.gather_average(True, torch.device("cpu"))["loss"] == 0
+        agent.state.batch_idx_in_epoch = 2
+        with pytest.raises(ValueError, match="count"):
+            agent._train_one_batch(x, 2)
+        assert agent.state.global_step == 0
+        assert weight.item() == 1

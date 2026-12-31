@@ -1,5 +1,6 @@
 import warnings
 from abc import ABC, abstractmethod
+from copy import copy
 from dataclasses import dataclass
 from typing import Callable, Dict, Optional, Tuple
 
@@ -27,6 +28,8 @@ class DDPMeanReducedLoss(torch.nn.Module):
         """
         # assume input to be (bz*nAtoms, ...)
         """
+        if natoms is not None or batch_size is not None:
+            _warn_legacy_denominator()
         # zero out nans, if any
         found_nans_or_infs = not torch.all(input.isfinite())
         if found_nans_or_infs is True:
@@ -188,6 +191,13 @@ class ComboLoss(torch.nn.Module):
         target_dict: dict,
         **kwargs,
     ):
+        if kwargs:  # QQTOOLS-COMPAT-0048
+            warnings.warn(
+                "ComboLoss.forward(**kwargs) is deprecated and will be removed in 1.6.0. "
+                "Return a local mean and its effective count from the task.",
+                FutureWarning,
+                stacklevel=2,
+            )
         total_loss = 0.0
         for lname, loss_fn in self.loss_fns.items():
             weight = self.loss_weights.get(lname, 1.0)
@@ -233,28 +243,111 @@ def prepare_loss(args):
     return loss_fn
 
 
-def bind_accumulation_loss(loss_fn, *, distributed: bool, accum_grad: Optional[int]):
-    """Bind framework-known DDP mean-reduced losses to rank-local means when accum_grad > 1."""
-    if loss_fn is None or not distributed or accum_grad in (None, 1):
-        return loss_fn
-    if isinstance(loss_fn, DDPMeanReducedLoss):
-        if loss_fn.local_mean:
+def _warn_legacy_denominator() -> None:  # QQTOOLS-COMPAT-0047
+    warnings.warn(
+        "DDPMeanReducedLoss.forward(natoms, batch_size) is deprecated and will be removed in 1.6.0. "
+        "Return a local mean and its effective count from the task.",
+        FutureWarning,
+        stacklevel=3,
+    )
+
+
+def _promote_for_reduction(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.float() if tensor.dtype in (torch.float16, torch.bfloat16) else tensor
+
+
+class _LocalMean(torch.nn.Module):
+    def __init__(self, loss_fn: torch.nn.Module) -> None:
+        super().__init__()
+        self.mean = copy(loss_fn)
+        self.total = copy(loss_fn)
+        if not isinstance(loss_fn, RMSELoss):
+            self.mean.reduction = "mean"
+            self.total.reduction = "sum"
+
+    def forward(self, input: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        input = _promote_for_reduction(input)
+        target = _promote_for_reduction(target)
+        if isinstance(self.mean, torch.nn.CrossEntropyLoss) and not target.is_floating_point():
+            total = self.total(input, target)
+            count = (target != self.mean.ignore_index).sum()
+            return total / count.clamp_min(1)
+
+        # Either empty operand gives an empty broadcast result. Still evaluate the
+        # native operation so incompatible shapes raise even for empty selections.
+        if input.numel() == 0 or target.numel() == 0:
+            if isinstance(self.mean, RMSELoss):
+                return (input - target).square().sum()
+            return self.total(input, target)
+        return self.mean(input, target)
+
+
+class _LocalFocalMean(_LocalMean):
+    # Local FocalLoss accepts different keyword names from the DDP wrapper.
+    def forward(self, inputs: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        return super().forward(inputs, targets)
+
+
+class _LocalDDPMean(_LocalMean):
+    def forward(
+        self,
+        input: torch.Tensor,
+        target: torch.Tensor,
+        natoms: Optional[torch.Tensor] = None,
+        batch_size: Optional[int] = None,
+    ) -> torch.Tensor:
+        if natoms is None and batch_size is None:
+            return super().forward(input, target)
+        _warn_legacy_denominator()  # QQTOOLS-COMPAT-0047
+        input = _promote_for_reduction(input)
+        target = _promote_for_reduction(target)
+        total = self.total(input, target) if natoms is None else self.total(input, target, natoms)
+        count = input.shape[0] if batch_size is None else batch_size
+        return total * 0.0 if count == 0 else total / count
+
+
+def bind_training_loss(loss_fn, *, distributed: bool):
+    """Adapt known losses to rank-local means without changing caller-owned modules."""
+    if isinstance(loss_fn, (ComboLoss, dict)):
+        children = loss_fn.loss_fns if isinstance(loss_fn, ComboLoss) else loss_fn
+        rebound = {key: bind_training_loss(child, distributed=distributed) for key, child in children.items()}
+        if all(rebound[key] is children[key] for key in rebound):
             return loss_fn
-        return DDPMeanReducedLoss(loss_fn.loss_fn, reduction=loss_fn.reduction, local_mean=True)
-    if isinstance(loss_fn, ComboLoss):
-        rebound = {
-            key: bind_accumulation_loss(sub_loss, distributed=distributed, accum_grad=accum_grad)
-            for key, sub_loss in loss_fn.loss_fns.items()
-        }
-        if all(rebound[key] is loss_fn.loss_fns[key] for key in rebound):
-            return loss_fn
-        return ComboLoss(rebound, dict(loss_fn.loss_weights))
-    if isinstance(loss_fn, dict):
-        rebound = {
-            key: bind_accumulation_loss(sub_loss, distributed=distributed, accum_grad=accum_grad)
-            for key, sub_loss in loss_fn.items()
-        }
-        if all(rebound[key] is loss_fn[key] for key in rebound):
-            return loss_fn
+        if isinstance(loss_fn, ComboLoss):
+            # Preserve subclass forward logic while replacing only the child registry.
+            bound = copy(loss_fn)
+            bound._modules = loss_fn._modules.copy()
+            bound.loss_fns = torch.nn.ModuleDict(rebound)
+            return bound
         return rebound
+
+    if type(loss_fn) is RMSELoss:
+        if distributed:
+            return LOSS_REGISTRY["rmse"].build_ddp()
+        return _LocalMean(loss_fn)
+
+    wrapped = isinstance(loss_fn, DDPMeanReducedLoss)
+    if wrapped and loss_fn.reduction == "sum":
+        return loss_fn
+    child = loss_fn.loss_fn if wrapped else loss_fn
+    supported = type(child) in (
+        torch.nn.L1Loss,
+        torch.nn.MSELoss,
+        torch.nn.BCELoss,
+        torch.nn.CrossEntropyLoss,
+        L2MAELoss,
+        FocalLoss,
+    )
+    if type(child) is torch.nn.CrossEntropyLoss and child.weight is not None:
+        supported = False
+    if wrapped:
+        if type(loss_fn) is not DDPMeanReducedLoss or not supported or child.reduction != "sum":
+            raise ValueError(
+                "Cannot adapt DDPMeanReducedLoss safely. Provide a local mean and its effective count from the task."
+            )
+        return _LocalDDPMean(child)
+    if type(child) is FocalLoss and child.reduction == "mean":
+        return _LocalFocalMean(child)
+    if supported and child.reduction == "mean":
+        return _LocalMean(child)
     return loss_fn

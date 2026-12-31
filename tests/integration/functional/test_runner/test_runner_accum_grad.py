@@ -633,3 +633,87 @@ def test_training_fails_fast_when_batch_loss_omits_loss():
 
     with pytest.raises(ValueError, match="task\\.batch_loss must return a 'loss' entry"):
         agent.run()
+
+
+@pytest.mark.parametrize("count", [-1, float("nan"), float("inf"), 0])
+@pytest.mark.parametrize("accum_grad", [None, 1, 2])
+def test_rejected_counts_cannot_advance_training_or_pollute_meters(count, accum_grad):
+    class CountTask(FixedBatchTask):
+        def batch_loss(self, out, batch_data, loss_fn):
+            return {"loss": (out["pred"].sum() * 0, count)}
+
+    task = CountTask(num_batches=2)
+    model = TinyModel()
+    scheduler = DummyScheduler()
+    ema = DummyEMA()
+    agent = RunningAgent(
+        model=model,
+        task=task,
+        loss_fn=nn.MSELoss(),
+        optimizer=optim.SGD(model.parameters(), lr=0.1),
+        scheduler=scheduler,
+        ema_model=ema,
+        config=RunConfig(accum_grad=accum_grad, device="cpu"),
+    )
+    batch = next(iter(task.train_loader))
+    agent.state.batch_idx_in_epoch = 1
+    if accum_grad == 2:
+        _, stepped = agent._train_one_batch(batch, 2)
+        assert not stepped
+        for bank in (agent.train_avg_bank, agent.interval_avg_bank):
+            assert bank.avgMeters["loss"].count == 0
+            assert bank.gather_average(False)["loss"] == 0
+        agent.state.batch_idx_in_epoch = 2
+    with pytest.raises(ValueError, match="count"):
+        agent._train_one_batch(batch, 2)
+    assert scheduler.optimizer_update_calls == ema.update_calls == agent.state.global_step == 0
+
+
+@pytest.mark.parametrize("named, expected", [(False, 7.0), (True, 8.5)])
+def test_shared_and_independent_means_on_one_device(named, expected):
+    class TwoMeans(FixedBatchTask):
+        def batch_loss(self, out, batch_data, loss_fn):
+            a, b = out["pred"].flatten()
+            first = (a + 3 * b) / 2
+            if named:
+                return {"loss": {"first": (first, 2), "second": ((2 * a + 24 * b) / 4, 4)}}
+            return {"loss": (first + (2 * a + 8 * b) / 2, 2)}
+
+    model = nn.Linear(1, 1, bias=False)
+    nn.init.ones_(model.weight)
+    agent = RunningAgent(
+        model=model,
+        task=TwoMeans(num_batches=1),
+        loss_fn=nn.MSELoss(),
+        optimizer=optim.SGD(model.parameters(), lr=0.1),
+        config=RunConfig(device="cpu"),
+    )
+    agent.state.batch_idx_in_epoch = 1
+    metrics, stepped = agent._train_one_batch((torch.ones(2, 1), torch.zeros(2, 1)), 1)
+    assert stepped and metrics["loss"] == pytest.approx(expected)
+    assert model.weight.grad.item() == pytest.approx(expected)
+    assert model.weight.item() == pytest.approx(1 - 0.1 * expected)
+
+
+@pytest.mark.parametrize("accum_grad", [None, 1, 2])
+def test_clipping_follows_count_normalization_including_tail(accum_grad):
+    class HalfLoss(FixedBatchTask):
+        def batch_loss(self, out, batch_data, loss_fn):
+            return {"loss": (out["pred"].mean().half(), 4096)}
+
+    model = nn.Linear(1, 1, bias=False)
+    nn.init.ones_(model.weight)
+    agent = RunningAgent(
+        model=model,
+        task=HalfLoss(num_batches=3),
+        loss_fn=nn.MSELoss(),
+        optimizer=optim.SGD(model.parameters(), lr=0.1),
+        config=RunConfig(device="cpu", clip_grad=1, accum_grad=accum_grad),
+    )
+    for i in range(1, 4):
+        agent.state.batch_idx_in_epoch = i
+        _, stepped = agent._train_one_batch((torch.full((2, 1), 32.0), torch.zeros(2, 1)), 3)
+        if stepped:
+            assert model.weight.grad.item() == pytest.approx(1)
+    assert agent.state.global_step == (2 if accum_grad == 2 else 3)
+    assert model.weight.item() == pytest.approx(1 - agent.state.global_step * 0.1)

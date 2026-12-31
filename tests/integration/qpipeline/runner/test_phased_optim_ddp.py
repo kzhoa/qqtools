@@ -78,8 +78,14 @@ def _run(root, args, model, task, **options):
 
 
 _SAVE_COLLECTIVES = ["all_gather_object", "broadcast_object_list", "all_gather_object"]
-_FOUR_STEP_SUFFIX = ["all_reduce"] * 2 + ["all_gather_object"] + _SAVE_COLLECTIVES
-_FOUR_STEP_TRACE = _SAVE_COLLECTIVES + _FOUR_STEP_SUFFIX
+# Each fresh or resumed runner agrees the loss keys once. Every step reduces
+# counts before backward. With 19 examples the third step ends the epoch.
+_LOSS_SCHEMA = ["all_gather_object"]
+_LOSS_COUNTS = ["all_reduce"]
+_EPOCH_END = ["all_reduce"] * 2 + ["all_gather_object"]
+_LAST_TWO_STEPS = _LOSS_COUNTS + _EPOCH_END + _LOSS_COUNTS + _SAVE_COLLECTIVES
+_RESUMED_TRACE = _LOSS_SCHEMA + _LAST_TWO_STEPS
+_FOUR_STEP_TRACE = _LOSS_SCHEMA + _LOSS_COUNTS * 2 + _SAVE_COLLECTIVES + _LAST_TWO_STEPS
 
 
 def _assert_startup_descriptor(descriptor, *, expected_mode: str) -> None:
@@ -387,7 +393,7 @@ def _worker(rank, directory):
         )
         boundary = root / "epoch0_step2.pt"
         resumed, tail, resumed_calls = _trajectory(rank, root / "resumed", True, boundary)
-        assert resumed_calls == _FOUR_STEP_SUFFIX
+        assert resumed_calls == _RESUMED_TRACE
         assert tail == steps[2:] and len(tail) == 2
         torch.testing.assert_close(resumed.state_dict(), model.state_dict(), rtol=0, atol=0)
         if rank == 0:
@@ -467,7 +473,7 @@ def _curve_and_expr_worker(rank, directory):
             assert gathered[0] == gathered[1]
             boundary = run_dir / "epoch0_step2.pt"
             resumed, tail, resumed_calls = _trajectory(rank, root / f"{label}_resumed", True, boundary, phases=phases)
-            assert resumed_calls == _FOUR_STEP_SUFFIX
+            assert resumed_calls == _RESUMED_TRACE
             assert tail == steps[2:] and len(tail) == 2
             torch.testing.assert_close(resumed.state_dict(), model.state_dict(), rtol=0, atol=0)
 
@@ -497,7 +503,7 @@ def _curve_and_expr_worker(rank, directory):
         for token in ("fail_expr", "3", str(2 / 3)):
             assert token in message, message
         # Verify zero extra collectives (same per-epoch pattern as standard mode) up to step 3 failure.
-        assert fail_calls == (["all_reduce"] * 2 + ["all_gather_object"]) * 2, (
+        assert fail_calls == _LOSS_SCHEMA + (_LOSS_COUNTS + _EPOCH_END) * 2 + _LOSS_COUNTS, (
             len(fail_calls),
             fail_calls,
         )
@@ -1116,7 +1122,7 @@ def test_two_rank_eval_cleanup_ddp_behaviors(tmp_path):
 
 
 def _p2_control_and_accum_worker(rank, directory):
-    from qqtools.plugins.qpipeline.entry_utils.loss import ComboLoss, DDPMeanReducedLoss, bind_accumulation_loss
+    from qqtools.plugins.qpipeline.entry_utils.loss import ComboLoss, DDPMeanReducedLoss, bind_training_loss
     from qqtools.plugins.qpipeline.runner.contracts import TaskValidationContext
     from qqtools.plugins.qpipeline.runner.hooks import LoopDirective, RunnerHooks
     from qqtools.plugins.qpipeline.runner.runner_utils.best_model import BestModelTracker
@@ -1333,11 +1339,12 @@ def _p2_control_and_accum_worker(rank, directory):
                 return 0.0
 
         raw_ddp_loss = DDPMeanReducedLoss(nn.MSELoss(reduction="sum"))
-        bound_combo = bind_accumulation_loss(ComboLoss({"a": raw_ddp_loss}, {"a": 1.0}), distributed=True, accum_grad=2)
-        assert bound_combo.loss_fns["a"].local_mean is True
+        bound_combo = bind_training_loss(ComboLoss({"a": raw_ddp_loss}, {"a": 1.0}), distributed=True)
+        sample = torch.ones(2, 3)
+        assert bound_combo({"a": sample}, {"a": torch.zeros_like(sample)}).item() == 1.0
         assert raw_ddp_loss.local_mean is False
-        bound_dict = bind_accumulation_loss({"a": raw_ddp_loss}, distributed=True, accum_grad=2)
-        assert bound_dict["a"].local_mean is True
+        bound_dict = bind_training_loss({"a": raw_ddp_loss}, distributed=True)
+        assert bound_dict["a"](sample, torch.zeros_like(sample)).item() == 1.0
 
         scenarios = [
             ("unequal_windows", [1, 2], [3, 4], 2),

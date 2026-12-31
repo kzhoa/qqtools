@@ -10,6 +10,8 @@ import qqtools as qt
 
 from ..types import Stage
 
+_LossPair = tuple[Tensor, int | float | Tensor]
+
 __all__ = ["qTaskBase", "PotentialTaskBase"]
 
 if TYPE_CHECKING:
@@ -105,27 +107,31 @@ class qTaskBase(ABC):
         pass
 
     @abstractmethod
-    def batch_loss(self, out, batch_data, loss_fn) -> Dict[str, Tuple[Tensor, int]]:
+    def batch_loss(self, out, batch_data, loss_fn) -> Mapping[str, Tensor | _LossPair | Mapping[str, _LossPair]]:
         """Compute training loss for one batch.
 
         Subclasses may optionally opt into read-only loop coordinates by declaring
         an explicit keyword parameter ``ctx: BatchContext`` (e.g.
         ``def batch_loss(self, out, batch_data, loss_fn, *, ctx):``).
 
-        Under ``accum_grad > 1``, ``'loss'`` must represent ``(local_mean_loss, local_effective_count)``
-        (a bare tensor defaults to ``count=1.0``). Framework-constructed ``DDPMeanReducedLoss``
-        wrappers are bound to rank-local means when ``accum_grad > 1`` so DDP windows normalize
-        once by the global window sample count; multi-head losses with distinct denominators
-        remain task-managed.
+        Return ``{"loss": (local_mean, count)}``. The runner uses the same finite,
+        nonnegative effective count for gradient normalization and training logs.
+        A bare scalar tensor has count one. Supply a differentiable zero and
+        count zero for an empty selection. An entirely empty window fails.
 
-        Returns:
-            dict: ``{ 'loss': (loss_value, sample_count) }``
+        With accumulation disabled, independent means may instead use
+        ``{"loss": {"a": (a, na), "b": (b, nb)}}``. Keep names stable across
+        ranks and batches. Include coefficients once. The runner normalizes
+        each term, sums them for one backward and reports ``loss.<name>``.
+        Other top-level entries are auxiliary. Do not pre-scale for DDP.
         """
         pass
 
     @abstractmethod
     def batch_metric(self, out, batch_data) -> Dict[str, Tuple[Tensor, int]]:
-        """
+        """Report metrics with independent weights. During training the runner
+        reserves ``loss``, generated ``loss.<name>`` keys and ``batch_time``.
+
         Returns:
             dict:  `{ 'metric_name': (metric_value, sample_count) }`
         """

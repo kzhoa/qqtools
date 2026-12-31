@@ -295,12 +295,6 @@ def test_native_foreach_eligibility_excludes_stepped_and_special_views():
     torch.testing.assert_close(ema.module.neg_param, torch.full((4,), 1.0), rtol=0, atol=0)
     torch.testing.assert_close(ema.module.conj_param, torch.tensor([2.0 + 1.0j, 4.0 - 1.0j]), rtol=0, atol=0)
 
-    # PyTorch builds without removed Tensor.has_names() must remain foreach-eligible.
-    import qqtools.plugins.qpipeline.entry_utils.qema as qema_mod
-
-    with patch.object(qema_mod, "_HAS_TENSOR_HAS_NAMES", False):
-        assert qema_mod._is_foreach_lerp_eligible(ema.module.contig.detach(), model.contig.detach())
-
 
 def test_native_custom_avg_fn_and_multi_avg_fn_fallbacks():
     model = Affine()

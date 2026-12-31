@@ -35,7 +35,6 @@ _FOREACH_LERP_DTYPES = frozenset(
     }
 )
 _HAS_FOREACH_LERP = hasattr(torch, "_foreach_lerp_")
-_HAS_TENSOR_HAS_NAMES = hasattr(torch.Tensor, "has_names")
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,7 +165,6 @@ def _is_foreach_lerp_eligible(dst: torch.Tensor, src: torch.Tensor) -> bool:
             or tensor.layout != torch.strided
             or tensor.is_conj()
             or tensor.is_neg()
-            or (_HAS_TENSOR_HAS_NAMES and tensor.has_names())
         ):
             return False
     return dst.is_contiguous() or (dst.ndim == 4 and dst.is_contiguous(memory_format=torch.channels_last))

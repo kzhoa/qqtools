@@ -2062,7 +2062,7 @@ class TestSinglePassMetricScalarizationAndAccumGrad:
         assert batch_metrics["batch_time"] < 100.0
         assert agent.train_avg_bank.gather_average(False)["mae"] == pytest.approx(2.5)
         assert agent.interval_avg_bank.gather_average(False)["mae"] == pytest.approx(2.5)
-        assert agent.train_avg_bank.avgMeters["loss"].count == pytest.approx(1.0)
+        assert agent.train_avg_bank.avgMeters["loss"].count == len(first_batch[0])
         assert agent.train_avg_bank.avgMeters["batch_time"].count == pytest.approx(1.0)
 
         # emit_events=False: non-reserved values extracted once, loss skipped, no count scalarization.
@@ -2110,7 +2110,11 @@ class TestSinglePassMetricScalarizationAndAccumGrad:
                 count = batch_data["y"].shape[0]
                 value = mae_values[self._idx]
                 self._idx += 1
-                return {"mae": (torch.tensor(value), count)}
+                return {"mae": (torch.tensor(value), count), "per_batch": (value, 1)}
+
+            def batch_loss(self, out, batch_data, loss_fn):
+                value = out["pred"].sum() * 0 + mae_values[self._idx - 1]
+                return {"loss": (value, len(batch_data["y"]))}
 
         model = SimpleModel()
         task = UnequalAccumTask()
@@ -2139,13 +2143,67 @@ class TestSinglePassMetricScalarizationAndAccumGrad:
 
         assert step_flags == [False, True, True]
         expected_mae = (1.0 * 2 + 5.0 * 6 + 10.0 * 4) / (2 + 6 + 4)
-        expected_loss = sum(microbatch_losses) / len(microbatch_losses)
+        assert microbatch_losses == mae_values
+        for bank in (agent.train_avg_bank, agent.interval_avg_bank):
+            assert bank.avgMeters["loss"].count == 12
+            assert bank.avgMeters["batch_time"].count == 3
+            metrics = bank.gather_average(False)
+            assert metrics["mae"] == pytest.approx(expected_mae)
+            assert metrics["loss"] == pytest.approx(6.0)
+            assert metrics["per_batch"] == pytest.approx(16 / 3)
+        assert agent._finalize_epoch()["train_loss"] == pytest.approx(6.0)
+        assert agent.state.current_train_loss == 10
 
-        assert agent.train_avg_bank.gather_average(False)["mae"] == pytest.approx(expected_mae)
-        assert agent.interval_avg_bank.gather_average(False)["mae"] == pytest.approx(expected_mae)
-        assert agent.train_avg_bank.avgMeters["loss"].count == pytest.approx(3.0)
-        assert agent.train_avg_bank.gather_average(False)["loss"] == pytest.approx(expected_loss)
-        assert agent.interval_avg_bank.gather_average(False)["loss"] == pytest.approx(expected_loss)
+    def test_named_loss_scalarization_and_reporting_boundaries(self):
+        ignored = _CountingScalarTensor(999)
+        counts = [_CountingScalarTensor(n) for n in (1, 3)]
+        values = []
+
+        class NamedTask(SimpleTask):
+            def batch_metric(self, out, batch_data):
+                return {"loss.b": (ignored, ignored), "loss.raw": (4, 2)}
+
+            def batch_loss(self, out, batch_data, loss_fn):
+                x = out["pred"].sum() * 0
+                i = len(values)
+                value = (x + (2, 8)[i]).as_subclass(_CountingScalarTensor)
+                value.item_calls = 0
+                values.append(value)
+                return {"loss": {"a": (x + (1, 3)[i], 1), "b": (value, counts[i])}, "aux": x + 999}
+
+            def post_metrics_to_value(self, result, *, stage):
+                return result["loss"]
+
+        model = SimpleModel()
+        task = NamedTask()
+        tables = []
+        observers = ObserverBindings()
+        observers.bind("table_update", tables.append)
+        observers.freeze()
+        agent = RunningAgent(
+            model=model,
+            task=task,
+            loss_fn=nn.MSELoss(),
+            optimizer=optim.SGD(model.parameters(), lr=0.1),
+            config=RunConfig(print_freq=1, device="cpu"),
+            observers=observers,
+        )
+        for i, batch in enumerate(task.train_loader, 1):
+            agent.state.batch_idx_in_epoch = i
+            latest, _ = agent._train_one_batch(batch, 2)
+            if i == 2:
+                break
+        assert latest["loss"] == agent.state.current_train_loss == 11
+        assert latest["loss.b"] == 8
+        assert ignored.item_calls == 0
+        assert [v.item_calls for v in values + counts] == [1, 1, 1, 1]
+        assert tables[-1].average_metrics["loss"] == 8.5
+        assert tables[-1].average_metrics["loss.b"] == 6.5
+        assert agent.interval_avg_bank.avgMeters["loss.raw"].count == 4
+        epoch = agent._finalize_epoch()
+        assert epoch["train_loss"] == epoch["train_metric"] == 8.5
+        assert epoch["train_loss.a"] == 2
+        assert epoch["train_loss.b"] == 6.5
 
     def test_evaluate_all_models_preserves_mixed_submodule_modes_with_ema_offload(self):
         from qqtools.plugins.qpipeline.entry_utils.qema import qEMA

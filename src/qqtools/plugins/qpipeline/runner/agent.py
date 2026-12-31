@@ -21,7 +21,7 @@ from torch.utils.data import DataLoader
 
 import qqtools as qt
 
-from ..entry_utils.loss import bind_accumulation_loss
+from ..entry_utils.loss import bind_training_loss
 from ..entry_utils.qema import qEMA
 from ..entry_utils.scheduler import qWarmupScheduler
 from ..qlogger import ConsoleLogger, qLogger
@@ -70,6 +70,7 @@ from .runner_utils.optim_setup import (
     validate_optim_runtime_step,
 )
 from .runner_utils.tensorbank import TensorBank
+from .runner_utils.training_loss import prepare_training_loss
 from .runner_utils.types import RunConfig, RunMode, RunningState
 
 
@@ -200,14 +201,8 @@ class RunningAgent:
         config_accum_grad = self.config.accum_grad
         self.accum_grad = 1 if config_accum_grad in (None, 1) else int(config_accum_grad)
         self.has_accum_grad = self.accum_grad > 1
-        self.loss_fn = bind_accumulation_loss(
-            self.loss_fn,
-            distributed=self.config.distributed,
-            accum_grad=self.accum_grad,
-        )
-        self._apply_train_step_impl = (
-            self._apply_train_step_accum if self.has_accum_grad else self._apply_train_step_plain
-        )
+        self.loss_fn = bind_training_loss(self.loss_fn, distributed=self.config.distributed)
+        self._loss_schema: tuple[str, ...] | None = None
         self._current_accum_loss_count = 0.0
         self._has_invalid_accum_count = False
 
@@ -271,16 +266,21 @@ class RunningAgent:
             ),
         )
 
+    def _gather_train_metrics(self, bank: AvgBank) -> dict[str, float]:
+        metrics = bank.gather_average(self.config.distributed, self.device)
+        if self._loss_schema and self._loss_schema != ("loss",) and self._loss_schema[0] in metrics:
+            metrics["loss"] = sum(metrics[key] for key in self._loss_schema)
+        return metrics
+
     def _finalize_epoch(self) -> Mapping[str, Any]:
         """Finalize epoch state without advancing the persisted progress cursor."""
-        raw_epoch_metrics = self.train_avg_bank.gather_average(self.config.distributed, self.device)
+        raw_epoch_metrics = self._gather_train_metrics(self.train_avg_bank)
         if self.use_tensor_bank and self.train_tensor_bank:
             gathered_cache = self.train_tensor_bank.gather(self.config.distributed, self.device)
             task_epoch_metrics = self.task.epoch_metric(gathered_cache)
             if task_epoch_metrics:
-                raw_epoch_metrics.update(
-                    {k: v for k, v in task_epoch_metrics.items() if k not in ("loss", "batch_time")}
-                )
+                reserved = ("loss", "batch_time", *(self._loss_schema or ()))
+                raw_epoch_metrics.update({k: v for k, v in task_epoch_metrics.items() if k not in reserved})
         epoch_results = {f"train_{k}": v for k, v in raw_epoch_metrics.items()}
         if raw_epoch_metrics:
             epoch_results["train_metric"] = self._post_metrics_to_value(
@@ -304,7 +304,7 @@ class RunningAgent:
         return freeze_scalar_metrics(
             {
                 **epoch_results,
-                "train_loss": self.state.current_train_loss,
+                "train_loss": epoch_results.get("train_loss", self.state.current_train_loss),
                 "val_metric": self.state.current_val_metric,
                 "test_metric": self.state.current_test_metric,
                 "val_metric_source": self.state.epoch_result_val_metric_source,
@@ -658,7 +658,7 @@ class RunningAgent:
         val_loaders, test_loaders = self._resolve_evaluation_loaders()
         val_loaders, test_loaders = self._prepare_evaluation_loader_snapshot(val_loaders, test_loaders)
 
-        interval_metrics = self.interval_avg_bank.gather_average(self.config.distributed, self.device)
+        interval_metrics = self._gather_train_metrics(self.interval_avg_bank)
         self.interval_avg_bank.reset()
 
         evaluation = self.evaluate_all_models(val_loaders, test_loaders)
@@ -902,25 +902,6 @@ class RunningAgent:
         is_epoch_end = self.state.batch_idx_in_epoch >= total_batches
         return is_accum_boundary or is_epoch_end
 
-    def _apply_train_step_plain(
-        self,
-        loss_tensor: torch.Tensor,
-        loss_count: float,
-        batch_metrics: Dict[str, float],
-        total_batches: int,
-    ) -> bool:
-        self._zero_grad()
-        loss_tensor.backward()
-
-        if self.config.clip_grad is not None:
-            clip_grad_norm_(self.model.parameters(), self.config.clip_grad)
-
-        self._optimizer_step()
-        did_optimizer_step = self._finalize_optimizer_step()
-
-        batch_metrics["loss"] = float(loss_tensor.item())
-        return did_optimizer_step
-
     def _accum_grad_divisor(self) -> tuple[float, bool]:
         count = float(self._current_accum_loss_count)
         if not self.config.distributed:
@@ -931,36 +912,32 @@ class RunningAgent:
             dtype=torch.float64,
         )
         dist.all_reduce(packed, op=dist.ReduceOp.SUM)
-        return float(packed[0].item()) / dist.get_world_size(), bool(packed[1].item() > 0.0)
+        total, invalid = packed.tolist()
+        return total / dist.get_world_size(), bool(invalid)
 
-    def _apply_train_step_accum(
+    def _apply_train_step(
         self,
-        loss_tensor: torch.Tensor,
-        loss_count: float,
-        batch_metrics: Dict[str, float],
+        backward_loss: torch.Tensor,
+        terms: dict[str, tuple[torch.Tensor, float]],
+        invalid_count: bool,
         total_batches: int,
     ) -> bool:
-        did_optimizer_step = False
-        if self._is_accum_window_start():
+        if not self.has_accum_grad or self._is_accum_window_start():
             self._zero_grad()
-            self._current_accum_loss_count = 0.0
-            self._has_invalid_accum_count = False
-
-        if not math.isfinite(loss_count) or loss_count < 0:
-            self._has_invalid_accum_count = True
-            effective_count = 0.0
-        else:
-            effective_count = loss_count
-
-        self._current_accum_loss_count += effective_count
-        scaled_loss = loss_tensor * effective_count
-        scaled_loss.backward()
-
-        if self._should_step_optimizer(total_batches):
-            divisor, has_invalid_count = self._accum_grad_divisor()
-            if has_invalid_count or not math.isfinite(divisor) or divisor <= 0:
+            if self.has_accum_grad:
                 self._current_accum_loss_count = 0.0
                 self._has_invalid_accum_count = False
+        backward_loss.backward()
+
+        if self.has_accum_grad:
+            self._current_accum_loss_count += terms["loss"][1]
+            self._has_invalid_accum_count |= invalid_count
+            if not self._should_step_optimizer(total_batches):
+                return False
+            divisor, has_invalid_count = self._accum_grad_divisor()
+            self._current_accum_loss_count = 0.0
+            self._has_invalid_accum_count = False
+            if has_invalid_count or not math.isfinite(divisor) or divisor <= 0:
                 raise ValueError(
                     "task.batch_loss['loss'] must provide a finite non-negative sample count with a positive "
                     "accumulation window total during training "
@@ -971,36 +948,10 @@ class RunningAgent:
                 if param.grad is not None:
                     param.grad.div_(divisor)
 
-            if self.config.clip_grad is not None:
-                clip_grad_norm_(self.model.parameters(), self.config.clip_grad)
-
-            self._optimizer_step()
-            self._current_accum_loss_count = 0.0
-            self._has_invalid_accum_count = False
-            did_optimizer_step = self._finalize_optimizer_step()
-
-        batch_metrics["loss"] = float(loss_tensor.item())
-        return did_optimizer_step
-
-    def _extract_training_loss(self, losses: Dict[str, Any]) -> Tuple[torch.Tensor, float]:
-        loss_entry = losses.get("loss")
-        if loss_entry is None:
-            raise ValueError(
-                "task.batch_loss must return a 'loss' entry during training "
-                f"(epoch={self.state.epoch + 1}, batch_idx={self.state.batch_idx_in_epoch})."
-            )
-
-        loss_tensor = loss_entry[0] if isinstance(loss_entry, (tuple, list)) else loss_entry
-        if not isinstance(loss_tensor, torch.Tensor):
-            raise ValueError(
-                "task.batch_loss['loss'] must contain a torch.Tensor during training "
-                f"(epoch={self.state.epoch + 1}, batch_idx={self.state.batch_idx_in_epoch})."
-            )
-
-        loss_count = loss_entry[1] if isinstance(loss_entry, (tuple, list)) and len(loss_entry) >= 2 else 1.0
-        loss_count = float(qt.ensure_scala(loss_count))
-
-        return loss_tensor, loss_count
+        if self.config.clip_grad is not None:
+            clip_grad_norm_(self.model.parameters(), self.config.clip_grad)
+        self._optimizer_step()
+        return self._finalize_optimizer_step()
 
     def _train_one_batch(
         self, batch_data: Any, total_batches: int, emit_events: bool = True
@@ -1024,9 +975,6 @@ class RunningAgent:
         out, batch_data = forward_batch(self.task, self.model, batch_data, batch_ctx if usage.forward else None)
 
         raw_batch_metrics = self.task.batch_metric(out, batch_data)
-        excluded_keys = ("loss", "batch_time") if emit_events else ("loss",)
-        metric_entries = _extract_metric_entries(raw_batch_metrics, exclude_keys=excluded_keys)
-        batch_metrics = {key: value for key, value, _ in metric_entries}
         if self.train_tensor_bank:
             self.train_tensor_bank.add(self.task.batch_cache(out, batch_data))
 
@@ -1034,8 +982,25 @@ class RunningAgent:
             losses = self.task.batch_loss(out, batch_data, self.loss_fn, ctx=batch_ctx)
         else:
             losses = self.task.batch_loss(out, batch_data, self.loss_fn)
-        loss_tensor, loss_count = self._extract_training_loss(losses)
-        did_optimizer_step = self._apply_train_step_impl(loss_tensor, loss_count, batch_metrics, total_batches)
+        try:
+            terms, backward_loss, invalid_count = prepare_training_loss(
+                losses,
+                schema=self._loss_schema,
+                distributed=self.config.distributed,
+                device=self.device,
+                accumulating=self.has_accum_grad,
+            )
+        except ValueError as exc:
+            raise ValueError(f"{exc} (epoch={state.epoch + 1}, batch_idx={state.batch_idx_in_epoch}).") from exc
+        if self._loss_schema is None:
+            self._loss_schema = tuple(terms)
+        local_values = {key: value.item() for key, (value, _) in terms.items()}
+        excluded_keys = ("loss", "batch_time") if emit_events else ("loss",)
+        metric_entries = _extract_metric_entries(raw_batch_metrics, exclude_keys=(*excluded_keys, *terms))
+        batch_metrics = {key: value for key, value, _ in metric_entries}
+        batch_metrics.update(local_values)
+        batch_metrics["loss"] = sum(local_values.values())
+        did_optimizer_step = self._apply_train_step(backward_loss, terms, invalid_count, total_batches)
         self.state.current_train_loss = batch_metrics["loss"]
 
         if not emit_events:
@@ -1049,9 +1014,9 @@ class RunningAgent:
             count = qt.ensure_scala(raw_count)
             self.train_avg_bank.add(key, value, count)
             self.interval_avg_bank.add(key, value, count)
-        if "loss" in batch_metrics:
-            self.train_avg_bank.add("loss", batch_metrics["loss"], 1.0)
-            self.interval_avg_bank.add("loss", batch_metrics["loss"], 1.0)
+        for key, (_, count) in terms.items():
+            self.train_avg_bank.add(key, local_values[key], count)
+            self.interval_avg_bank.add(key, local_values[key], count)
         self.train_avg_bank.add("batch_time", batch_time, 1.0)
         self.interval_avg_bank.add("batch_time", batch_time, 1.0)
 
@@ -1100,9 +1065,7 @@ class RunningAgent:
             )
 
         if has_progress_tick or is_table_due:
-            progress_avg_metrics = (
-                self.train_avg_bank.gather_average(self.config.distributed, self.device) if is_table_due else None
-            )
+            progress_avg_metrics = self._gather_train_metrics(self.train_avg_bank) if is_table_due else None
             tick_fact = ProgressTickFact(
                 stage=Stage.TRAIN,
                 epoch=self.state.epoch,

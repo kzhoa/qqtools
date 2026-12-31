@@ -6,9 +6,11 @@ import torch
 import qqtools as qt
 from qqtools.plugins.qpipeline.cmd_args import apply_dotted_overrides, merge_basic_args, prepare_cmd_args
 from qqtools.plugins.qpipeline.entry_utils.loss import (
+    ComboLoss,
     DDPMeanReducedLoss,
     FocalLoss,
     RMSELoss,
+    bind_training_loss,
     parse_loss_name,
     prepare_loss,
 )
@@ -447,19 +449,16 @@ def test_comboloss_forwards_kwargs_to_child_losses():
             self.kwargs = kwargs
             return ((input - target) ** 2).mean()
 
-    from qqtools.plugins.qpipeline.entry_utils.loss import ComboLoss
-
     child_loss = CaptureLoss()
     combo = ComboLoss({"energy": child_loss}, {"energy": 1.0})
 
-    combo({"energy": torch.tensor([1.0])}, {"energy": torch.tensor([0.0])}, natoms=torch.tensor([3]))
+    with pytest.warns(FutureWarning, match="ComboLoss.*1.6.0"):
+        combo({"energy": torch.tensor([1.0])}, {"energy": torch.tensor([0.0])}, natoms=torch.tensor([3]))
 
     assert child_loss.kwargs == {"natoms": torch.tensor([3])}
 
 
 def test_comboloss_rejects_empty_loss_fns():
-    from qqtools.plugins.qpipeline.entry_utils.loss import ComboLoss
-
     with pytest.raises(AssertionError, match="loss_fns must not be empty"):
         ComboLoss({}, {})
 
@@ -1730,3 +1729,119 @@ print("OK")
     s_st2 = qSafeExprLR(o_st2, expr="1.0", T_max=10)
     mgr_st.load(p_st, torch.device("cpu"), m_st2, task, o_st2, s_st2, state=RunningState())
     assert s_st2.state_dict() == s_st.state_dict()
+
+
+@pytest.mark.parametrize("distributed", [False, True])
+@pytest.mark.parametrize("name", ["mse", "l1", "mae", "l2mae", "bce", "ce", "cross_entropy", "focal", "focal_loss"])
+def test_bound_training_means_match_native_values_and_gradients(name, distributed):
+    original = parse_loss_name(name, dpp=distributed)
+    bound = bind_training_loss(original, distributed=distributed)
+    native = parse_loss_name(name)
+    x = torch.linspace(0.1, 0.9, 24).reshape(2, 3, 4).requires_grad_()
+    targets = [torch.zeros_like(x)]
+    if name in ("ce", "cross_entropy", "focal", "focal_loss"):
+        targets = [torch.tensor([[0, 2, -100, 1], [1, 2, 0, -100]]), x.detach().softmax(1)]
+    for target in targets:
+        actual = bound(x, target)
+        expected = native(x, target)
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(torch.autograd.grad(actual, x)[0], torch.autograd.grad(expected, x)[0])
+        empty = bound(x[:0], target[:0])
+        assert empty.item() == 0
+        torch.testing.assert_close(torch.autograd.grad(empty, x)[0], torch.zeros_like(x))
+    if distributed:
+        assert original.loss_fn.reduction == "sum"
+        assert not original.local_mean
+    else:
+        assert original.reduction == "mean"
+
+
+def test_training_mean_broadcast_precision_and_nonfinite_predictions():
+    mse = bind_training_loss(parse_loss_name("mse", dpp=True), distributed=True)
+    x = torch.tensor([[1.0, 2.0, 3.0]], requires_grad=True)
+    with pytest.warns(UserWarning, match="target size"):
+        assert mse(x, torch.zeros(2, 3)).item() == pytest.approx(14 / 3)
+    with pytest.warns(UserWarning, match="target size"):
+        empty = mse(x, torch.zeros(0, 3))
+    assert empty.item() == 0
+    torch.testing.assert_close(torch.autograd.grad(empty, x)[0], torch.zeros_like(x))
+    with pytest.warns(UserWarning, match="target size"), pytest.raises(RuntimeError):
+        mse(x, torch.zeros(0, 4))
+    assert mse(x * float("nan"), x).isnan()
+    for dtype in (torch.float16, torch.bfloat16):
+        pred = torch.full((4096,), 256.0, dtype=dtype, requires_grad=True)
+        loss = mse(pred, torch.zeros_like(pred))
+        assert loss.item() == 65536
+        loss.backward()
+        torch.testing.assert_close(pred.grad, torch.full_like(pred, 0.125))
+
+
+def test_configured_children_and_all_ignored_targets_are_safe():
+    ce = torch.nn.CrossEntropyLoss(ignore_index=9, label_smoothing=0.1, reduction="sum")
+    focal = FocalLoss(alpha=0.3, gamma=3, reduction="sum")
+    original = ComboLoss({"ce": DDPMeanReducedLoss(ce), "f": DDPMeanReducedLoss(focal)}, {"ce": 2, "f": 3})
+    bound = bind_training_loss({"nested": original}, distributed=True)["nested"]
+    x = torch.tensor([[0.2, 0.8], [0.9, 0.1]], requires_grad=True)
+    y = torch.tensor([1, 0])
+    ignored = bound.loss_fns["ce"](x, torch.full_like(y, 9))
+    assert ignored.item() == 0
+    torch.testing.assert_close(torch.autograd.grad(ignored, x)[0], torch.zeros_like(x))
+    torch.testing.assert_close(bound({"ce": x, "f": x}, {"ce": y, "f": y}), ce(x, y) + 1.5 * focal(x, y))
+    assert ce.reduction == focal.reduction == "sum"
+    assert original.loss_fns["ce"].loss_fn is ce
+    with pytest.raises(NotImplementedError, match="rmse"):
+        bind_training_loss(RMSELoss(), distributed=True)
+    rmse = bind_training_loss(RMSELoss(), distributed=False)
+    torch.testing.assert_close(torch.autograd.grad(rmse(x[:0], x[:0]), x)[0], torch.zeros_like(x))
+
+
+def test_direct_wrapper_migration_and_denominator_precedence():
+    class CustomLoss(torch.nn.Module):
+        def forward(self, input, target, weights):
+            return ((input - target) * weights).sum()
+
+    x = torch.ones(2, 3)
+    y = torch.zeros_like(x)
+    direct = DDPMeanReducedLoss(CustomLoss(), local_mean=True)
+    with pytest.warns(FutureWarning, match="natoms.*1.6.0"):
+        assert direct(x, y, x * 2, 4).item() == 3
+    with pytest.raises(ValueError, match="local mean.*count"):
+        bind_training_loss({"x": direct}, distributed=True)
+    summed = DDPMeanReducedLoss(torch.nn.MSELoss(reduction="sum"), reduction="sum")
+    assert bind_training_loss(summed, distributed=True) is summed
+    legacy = parse_loss_name("mse", dpp=True)
+    local = bind_training_loss(legacy, distributed=True)
+    assert local(x, y).item() == 1
+    with pytest.warns(FutureWarning, match="batch_size"):
+        assert local(x, y, batch_size=3).item() == 2
+
+
+def test_training_binding_preserves_custom_combo_and_rejects_unknown_ddp_semantics():
+    class ScaledCombo(ComboLoss):
+        def forward(self, input_dict, target_dict):
+            return 2 * super().forward(input_dict, target_dict)
+
+    class ScaledDDP(DDPMeanReducedLoss):
+        def forward(self, input, target):
+            return 2 * super().forward(input, target)
+
+    child = torch.nn.MSELoss()
+    original = ScaledCombo({"a": child}, {"a": 3})
+    bound = bind_training_loss(original, distributed=False)
+    x = torch.ones(2, 3, requires_grad=True)
+    assert bound({"a": x}, {"a": torch.zeros_like(x)}).item() == 6
+    assert bound({"a": x[:0]}, {"a": x[:0]}).item() == 0
+    assert original.loss_fns["a"] is child
+    with pytest.raises(ValueError, match="local mean.*count"):
+        bind_training_loss(ScaledDDP(torch.nn.MSELoss(reduction="sum")), distributed=True)
+
+
+def test_local_focal_binding_preserves_keyword_arguments():
+    original = parse_loss_name("focal")
+    bound = bind_training_loss(original, distributed=False)
+    x = torch.tensor([[1.0, 2.0]], requires_grad=True)
+    y = torch.tensor([0])
+    torch.testing.assert_close(bound(inputs=x, targets=y), original(inputs=x, targets=y))
+    empty = bound(inputs=x[:0], targets=y[:0])
+    assert empty.item() == 0
+    torch.testing.assert_close(torch.autograd.grad(empty, x)[0], torch.zeros_like(x))

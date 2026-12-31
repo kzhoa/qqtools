@@ -318,6 +318,16 @@ class MyTask(qTaskBase):
         return result["loss"]
 ```
 
+### Training loss
+
+Return a differentiable local mean and its effective count in `loss`. The runner uses the
+count for both gradient normalization and reporting. With accumulation disabled, a
+mapping such as `{"loss": {"a": (a, na), "b": (b, nb)}}` gives each term its own
+denominator. The runner calls backward once and reports `loss.a`, `loss.b` and their
+sum. Use a graph-connected zero and count zero for missing observations. Remove
+task-side DDP scaling. See the [training loss contract](../../../../docs/spec/qconfig.md#training-loss-contract)
+and [examples](../../../../docs/guides/qpipeline.md#training-loss-and-counts).
+
 ### Metric hook signature
 
 `Stage` is the shared enum with `TRAIN`, `VAL`, `TEST`, and `INFER` values. The

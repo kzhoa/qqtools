@@ -46,6 +46,41 @@ if __name__ == "__main__":
     pipe.fit()
 ```
 
+## Training loss and counts
+
+Keep the single-device formula in `batch_loss`. Return a local mean and how much data it represents. The runner uses the count for DDP, gradient accumulation and training logs. A bare tensor gives each rank and microbatch weight one.
+
+For example, if the model predicts three numbers per row, native MSE averages all `3 * N` errors. Either `N` or `3 * N` works as the count while the width stays fixed. For the mean **sum of squares per row**, compute `(pred - target).square().sum(-1).mean()` and return `N`. Changing only the count cannot change the local formula.
+
+| What the local loss averages | Count to return |
+| --- | --- |
+| Masked or broadcast elementwise errors | Number of contributing elements after selection or broadcasting |
+| Vector norms such as `l2mae` | Number of vectors |
+| Integer-target cross entropy | Positions excluding `ignore_index` |
+| Probability-target cross entropy | Positions excluding the class axis |
+| Built-in focal loss | All unreduced positions, including ignored entries with zero loss |
+| Weighted observations | Sum of their effective weights |
+
+**Several terms with the same unit** can share one count. For two means over the same examples, return `{"loss": (0.2 * a + 0.8 * b, len(batch.y))}`. This supports accumulation. Calling `ComboLoss` already applies its configured coefficients.
+
+**Different units** need one pair per term. With `optim.loss: {energy: mse, force: l1}` and accumulation disabled, a task can average energy per graph and force per valid atom with fixed-width components.
+
+```python
+def batch_loss(self, out, batch, loss_fn):
+    valid = batch.valid
+    e = loss_fn["energy"](out["energy"], batch.energy)
+    f = loss_fn["force"](out["force"][valid], batch.force[valid])
+    return {"loss": {"energy": (0.2 * e, len(batch.energy)), "force": (0.8 * f, valid.sum())}}
+```
+
+Each term contributes once to a single backward pass. With unit coefficients, suppose two graphs have energy errors 1 and 3 and force means 2 and 8 over one and three atoms. The mean of the two graph totals is `(3 + 11) / 2 = 7`. Independent means give `(1 + 3) / 2 + (2 + 24) / 4 = 8.5`. Choose the statistical unit that matches the intended objective. With `accum_grad > 1`, only a shared count is supported.
+
+Keep the same names on every rank and step. For an empty selection return a graph-connected zero and count zero. Built-in training losses do this for finite inputs. For third-party losses, guard the empty selection **before** taking its mean, for example with `selected.sum() if selected.numel() == 0 else criterion(selected, target)`. An entirely empty optimizer window fails. For large counts use a wide enough reduction, such as FP32, before summing or multiplying. Upcasting an already overflowing scalar cannot recover the value or its gradient.
+
+Training reports `loss.energy` and `loss.force` with their coefficients included. Each uses its own counts across the reporting window. Their sum is `loss`. To show a raw value or use another weighting, return a separate key from `batch_metric`. Other top-level entries in `batch_loss` are auxiliary.
+
+**Upgrading from 1.5.5**. Keep tasks that already return a local mean and matching count. Remove manual world-size factors, count collectives and flattening workarounds. Check unequal batches against one concatenated batch. Pass recognized wrappers to the runner for local binding. If a custom wrapper cannot be adapted, pass its local criterion directly and supply the count in the task. Move application-specific arguments out of `ComboLoss` and legacy DDP wrappers before 1.6.0. See the [full contract](../spec/qconfig.md#training-loss-contract).
+
 ## Live Progress with qexp
 
 Because `qpipeline` enforces a stable entry contract, it pairs directly with [qexp](qexp.md) for queued execution:

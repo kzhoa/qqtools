@@ -882,8 +882,28 @@ runner:
   - When `run_mode='step'` and accumulation is enabled, `global_step`, `max_steps`, `eval_interval`, and `save_interval` count completed optimizer updates, not micro-batches.
 - **Epoch-End Flush**:
   - If the final accumulation window in an epoch is incomplete, the remaining gradients are still applied at epoch end.
-- **DDP Sample-Count Normalization**:
-  - When `accum_grad > 1`, `task.batch_loss(...)["loss"]` carries `(local_mean_loss, local_effective_count)` (a bare tensor defaults to `1.0`). At each accumulation window flush under DDP, accumulated gradients are divided by `all_reduce(local_window_count, SUM) / world_size`, and framework-constructed `DDPMeanReducedLoss` wrappers are bound to rank-local means at setup to avoid double normalization. Multi-head objectives with heterogeneous per-head denominators remain task-managed.
+- **Normalization** follows the [training loss contract](#training-loss-contract) for every window size.
+
+### Training loss contract
+
+The task defines the statistical unit. The runner normalizes gradients and training reports using the same counts ([ADR-QPIPELINE-0011](../adr/qpipeline/0011-training-loss-normalization.md)). No configuration field selects the denominator.
+
+| `task.batch_loss(...)` return value | Training objective | `accum_grad` |
+| --- | --- | --- |
+| `{"loss": (value, count)}` | One local mean, possibly combining terms with a common unit | Any |
+| `{"loss": value}` | Implicit count 1 per rank and microbatch | Any |
+| `{"loss": {"a": (a, na), "b": (b, nb)}}` | Sum of independently normalized means with coefficients already included | null or 1 |
+
+Only `loss` contributes to backward. Every value is a differentiable floating-point scalar tensor. A count is a finite nonnegative scalar independent of gradients and additive across observations. Counts proportional to the denominator are equivalent when the factor stays constant across ranks, updates and reporting windows. Use one nonempty level of named pairs, with stable nonempty string keys on all ranks for the runner lifetime. Ordering is immaterial. Malformed or changing schemas and named losses with accumulation fail before backward.
+
+- For each term with total count `C > 0`, minimize `sum(value * count) / C` over the optimizer window. On ordinary DDP steps the runner packs all counts and validity into one FP64 sum after schema agreement. It multiplies each local mean by `world_size * count / C`, sums the contributions and calls backward once. On one device it sums the active terms.
+- With accumulation the runner backpropagates each local mean times its count and divides gradients by `C / world_size` at flush, before clipping. The last partial window uses its actual count. DDP averages gradients. A single device has world size one.
+- An absent contribution requires a finite graph-connected zero and count zero. Keep all participating branches connected on every rank. A globally empty head contributes zero. Invalid counts, nonfinite totals and windows with no positive count raise `ValueError` across ranks before any update, scheduler advance, EMA update or step increment. Numeric count errors may wait until flush and receive zero reporting weight immediately.
+- Training records each emitted microbatch once. Local `loss` and `current_train_loss` contain the original local value or sum. At table, interval and epoch boundaries each `loss.<key>` is its own count-weighted mean over that reporting window. Aggregate `loss` sums these means. A single pair has only the weighted `loss` meter. Training reserves `loss`, `batch_time` and generated names. Other `batch_metric` entries keep independent counts. Evaluation semantics are unchanged.
+
+At training setup the runner binds recognized mean losses inside dictionaries and `ComboLoss` to empty-safe local means without changing the supplied modules. This includes direct `RunningAgent` and overridden `prepare_loss` paths. Native domains and supported broadcasting determine the mean. Unweighted integer CE excludes ignored positions. Focal includes zero-valued ignored positions. Empty selections and all-ignored integer CE return a differentiable zero for finite inputs. Training does not sanitize nonfinite predictions. DDP RMSE remains unsupported. Explicit sum wrappers pass through and the task must form a mean before returning it.
+
+Standalone `parse_loss_name(..., dpp=True)` retains its distributed wrapper behavior. Unsupported mean wrappers fail at binding with migration instructions. Remove task-side distributed scaling before upgrading. Legacy `DDPMeanReducedLoss.forward` arguments `natoms` and `batch_size` and extra `ComboLoss.forward` keywords warn until 1.6.0. See [examples and migration](../guides/qpipeline.md#training-loss-and-counts).
 
 ### early_stop (Early Stopping Configuration)
 
