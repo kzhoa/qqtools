@@ -272,7 +272,7 @@ def basic_argparser():
         dest="ckp_file",
         type=str,
         default=None,
-        help="Path to checkpoint file (support both --ckp and --ckp_file)",
+        help="Path to checkpoint file (support both --ckp and --ckp-file)",
     )
     parser.add_argument("--test", action="store_true", help="whether use infer mode")
     parser.add_argument(

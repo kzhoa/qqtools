@@ -403,7 +403,8 @@ def test_prepare_loss_comboloss_success():
             },
         }
     )
-    loss_fn = prepare_loss(args)
+    with pytest.warns(FutureWarning, match="1.6.0"):
+        loss_fn = prepare_loss(args)
     assert isinstance(loss_fn, torch.nn.Module)
     assert isinstance(loss_fn.loss_fns, torch.nn.ModuleDict)
     assert callable(loss_fn)
@@ -420,7 +421,7 @@ def test_prepare_loss_comboloss_none_loss_params_raises():
         }
     )
 
-    with pytest.raises(ValueError, match="optim.loss_params is required"):
+    with pytest.warns(FutureWarning, match="1.6.0"), pytest.raises(ValueError, match="optim.loss_params is required"):
         prepare_loss(args)
 
 
@@ -450,7 +451,8 @@ def test_comboloss_forwards_kwargs_to_child_losses():
             return ((input - target) ** 2).mean()
 
     child_loss = CaptureLoss()
-    combo = ComboLoss({"energy": child_loss}, {"energy": 1.0})
+    with pytest.warns(FutureWarning, match="1.6.0"):
+        combo = ComboLoss({"energy": child_loss}, {"energy": 1.0})
 
     with pytest.warns(FutureWarning, match="ComboLoss.*1.6.0"):
         combo({"energy": torch.tensor([1.0])}, {"energy": torch.tensor([0.0])}, natoms=torch.tensor([3]))
@@ -459,7 +461,7 @@ def test_comboloss_forwards_kwargs_to_child_losses():
 
 
 def test_comboloss_rejects_empty_loss_fns():
-    with pytest.raises(AssertionError, match="loss_fns must not be empty"):
+    with pytest.warns(FutureWarning, match="1.6.0"), pytest.raises(AssertionError, match="loss_fns must not be empty"):
         ComboLoss({}, {})
 
 
@@ -1732,7 +1734,10 @@ print("OK")
 
 
 @pytest.mark.parametrize("distributed", [False, True])
-@pytest.mark.parametrize("name", ["mse", "l1", "mae", "l2mae", "bce", "ce", "cross_entropy", "focal", "focal_loss"])
+@pytest.mark.parametrize(
+    "name",
+    ["mse", "l1", "mae", "l2mae", "huber", "smooth_l1", "bce", "ce", "cross_entropy", "focal", "focal_loss"],
+)
 def test_bound_training_means_match_native_values_and_gradients(name, distributed):
     original = parse_loss_name(name, dpp=distributed)
     bound = bind_training_loss(original, distributed=distributed)
@@ -1779,7 +1784,8 @@ def test_training_mean_broadcast_precision_and_nonfinite_predictions():
 def test_configured_children_and_all_ignored_targets_are_safe():
     ce = torch.nn.CrossEntropyLoss(ignore_index=9, label_smoothing=0.1, reduction="sum")
     focal = FocalLoss(alpha=0.3, gamma=3, reduction="sum")
-    original = ComboLoss({"ce": DDPMeanReducedLoss(ce), "f": DDPMeanReducedLoss(focal)}, {"ce": 2, "f": 3})
+    with pytest.warns(FutureWarning, match="1.6.0"):
+        original = ComboLoss({"ce": DDPMeanReducedLoss(ce), "f": DDPMeanReducedLoss(focal)}, {"ce": 2, "f": 3})
     bound = bind_training_loss({"nested": original}, distributed=True)["nested"]
     x = torch.tensor([[0.2, 0.8], [0.9, 0.1]], requires_grad=True)
     y = torch.tensor([1, 0])
@@ -1826,7 +1832,8 @@ def test_training_binding_preserves_custom_combo_and_rejects_unknown_ddp_semanti
             return 2 * super().forward(input, target)
 
     child = torch.nn.MSELoss()
-    original = ScaledCombo({"a": child}, {"a": 3})
+    with pytest.warns(FutureWarning, match="1.6.0"):
+        original = ScaledCombo({"a": child}, {"a": 3})
     bound = bind_training_loss(original, distributed=False)
     x = torch.ones(2, 3, requires_grad=True)
     assert bound({"a": x}, {"a": torch.zeros_like(x)}).item() == 6
@@ -1845,3 +1852,68 @@ def test_local_focal_binding_preserves_keyword_arguments():
     empty = bound(inputs=x[:0], targets=y[:0])
     assert empty.item() == 0
     torch.testing.assert_close(torch.autograd.grad(empty, x)[0], torch.zeros_like(x))
+
+
+@pytest.mark.parametrize("distributed", [False, True])
+def test_bound_parameterized_huber_smooth_l1_and_fractional_focal(distributed):
+    x = torch.tensor([[[0.5, -0.5, 1.5], [0.1, 0.2, 0.3]]], dtype=torch.float32, requires_grad=True)
+    y = torch.zeros_like(x)
+
+    huber_orig = parse_loss_name("huber", dpp=distributed, loss_params={"delta": 0.2})
+    smooth_orig = parse_loss_name("smooth_l1", dpp=distributed, loss_params={"beta": 0.25})
+    huber_bound = bind_training_loss(huber_orig, distributed=distributed)
+    smooth_bound = bind_training_loss(smooth_orig, distributed=distributed)
+
+    huber_ref = torch.nn.HuberLoss(delta=0.2)
+    smooth_ref = torch.nn.SmoothL1Loss(beta=0.25)
+
+    for bound, ref in ((huber_bound, huber_ref), (smooth_bound, smooth_ref)):
+        actual = bound(x, y)
+        expected = ref(x, y)
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(torch.autograd.grad(actual, x)[0], torch.autograd.grad(expected, x)[0])
+        empty = bound(x[:0], y[:0])
+        assert empty.item() == 0
+        torch.testing.assert_close(torch.autograd.grad(empty, x)[0], torch.zeros_like(x))
+        for dtype in (torch.float16, torch.bfloat16):
+            pred = x.detach().to(dtype).requires_grad_(True)
+            loss = bound(pred, torch.zeros_like(pred))
+            assert loss.dtype == torch.float32
+            assert torch.isfinite(torch.autograd.grad(loss, pred)[0]).all()
+
+    # Bound fractional focal with saturated logits remains finite.
+    focal_orig = parse_loss_name("focal", dpp=distributed, loss_params={"alpha": 0.25, "gamma": 0.5})
+    focal_bound = bind_training_loss(focal_orig, distributed=distributed)
+    logits = torch.tensor([[100.0, -100.0], [1.0, 0.0]], dtype=torch.float32, requires_grad=True)
+    targets = torch.tensor([0, 0], dtype=torch.long)
+    focal_loss = focal_bound(logits, targets)
+    focal_grad = torch.autograd.grad(focal_loss, logits)[0]
+    assert torch.isfinite(focal_loss)
+    assert torch.isfinite(focal_grad).all()
+
+
+def test_base_yaml_inheritance_requires_null_to_clear_inherited_loss_params(tmp_path):
+    base_yaml = tmp_path / "base.yaml"
+    base_yaml.write_text(
+        "optim:\n  loss: focal\n  loss_params:\n    alpha: 0.25\n    gamma: 0.5\n",
+        encoding="utf-8",
+    )
+    cleared_yaml = tmp_path / "cleared.yaml"
+    cleared_yaml.write_text(
+        "$BASE: ./base.yaml\noptim:\n  loss: mse\n  loss_params: null\n",
+        encoding="utf-8",
+    )
+    inherited_yaml = tmp_path / "inherited.yaml"
+    inherited_yaml.write_text(
+        "$BASE: ./base.yaml\noptim:\n  loss: mse\n",
+        encoding="utf-8",
+    )
+
+    cleared_args = qt.qDict(qt.load_yaml(str(cleared_yaml)))
+    cleared_args.distributed = False
+    assert isinstance(prepare_loss(cleared_args), torch.nn.MSELoss)
+
+    inherited_args = qt.qDict(qt.load_yaml(str(inherited_yaml)))
+    inherited_args.distributed = False
+    with pytest.raises(ValueError, match="Unsupported parameter"):
+        prepare_loss(inherited_args)

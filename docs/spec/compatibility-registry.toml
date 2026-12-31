@@ -1,4 +1,4 @@
-next_id = 49
+next_id = 50
 
 [[items]]
 id = "QQTOOLS-COMPAT-0033"
@@ -146,4 +146,21 @@ transition_purged_in = "1.6.0"
 marker = "QQTOOLS-COMPAT-0048"
 owner = "qpipeline"
 verification = ["tests/integration/functional/test_qpipeline/test_entry_utils_config_flow.py"]
+extensions = []
+
+[[items]]
+id = "QQTOOLS-COMPAT-0049"
+component = "qpipeline.comboloss"
+kind = "public_api"
+status = "compatibility_active"
+summary = "optim.loss='comboloss' (and aliases), parse_comboloss_params(), and ComboLoss are frozen and emit FutureWarning until removal in 1.6.0; use multi-head dict optim.loss and combine/weight heads in task.batch_loss."
+introduced_in = "1.5.6"
+legacy_removed_in = "1.6.0"
+transition_purged_in = "1.6.0"
+marker = "QQTOOLS-COMPAT-0049"
+owner = "qpipeline"
+verification = [
+  "tests/unit/plugins/qpipeline/entry_utils/test_loss.py",
+  "tests/integration/functional/test_qpipeline/test_entry_utils_config_flow.py",
+]
 extensions = []

@@ -410,24 +410,184 @@ def test_prompt_loss_params_accepts_rmse():
     assert params == {"loss": "rmse"}
 
 
-def test_prompt_loss_params_comboloss_accepts_rmse_target():
-    from qqtools.plugins.qConfigGen.pts.optimizerPt import prompt_loss_params
+def test_prompt_loss_params_no_longer_offers_deprecated_comboloss():
+    from qqtools.plugins.qConfigGen.pts.optimizerPt import LOSS_FUNCTIONS, prompt_loss_params
 
-    prompt_values = [
-        "comboloss",
-        "energy",
-        "rmse",
-        "",
-        "",
-    ]
+    assert "comboloss" not in LOSS_FUNCTIONS
 
     with (
-        mock.patch("qqtools.plugins.qConfigGen.pts.optimizerPt.prompt", side_effect=prompt_values),
+        mock.patch("qqtools.plugins.qConfigGen.pts.optimizerPt.prompt", side_effect=["comboloss", "rmse"]),
         mock.patch("qqtools.plugins.qConfigGen.pts.optimizerPt.print_formatted_text"),
     ):
         params = prompt_loss_params()
 
-    assert params == {"loss": "comboloss", "loss_params": {"energy": ["rmse", 1.0]}}
+    assert params == {"loss": "rmse"}
+
+
+def test_prompt_loss_params_emits_explicit_defaults_and_retries_invalid_values():
+    from qqtools.plugins.qConfigGen.pts.optimizerPt import prompt_loss_params
+
+    # Single parameterized loss: accepts default explicitly
+    with (
+        mock.patch("qqtools.plugins.qConfigGen.pts.optimizerPt.prompt", side_effect=["huber", ""]),
+        mock.patch("qqtools.plugins.qConfigGen.pts.optimizerPt.print_formatted_text"),
+    ):
+        assert prompt_loss_params() == {"loss": "huber", "loss_params": {"delta": 1.0}}
+
+    # Single focal: retries invalid alpha/gamma and emits explicit params
+    with (
+        mock.patch(
+            "qqtools.plugins.qConfigGen.pts.optimizerPt.prompt",
+            side_effect=["focal", "0", "0.25", "-1", ""],
+        ),
+        mock.patch("qqtools.plugins.qConfigGen.pts.optimizerPt.print_formatted_text"),
+    ):
+        assert prompt_loss_params() == {"loss": "focal", "loss_params": {"alpha": 0.25, "gamma": 2.0}}
+
+    # Single CE: emits explicit default label_smoothing
+    with (
+        mock.patch("qqtools.plugins.qConfigGen.pts.optimizerPt.prompt", side_effect=["ce", ""]),
+        mock.patch("qqtools.plugins.qConfigGen.pts.optimizerPt.print_formatted_text"),
+    ):
+        assert prompt_loss_params() == {"loss": "ce", "loss_params": {"label_smoothing": 0.0}}
+
+
+def test_prompt_loss_params_single_parameterized_yaml_roundtrip(tmp_path):
+    import torch.nn as nn
+
+    import qqtools as qt
+    from qqtools.plugins.qConfigGen.main import dump_yaml_with_gaps
+    from qqtools.plugins.qConfigGen.pts.optimizerPt import prompt_loss_params
+    from qqtools.plugins.qpipeline.entry_utils.loss import prepare_loss
+
+    with (
+        mock.patch("qqtools.plugins.qConfigGen.pts.optimizerPt.prompt", side_effect=["huber", "0", "0.2"]),
+        mock.patch("qqtools.plugins.qConfigGen.pts.optimizerPt.print_formatted_text"),
+    ):
+        loss_cfg = prompt_loss_params()
+
+    assert loss_cfg == {"loss": "huber", "loss_params": {"delta": 0.2}}
+
+    yaml_path = tmp_path / "config.yaml"
+    dump_yaml_with_gaps({"optim": {**loss_cfg, "optimizer": "adamw", "optimizer_params": {"lr": 1e-3}}}, str(yaml_path))
+    loaded = qt.qDict(qt.load_yaml(str(yaml_path)))
+    loaded.distributed = False
+    built = prepare_loss(loaded)
+    assert isinstance(built, nn.HuberLoss)
+    assert built.delta == pytest.approx(0.2)
+
+
+def test_optim_json_loss_schema_structure_and_draft7_validation():
+    import re
+
+    from qqtools.plugins.qpipeline._loss_catalog import COMPOSITE_ALIASES, LEAF_LOSS_NAMES
+
+    optim_schema = _load_optim_schema()
+
+    # Preserve top-level scheduler/phases exclusion rule
+    assert "not" in optim_schema and "allOf" in optim_schema["not"]
+    # Unconditional structural assertions for compact conditional loss schema
+    defs = optim_schema["definitions"]
+    assert defs["loss_param_object"]["propertyNames"] == {"not": {"enum": ["reduction", "size_average", "reduce"]}}
+    assert defs["dict_loss_head"]["oneOf"][1]["additionalProperties"] is False
+    assert "weight" not in defs["dict_loss_head"]["oneOf"][1]["properties"]
+    assert "Deprecated" in defs["combo_loss_head"]["description"]
+    assert len(defs["combo_loss_head"]["oneOf"]) == 2
+
+    loss_prop = optim_schema["properties"]["loss"]
+    assert loss_prop["oneOf"][0] == {"type": "string", "minLength": 1, "pattern": r"\S"}
+    assert loss_prop["oneOf"][1] == {
+        "type": "object",
+        "minProperties": 1,
+        "additionalProperties": {"$ref": "#/definitions/dict_loss_head"},
+    }
+
+    all_of = optim_schema["allOf"]
+    assert len(all_of) == 2
+    combo_cond, dict_cond = all_of
+    combo_pattern = combo_cond["if"]["properties"]["loss"]["pattern"]
+    assert combo_pattern == defs["loss_name_leaf"]["not"]["pattern"]
+    for alias in COMPOSITE_ALIASES:
+        assert re.search(combo_pattern, alias) is not None
+        assert re.search(combo_pattern, alias.upper()) is not None
+    for leaf in LEAF_LOSS_NAMES:
+        assert re.search(combo_pattern, leaf) is None
+        assert re.search(combo_pattern, leaf.upper()) is None
+
+    assert combo_cond["if"] == {
+        "properties": {"loss": {"type": "string", "pattern": combo_pattern}},
+        "required": ["loss"],
+    }
+    assert combo_cond["then"]["required"] == ["loss_params"]
+    assert combo_cond["then"]["properties"]["loss_params"] == {
+        "type": "object",
+        "minProperties": 1,
+        "additionalProperties": {"$ref": "#/definitions/combo_loss_head"},
+    }
+    assert combo_cond["else"]["properties"]["loss_params"] == {"$ref": "#/definitions/loss_param_object"}
+
+    assert dict_cond["if"] == {"properties": {"loss": {"type": "object"}}, "required": ["loss"]}
+    assert dict_cond["then"]["properties"]["loss_params"] == {"type": ["object", "null"], "maxProperties": 0}
+
+    try:
+        import jsonschema
+    except ImportError:
+        return
+
+    validator = jsonschema.Draft7Validator(optim_schema)
+    base_opt = {"optimizer": "adamw", "optimizer_params": {"lr": 1e-3}}
+    valid_payloads = [
+        {**base_opt, "loss": "mse"},
+        {**base_opt, "loss": "mse", "loss_params": None},
+        {**base_opt, "loss": "huber", "loss_params": {"delta": 0.2}},
+        {
+            **base_opt,
+            "loss": "ComboLoss",
+            "loss_params": {
+                "energy": ["mse", 1.0],
+                "dipole": "mae",
+                "penalty": ["l1", -0.5],
+                "reduction": ["mse", 0.5],
+            },
+        },
+        {
+            **base_opt,
+            "loss": {"energy": "mse", "force": {"name": "smooth_l1", "params": {"beta": 0.25}}},
+            "loss_params": None,
+        },
+        {**base_opt, "loss": {"energy": "mse"}, "loss_params": {}},
+    ]
+    invalid_payloads = [
+        {**base_opt, "loss": None},
+        {**base_opt, "loss": ""},
+        {**base_opt, "loss": {}},
+        {**base_opt, "loss": "mse", "loss_params": {"reduction": "sum"}},
+        {**base_opt, "loss": "mse", "loss_params": {"reduction": 1}},
+        {**base_opt, "loss": "comboloss"},
+        {**base_opt, "loss": "ComboLoss", "loss_params": {}},
+        {**base_opt, "loss": "comboloss", "loss_params": {"energy": ["mse", 1.0, 2.0]}},
+        {**base_opt, "loss": "comboloss", "loss_params": {"energy": ["comboloss", 1.0]}},
+        {**base_opt, "loss": "comboloss", "loss_params": {"force": {"name": "huber", "weight": 0.5}}},
+        {**base_opt, "loss": {"energy": "comboloss"}},
+        {**base_opt, "loss": {"force": {"name": "smooth_l1", "weight": 0.5}}},
+        {**base_opt, "loss": {"energy": "mse"}, "loss_params": {"delta": 0.1}},
+    ]
+    for payload in valid_payloads:
+        assert validator.is_valid(payload), (payload, list(validator.iter_errors(payload)))
+    for payload in invalid_payloads:
+        assert not validator.is_valid(payload), payload
+
+
+def test_qcgen_and_loss_catalog_import_remains_torch_free():
+    import subprocess
+    import sys
+
+    code = (
+        "import sys, qqtools.cli.qcgen, qqtools.plugins.qpipeline._loss_catalog; "
+        "assert 'torch' not in sys.modules, 'torch must not be imported by qcgen or _loss_catalog'"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
 
 
 def test_prompt_lr_scheduler_params_defaults_non_plateau_step_on():

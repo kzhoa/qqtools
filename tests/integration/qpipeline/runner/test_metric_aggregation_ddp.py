@@ -308,9 +308,19 @@ def _check_uneven_training_means(rank):
     full = torch.tensor([[1.0], [2.0], [3.0], [4.0]], dtype=torch.float64)
     n = (1, 3)[rank]
     local = full[:1].expand(3, 1) if rank == 0 else full[1:]
-    for name in ("mse", "mae", "bce", "l2mae", "ce", "focal", "custom"):
-        native = Cubic() if name == "custom" else parse_loss_name(name)
-        configured = native if name == "custom" else parse_loss_name(name, dpp=True)
+    for name in ("mse", "mae", "huber", "smooth_l1", "bce", "l2mae", "ce", "focal", "custom"):
+        if name == "huber":
+            native = nn.HuberLoss(delta=0.2)
+            configured = parse_loss_name("huber", dpp=True, loss_params={"delta": 0.2})
+        elif name == "smooth_l1":
+            native = nn.SmoothL1Loss(beta=0.25)
+            configured = parse_loss_name("smooth_l1", dpp=True, loss_params={"beta": 0.25})
+        elif name == "focal":
+            native = parse_loss_name("focal", loss_params={"alpha": 0.25, "gamma": 0.5})
+            configured = parse_loss_name("focal", dpp=True, loss_params={"alpha": 0.25, "gamma": 0.5})
+        else:
+            native = Cubic() if name == "custom" else parse_loss_name(name)
+            configured = native if name == "custom" else parse_loss_name(name, dpp=True)
 
         def objective(out, loss_fn):
             pred = out.expand(-1, 3)

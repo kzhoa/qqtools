@@ -155,6 +155,7 @@ The optimizer configuration includes loss function, optimizer, learning rate sch
 | Field              | Required | Type             | Description                           |
 | ------------------ | -------- | ---------------- | ------------------------------------- |
 | `loss`             | ✅        | String or Object | Loss function                         |
+| `loss_params`      | ❌        | Object or Null   | Loss hyperparameters or `comboloss` entries |
 | `optimizer`        | ✅        | String           | Optimizer type                        |
 | `optimizer_params` | ✅        | Object           | Optimizer parameters                  |
 | `scheduler`        | ❌        | String           | Learning rate scheduler               |
@@ -163,59 +164,54 @@ The optimizer configuration includes loss function, optimizer, learning rate sch
 | `warmup_params`    | ❌        | Object           | Warmup parameters                     |
 | `ema_params`       | ❌        | Object           | Exponential Moving Average parameters |
 
-### loss (Loss Function)
+### loss & loss_params (Loss Function)
+
+Loss names are matched case-insensitively. Built-in losses support single-loss and multi-head dictionary modes; legacy `comboloss` is frozen and scheduled for removal in `1.6.0`. Nested `comboloss` entries are not allowed.
 
 ```yaml
-# Single loss function
+# 1. Single built-in loss (with optional hyperparameters)
 optim:
-  loss: mse
-```
-
-```yaml
-# Composite loss function
-optim:
-  loss: comboloss
+  loss: huber
   loss_params:
-    energy: ["mse", 1.0]
-    force: ["l1", 0.5]
+    delta: 0.1
 ```
-
-- **Type**: String or Dictionary
-- **Supported Loss Functions**:
-  - `mse`: Mean Squared Error
-  - `mae` / `l1`: Mean Absolute Error
-  - `l2mae`: L2 Norm Mean Absolute Error
-  - `bce`: Binary Cross Entropy
-  - `ce` / `cross_entropy`: Cross Entropy
-  - `focal` / `focal_loss`: Focal Loss
-  - `comboloss`: Weighted composite loss
-
-#### comboloss - Weighted Composite Loss
-
-`comboloss` is used for multi-target or multi-task learning, allowing separate loss function and weight configuration for different targets/tasks.
-
-**Usage Example**:
 
 ```yaml
+# 2. Multi-head dictionary (independent per-head losses; task applies weights)
 optim:
-  loss: comboloss
-  loss_params:
-    energy: ["mse", 1.0] # Energy target, uses MSE, weight 1.0
-    force: ["l1", 0.5] # Force field target, uses L1, weight 0.5
-    dipole: ["mae", 0.2] # Dipole moment target, uses MAE, weight 0.2
+  loss:
+    energy: mse
+    force:
+      name: smooth_l1
+      params:
+        beta: 0.1
 ```
 
-**Format Specification**:
+- **Type**: String or non-empty Mapping (`loss`); Mapping or `null` (`loss_params`)
+- **Supported Built-in Losses and Hyperparameters**:
+  - `mse`: Mean Squared Error *(no hyperparameters)*
+  - `rmse`: Root Mean Squared Error *(no hyperparameters; DDP unsupported)*
+  - `mae` / `l1`: Mean Absolute Error *(no hyperparameters)*
+  - `l2mae`: L2 Norm Mean Absolute Error *(no hyperparameters)*
+  - `huber`: Huber Loss (`delta > 0`, default `1.0`)
+  - `smooth_l1`: Smooth L1 Loss (`beta >= 0`, default `1.0`)
+  - `bce`: Binary Cross Entropy *(no hyperparameters)*
+  - `ce` / `cross_entropy`: Cross Entropy (`label_smoothing` in `[0, 1]`, default `0.0`)
+  - `focal` / `focal_loss`: Focal Loss (`alpha > 0`, default `1.0`; `gamma >= 0`, default `2.0`)
+  - `comboloss` (aliases: `combo_loss`, `composite`, `combination`): **Deprecated & frozen (scheduled for removal in `1.6.0`)**
 
-- Format: `{target_name: [loss_name, weight]}`
-- `target_name`: Target/task name (user-defined)
-- `loss_name`: Loss function name for this target
-- `weight`: Weight of this target loss in the final loss
+- **Validation & Normalization Rules**:
+  - `reduction`, `size_average`, and `reduce` are framework-owned and rejected inside `loss_params` / `params`. During training, `bind_training_loss` adapts recognized built-in losses to native rank-local means while the runner owns distributed and accumulation normalization (see [Training loss contract](#training-loss-contract)). Standalone `parse_loss_name(..., dpp=True)` retains the legacy `DDPMeanReducedLoss(sum)` contract.
+  - Passing unknown or out-of-range parameters fails fast. Parameterless losses reject non-empty `loss_params` / `params`.
+  - When `optim.loss` is a multi-head mapping, per-head entries accept `"<name>"` or `{"name": "<name>", "params": {...}}` (`"weight"` is rejected), and top-level `optim.loss_params` must be omitted, `null`, or `{}`.
+  - **`$BASE` inheritance**: Because `$BASE` merges mappings recursively, setting `loss_params: {}` does not clear inherited keys. When overriding an inherited parameterized or legacy composite loss to a parameterless single loss (e.g., `loss: mse`), set `loss_params: null` explicitly.
+  - **Upgrade note**: Previously ignored `optim.loss_params` on single or multi-head losses now activate (if valid) or fail fast (if unsupported). Review inherited `loss_params` before resuming older configs.
 
-**Calculation**:
-$$\text{Total Loss} = w_1 \times L_1 + w_2 \times L_2 + w_3 \times L_3$$
+#### comboloss (Deprecated)
 
-where $w_i$ is the weight and $L_i$ is the loss for each target.
+> **Deprecated & frozen (scheduled for removal in `1.6.0`)**: `optim.loss: comboloss` (and aliases `combo_loss`, `composite`, `combination`), `parse_comboloss_params()`, and `ComboLoss` emit a `FutureWarning` on invocation and are no longer generated by `qConfigGen`. Existing legacy shorthands (`"<loss_name>"` and `["<loss_name>", weight]`) remain frozen until `1.6.0`; structured per-head hyperparameters are not added to `comboloss`.
+
+**Migration**: Replace `comboloss` with multi-head dictionary `optim.loss` (which supports per-head `params`) and combine or return named heads in `task.batch_loss` per the [Training loss contract](#training-loss-contract).
 
 ### optimizer (Optimizer Type)
 

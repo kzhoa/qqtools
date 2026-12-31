@@ -533,34 +533,33 @@ def test_ema_updates_once_per_optimizer_step():
     assert ema_model.update_calls == 3
 
 
-def test_tail_window_gradient_scaling_matches_grouped_batches():
-    x = torch.tensor([[1.0], [2.0], [3.0], [4.0], [5.0]])
-    y = torch.tensor([[1.5], [2.5], [3.0], [4.5], [5.5]])
-
-    accum_task = FixedTensorTask(x, y, batch_size=1)
-    grouped_task = FixedTensorTask(x, y, batch_size=2)
-
+def _assert_accum_matches_grouped(
+    *,
+    x: torch.Tensor,
+    y: torch.Tensor,
+    batch_size_accum: int,
+    batch_size_grouped: int,
+    accum_grad: int,
+    loss_accum: nn.Module,
+    loss_grouped: nn.Module,
+) -> None:
     model_accum = nn.Linear(1, 1)
     model_grouped = nn.Linear(1, 1)
     model_grouped.load_state_dict(model_accum.state_dict())
 
-    optimizer_accum = optim.SGD(model_accum.parameters(), lr=0.01)
-    optimizer_grouped = optim.SGD(model_grouped.parameters(), lr=0.01)
-    loss_fn = nn.MSELoss()
-
     accum_agent = RunningAgent(
         model=model_accum,
-        task=accum_task,
-        loss_fn=loss_fn,
-        optimizer=optimizer_accum,
-        config=RunConfig(run_mode=RunMode.EPOCH, max_epochs=1, eval_interval=10, accum_grad=2),
+        task=FixedTensorTask(x, y, batch_size=batch_size_accum),
+        loss_fn=loss_accum,
+        optimizer=optim.SGD(model_accum.parameters(), lr=0.01),
+        config=RunConfig(run_mode=RunMode.EPOCH, max_epochs=1, eval_interval=10, accum_grad=accum_grad),
         device=torch.device("cpu"),
     )
     grouped_agent = RunningAgent(
         model=model_grouped,
-        task=grouped_task,
-        loss_fn=loss_fn,
-        optimizer=optimizer_grouped,
+        task=FixedTensorTask(x, y, batch_size=batch_size_grouped),
+        loss_fn=loss_grouped,
+        optimizer=optim.SGD(model_grouped.parameters(), lr=0.01),
         config=RunConfig(run_mode=RunMode.EPOCH, max_epochs=1, eval_interval=10, accum_grad=1),
         device=torch.device("cpu"),
     )
@@ -570,45 +569,50 @@ def test_tail_window_gradient_scaling_matches_grouped_batches():
 
     for accum_param, grouped_param in zip(model_accum.parameters(), model_grouped.parameters()):
         assert torch.allclose(accum_param, grouped_param, atol=1e-6, rtol=1e-6)
+
+
+def test_tail_window_gradient_scaling_matches_grouped_batches():
+    loss_fn = nn.MSELoss()
+    _assert_accum_matches_grouped(
+        x=torch.tensor([[1.0], [2.0], [3.0], [4.0], [5.0]]),
+        y=torch.tensor([[1.5], [2.5], [3.0], [4.5], [5.5]]),
+        batch_size_accum=1,
+        batch_size_grouped=2,
+        accum_grad=2,
+        loss_accum=loss_fn,
+        loss_grouped=loss_fn,
+    )
 
 
 def test_accum_grad_scales_by_sample_count_for_uneven_batches():
-    x = torch.tensor([[1.0], [2.0], [10.0]])
-    y = torch.tensor([[1.5], [2.5], [9.5]])
-
-    accum_task = FixedTensorTask(x, y, batch_size=2)
-    grouped_task = FixedTensorTask(x, y, batch_size=3)
-
-    model_accum = nn.Linear(1, 1)
-    model_grouped = nn.Linear(1, 1)
-    model_grouped.load_state_dict(model_accum.state_dict())
-
-    optimizer_accum = optim.SGD(model_accum.parameters(), lr=0.01)
-    optimizer_grouped = optim.SGD(model_grouped.parameters(), lr=0.01)
     loss_fn = nn.MSELoss()
-
-    accum_agent = RunningAgent(
-        model=model_accum,
-        task=accum_task,
-        loss_fn=loss_fn,
-        optimizer=optimizer_accum,
-        config=RunConfig(run_mode=RunMode.EPOCH, max_epochs=1, eval_interval=10, accum_grad=2),
-        device=torch.device("cpu"),
-    )
-    grouped_agent = RunningAgent(
-        model=model_grouped,
-        task=grouped_task,
-        loss_fn=loss_fn,
-        optimizer=optimizer_grouped,
-        config=RunConfig(run_mode=RunMode.EPOCH, max_epochs=1, eval_interval=10, accum_grad=1),
-        device=torch.device("cpu"),
+    _assert_accum_matches_grouped(
+        x=torch.tensor([[1.0], [2.0], [10.0]]),
+        y=torch.tensor([[1.5], [2.5], [9.5]]),
+        batch_size_accum=2,
+        batch_size_grouped=3,
+        accum_grad=2,
+        loss_accum=loss_fn,
+        loss_grouped=loss_fn,
     )
 
-    accum_agent.run()
-    grouped_agent.run()
 
-    for accum_param, grouped_param in zip(model_accum.parameters(), model_grouped.parameters()):
-        assert torch.allclose(accum_param, grouped_param, atol=1e-6, rtol=1e-6)
+def test_accum_grad_with_configured_huber_matches_independent_reference():
+    import qqtools as qt
+    from qqtools.plugins.qpipeline.entry_utils.loss import prepare_loss
+
+    configured_loss = prepare_loss(
+        qt.qDict({"distributed": False, "optim": {"loss": "huber", "loss_params": {"delta": 0.2}}})
+    )
+    _assert_accum_matches_grouped(
+        x=torch.tensor([[1.0], [2.0], [10.0]]),
+        y=torch.tensor([[1.5], [2.5], [9.5]]),
+        batch_size_accum=2,
+        batch_size_grouped=3,
+        accum_grad=2,
+        loss_accum=configured_loss,
+        loss_grouped=nn.HuberLoss(delta=0.2),
+    )
 
 
 class MissingLossTask(FixedBatchTask):

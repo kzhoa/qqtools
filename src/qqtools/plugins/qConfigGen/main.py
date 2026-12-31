@@ -205,6 +205,8 @@ def _run_interactive(*, output_path: str | None = None) -> int:
     print_formatted_text(f"  - Log Dir: {config.get('log_dir', 'N/A')}")
     print_formatted_text(f"  - Render Type: {config.get('render_type', 'N/A')}")
     print_formatted_text(f"  - Loss: {config.get('optim', {}).get('loss', 'N/A')}")
+    if config.get("optim", {}).get("loss_params"):
+        print_formatted_text(f"  - Loss Params: {config['optim']['loss_params']}")
     print_formatted_text(f"  - Optimizer: {config.get('optim', {}).get('optimizer', 'N/A')}")
     print_formatted_text(f"  - Run Mode: {config.get('runner', {}).get('run_mode', 'N/A')}")
     print_formatted_text(f"  - Dataset: {config.get('task', {}).get('dataset', 'N/A')}")

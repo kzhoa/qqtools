@@ -1,13 +1,15 @@
+import sys
 import warnings
-from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from copy import copy
-from dataclasses import dataclass
-from typing import Callable, Dict, Optional, Tuple
+from typing import Dict, Optional
 
 import torch
 import torch.nn.functional as F
 
 from qqtools import qdist
+
+from .._loss_catalog import is_composite_loss_name, resolve_leaf_loss_name, validate_loss_params
 
 
 class DDPMeanReducedLoss(torch.nn.Module):
@@ -84,8 +86,18 @@ class FocalLoss(torch.nn.Module):
 
     def forward(self, inputs, targets):
         ce_loss = F.cross_entropy(inputs, targets, reduction="none")
-        pt = torch.exp(-ce_loss)
-        focal_loss = self.alpha * (1 - pt) ** self.gamma * ce_loss
+        if self.gamma == 0:
+            focal_loss = self.alpha * ce_loss
+        elif 0 < self.gamma < 1:
+            q = -torch.expm1(-ce_loss)
+            zero = q == 0
+            # exp(gamma * log(q)) keeps backward as (ce * q^gamma * gamma) / q,
+            # avoiding overflow in q^(gamma - 1) for subnormal positive q.
+            modulation = torch.exp(self.gamma * torch.log(q.masked_fill(zero, 1.0))).masked_fill(zero, 0.0)
+            focal_loss = self.alpha * ce_loss * modulation
+        else:
+            pt = torch.exp(-ce_loss)
+            focal_loss = self.alpha * (1 - pt) ** self.gamma * ce_loss
         if self.reduction == "none":
             return focal_loss
         if self.reduction == "sum":
@@ -101,85 +113,86 @@ class RMSELoss(torch.nn.Module):
         return torch.sqrt(torch.mean(torch.square(input - target)))
 
 
-class LossSpec(ABC):
-    names: Tuple[str, ...]
+_REDUCTION_FACTORIES: Dict[str, type[torch.nn.Module]] = {
+    "l1": torch.nn.L1Loss,
+    "mse": torch.nn.MSELoss,
+    "l2mae": L2MAELoss,
+    "bce": torch.nn.BCELoss,
+    "ce": torch.nn.CrossEntropyLoss,
+    "focal": FocalLoss,
+    "huber": torch.nn.HuberLoss,
+    "smooth_l1": torch.nn.SmoothL1Loss,
+}
 
-    @abstractmethod
-    def build_local(self) -> torch.nn.Module:
-        raise NotImplementedError
+_SUPPORTED_REDUCTION_TYPES = frozenset(_REDUCTION_FACTORIES.values())
 
-    @abstractmethod
-    def build_ddp(self) -> torch.nn.Module:
-        raise NotImplementedError
-
-    def build(self, dpp: bool = False) -> torch.nn.Module:
-        return self.build_ddp() if dpp else self.build_local()
-
-
-@dataclass(frozen=True)
-class ReductionLossSpec(LossSpec):
-    names: Tuple[str, ...]
-    factory: Callable[..., torch.nn.Module]
-
-    def build_local(self) -> torch.nn.Module:
-        return self.factory(reduction="mean")
-
-    def build_ddp(self) -> torch.nn.Module:
-        return DDPMeanReducedLoss(self.factory(reduction="sum"))
-
-
-@dataclass(frozen=True)
-class RMSELossSpec(LossSpec):
-    names: Tuple[str, ...] = ("rmse",)
-
-    def build_local(self) -> torch.nn.Module:
-        return RMSELoss()
-
-    def build_ddp(self) -> torch.nn.Module:
-        raise NotImplementedError(
-            "rmse is not supported in DDP because strict global RMSE aggregation is not compatible with "
-            "the current local-loss/DDP-gradient workflow."
-        )
-
-
-@dataclass(frozen=True)
-class FocalLossSpec(LossSpec):
-    names: Tuple[str, ...] = ("focal", "focal_loss")
-    alpha: float = 1
-    gamma: float = 2
-
-    def build_local(self) -> torch.nn.Module:
-        return FocalLoss(alpha=self.alpha, gamma=self.gamma, reduction="mean")
-
-    def build_ddp(self) -> torch.nn.Module:
-        return DDPMeanReducedLoss(FocalLoss(alpha=self.alpha, gamma=self.gamma, reduction="sum"))
-
-
-LOSS_SPECS = (
-    ReductionLossSpec(names=("l1", "mae"), factory=torch.nn.L1Loss),
-    ReductionLossSpec(names=("mse",), factory=torch.nn.MSELoss),
-    RMSELossSpec(),
-    ReductionLossSpec(names=("l2mae",), factory=L2MAELoss),
-    ReductionLossSpec(names=("bce",), factory=torch.nn.BCELoss),
-    ReductionLossSpec(names=("ce", "cross_entropy"), factory=torch.nn.CrossEntropyLoss),
-    FocalLossSpec(),
+_RMSE_DDP_ERROR = (
+    "rmse is not supported in DDP because strict global RMSE aggregation is not compatible with "
+    "the current local-loss/DDP-gradient workflow."
 )
 
-LOSS_REGISTRY: Dict[str, LossSpec] = {name: spec for spec in LOSS_SPECS for name in spec.names}
+
+def _get_field(obj, key: str, default=None):
+    if isinstance(obj, Mapping):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
 
 
-def parse_loss_name(loss_name, dpp=False):
-    spec = LOSS_REGISTRY.get(loss_name)
-    if spec is None:
-        raise NotImplementedError(f"Unknown loss function name: {loss_name}")
-    return spec.build(dpp=dpp)
+def _build_loss(
+    loss_name,
+    *,
+    dpp: bool = False,
+    loss_params=None,
+    name_path: str = "optim.loss",
+    params_path: str = "optim.loss_params",
+) -> torch.nn.Module:
+    canonical = resolve_leaf_loss_name(loss_name, path=name_path)
+    validated = validate_loss_params(canonical, loss_params, path=params_path)
+    if canonical == "rmse":
+        if dpp:
+            raise NotImplementedError(_RMSE_DDP_ERROR)
+        return RMSELoss()
+    factory = _REDUCTION_FACTORIES[canonical]
+    if dpp:
+        return DDPMeanReducedLoss(factory(reduction="sum", **validated))
+    return factory(reduction="mean", **validated)
 
 
-# === composite ===
+def parse_loss_name(loss_name, dpp=False, *, loss_params=None):
+    return _build_loss(loss_name, dpp=dpp, loss_params=loss_params)
+
+
+# === composite (frozen & deprecated; removal in 1.6.0) ===
+
+
+_INTERNAL_WARNING_MODULES = frozenset(
+    {
+        __name__,
+        "qqtools.qimport",
+        "qqtools.plugins.qpipeline.qpipeline",
+        "qqtools.plugins.qpipeline.entry",
+    }
+)
+
+
+def _warn_deprecated_comboloss(source: str) -> None:  # QQTOOLS-COMPAT-0049
+    frame = sys._getframe(1)
+    stacklevel = 2
+    while frame is not None and frame.f_globals.get("__name__") in _INTERNAL_WARNING_MODULES:
+        frame = frame.f_back
+        stacklevel += 1
+    warnings.warn(
+        f"{source} is deprecated and frozen, and will be removed in 1.6.0; "
+        "use multi-head dict optim.loss (with per-head params if needed) and combine/weight heads in task.batch_loss.",
+        FutureWarning,
+        stacklevel=stacklevel,
+    )
 
 
 class ComboLoss(torch.nn.Module):
-    def __init__(self, loss_fns: dict, loss_weights: dict):
+    def __init__(self, loss_fns: dict, loss_weights: dict, *, _emit_warning: bool = True):
+        if _emit_warning:
+            _warn_deprecated_comboloss("ComboLoss")  # QQTOOLS-COMPAT-0049
         super().__init__()
         assert loss_fns, "loss_fns must not be empty"
         self.loss_fns = torch.nn.ModuleDict(loss_fns)
@@ -208,9 +221,36 @@ class ComboLoss(torch.nn.Module):
         return total_loss
 
 
-def parse_comboloss_params(loss_params, ddp=False):
-    loss_fns = dict()
-    loss_weights = dict()
+def _parse_dict_head_entry(key: str, entry, ddp: bool) -> torch.nn.Module:
+    entry_path = f"optim.loss.{key}"
+    if isinstance(entry, str):
+        return _build_loss(entry, dpp=ddp, loss_params=None, name_path=entry_path, params_path=f"{entry_path}.params")
+    if isinstance(entry, Mapping):
+        if "weight" in entry:
+            raise ValueError(
+                f"{entry_path}.weight is not supported when optim.loss is a mapping; apply weights in task.batch_loss."
+            )
+        allowed = {"name", "params"}
+        unknown = [k for k in entry if k not in allowed]
+        if unknown:
+            raise ValueError(f"Unsupported key(s) in {entry_path}: {unknown}; allowed keys: name, params.")
+        if "name" not in entry:
+            raise ValueError(f"{entry_path}.name is required.")
+        return _build_loss(
+            entry["name"],
+            dpp=ddp,
+            loss_params=entry.get("params", None),
+            name_path=f"{entry_path}.name",
+            params_path=f"{entry_path}.params",
+        )
+    raise TypeError(f"{entry_path} must be a loss name string or mapping, got {type(entry).__name__}.")
+
+
+def parse_comboloss_params(loss_params, ddp=False, *, _emit_warning: bool = True):
+    if _emit_warning:
+        _warn_deprecated_comboloss("parse_comboloss_params()")  # QQTOOLS-COMPAT-0049
+    loss_fns = {}
+    loss_weights = {}
     for key, v in loss_params.items():
         if isinstance(v, list) and len(v) == 2:
             loss_name, weight = v
@@ -220,27 +260,38 @@ def parse_comboloss_params(loss_params, ddp=False):
         loss_fns[key] = parse_loss_name(loss_name, ddp)
         loss_weights[key] = weight
 
-    loss_fn = ComboLoss(loss_fns, loss_weights)
-    return loss_fn
+    return ComboLoss(loss_fns, loss_weights, _emit_warning=False)
 
 
 def prepare_loss(args):
-    ddp = args.distributed
-    loss = args.optim.loss
+    ddp = bool(_get_field(args, "distributed", False))
+    optim = _get_field(args, "optim", None)
+    loss = _get_field(optim, "loss", None)
+    loss_params = _get_field(optim, "loss_params", None)
     if isinstance(loss, str):
-        if loss.lower() in ["comboloss", "combo_loss", "composite", "combination"]:
-            loss_params = args.optim.loss_params
+        if is_composite_loss_name(loss):
+            _warn_deprecated_comboloss(f"optim.loss={loss!r}")  # QQTOOLS-COMPAT-0049
             if loss_params is None:
                 raise ValueError("optim.loss_params is required when optim.loss is 'comboloss'.")
-            loss_fn = parse_comboloss_params(loss_params, ddp)
-        else:
-            loss_fn = parse_loss_name(loss, ddp)
-    elif isinstance(loss, dict):
-        loss_fn = {k: parse_loss_name(v, ddp) for k, v in loss.items()}
-    else:
-        raise TypeError(f"Unknown loss type: {type(loss)}")
-
-    return loss_fn
+            return parse_comboloss_params(loss_params, ddp, _emit_warning=False)
+        return parse_loss_name(loss, ddp, loss_params=loss_params)
+    if isinstance(loss, Mapping):
+        if not loss:
+            raise ValueError("optim.loss must not be an empty mapping.")
+        if loss_params is not None:
+            if not isinstance(loss_params, Mapping):
+                raise TypeError(
+                    "optim.loss_params must be None or an empty mapping when optim.loss is a mapping, "
+                    f"got {type(loss_params).__name__}."
+                )
+            if loss_params:
+                raise ValueError(
+                    "Top-level optim.loss_params is not supported when optim.loss is a mapping; "
+                    "put per-head params inside each entry ({name: ..., params: {...}}) "
+                    "or set optim.loss_params: null to clear inherited params."
+                )
+        return {k: _parse_dict_head_entry(k, v, ddp) for k, v in loss.items()}
+    raise TypeError(f"Unknown loss type: {type(loss)}")
 
 
 def _warn_legacy_denominator() -> None:  # QQTOOLS-COMPAT-0047
@@ -323,21 +374,14 @@ def bind_training_loss(loss_fn, *, distributed: bool):
 
     if type(loss_fn) is RMSELoss:
         if distributed:
-            return LOSS_REGISTRY["rmse"].build_ddp()
+            raise NotImplementedError(_RMSE_DDP_ERROR)
         return _LocalMean(loss_fn)
 
     wrapped = isinstance(loss_fn, DDPMeanReducedLoss)
     if wrapped and loss_fn.reduction == "sum":
         return loss_fn
     child = loss_fn.loss_fn if wrapped else loss_fn
-    supported = type(child) in (
-        torch.nn.L1Loss,
-        torch.nn.MSELoss,
-        torch.nn.BCELoss,
-        torch.nn.CrossEntropyLoss,
-        L2MAELoss,
-        FocalLoss,
-    )
+    supported = type(child) in _SUPPORTED_REDUCTION_TYPES
     if type(child) is torch.nn.CrossEntropyLoss and child.weight is not None:
         supported = False
     if wrapped:
