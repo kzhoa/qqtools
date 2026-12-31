@@ -2,11 +2,11 @@ import copy
 import functools
 import math
 import warnings
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields, is_dataclass
 from itertools import chain, zip_longest
 from types import MappingProxyType
-from typing import Any, Optional, Union
+from typing import Any, Literal, Optional, Union
 
 import torch
 from torch.optim.swa_utils import AveragedModel
@@ -22,7 +22,20 @@ _LOSSLESS_FLOAT_CASTS = MappingProxyType(
         torch.float64: (torch.float64,),
     }
 )
-_ALLOWED_EMA_PARAM_KEYS = frozenset({"ema", "ema_decay", "auto_offload", "accum_dtype"})
+_ALLOWED_EMA_DEVICES = frozenset({"cpu", "model"})
+_ALLOWED_EMA_PARAM_KEYS = frozenset({"ema", "ema_decay", "auto_offload", "accum_dtype", "device"})
+_FOREACH_LERP_DTYPES = frozenset(
+    {
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float64,
+        torch.complex64,
+        torch.complex128,
+    }
+)
+_HAS_FOREACH_LERP = hasattr(torch, "_foreach_lerp_")
+_HAS_TENSOR_HAS_NAMES = hasattr(torch.Tensor, "has_names")
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +46,7 @@ class ResolvedEmaParams:
     ema_decay: float
     auto_offload: bool
     accum_dtype: Optional[torch.dtype]
+    device: Literal["cpu", "model"] = "cpu"
 
 
 @dataclass(slots=True)
@@ -99,12 +113,176 @@ def resolve_ema_params(
     else:
         raise ValueError(f"{path}.accum_dtype must be None, 'float32', or 'float64', got {raw_accum!r}")
 
-    return ResolvedEmaParams(ema, ema_decay, auto_offload, accum_dtype)
+    raw_device = data["device"] if "device" in data else "cpu"
+    if type(raw_device) is not str or raw_device not in _ALLOWED_EMA_DEVICES:
+        raise ValueError(f"{path}.device must be 'cpu' or 'model', got {raw_device!r}")
+
+    if raw_device == "model" and auto_offload:
+        raise ValueError(
+            f"{path}.device='model' cannot be combined with {path}.auto_offload=True; "
+            "set auto_offload=False when keeping EMA on the model device, or use device='cpu'."
+        )
+
+    return ResolvedEmaParams(ema, ema_decay, auto_offload, accum_dtype, raw_device)
+
+
+def normalize_concrete_device(device: Union[str, torch.device]) -> torch.device:
+    """Normalize an unindexed CUDA device to the current CUDA device without touching CUDA for CPU."""
+    resolved = torch.device(device)
+    if resolved.type == "cuda" and resolved.index is None:
+        resolved = torch.device("cuda", torch.cuda.current_device())
+    return resolved
 
 
 def _avg_fn(avg_params, model_params, num_averaged, decay):
     """Efficient EMA update using linear interpolation."""
     return avg_params.lerp_(model_params.detach(), 1 - decay)
+
+
+def _standard_decay(ema: "qEMA") -> Optional[float]:
+    if ema.multi_avg_fn is not None:
+        return None
+    if isinstance(ema.avg_fn, functools.partial) and ema.avg_fn.func is _avg_fn:
+        decay = ema.avg_fn.keywords.get("decay")
+        if decay is not None:
+            return float(decay)
+    return None
+
+
+def _is_foreach_lerp_eligible(dst: torch.Tensor, src: torch.Tensor) -> bool:
+    if not _HAS_FOREACH_LERP:
+        return False
+    if type(dst) not in (torch.Tensor, torch.nn.Parameter) or type(src) not in (torch.Tensor, torch.nn.Parameter):
+        return False
+    if dst.device != src.device or dst.dtype != src.dtype or dst.dtype not in _FOREACH_LERP_DTYPES:
+        return False
+    if dst.numel() == 0 or dst.shape != src.shape or dst.stride() != src.stride():
+        return False
+    for tensor in (dst, src):
+        if (
+            tensor.is_meta
+            or tensor.is_quantized
+            or tensor.is_sparse
+            or tensor.layout != torch.strided
+            or tensor.is_conj()
+            or tensor.is_neg()
+            or (_HAS_TENSOR_HAS_NAMES and tensor.has_names())
+        ):
+            return False
+    return dst.is_contiguous() or (dst.ndim == 4 and dst.is_contiguous(memory_format=torch.channels_last))
+
+
+def _has_overlapping_storage(tensors: Sequence[torch.Tensor]) -> bool:
+    by_device: dict[torch.device, list[tuple[int, int]]] = {}
+    for tensor in tensors:
+        if type(tensor) not in (torch.Tensor, torch.nn.Parameter):
+            return True
+        if tensor.numel() == 0 or tensor.is_meta or tensor.is_quantized or tensor.is_sparse:
+            continue
+        if tensor.layout != torch.strided:
+            continue
+        start = tensor.data_ptr()
+        max_offset = sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()))
+        end = start + (max_offset + 1) * tensor.element_size()
+        by_device.setdefault(tensor.device, []).append((start, end))
+    for spans in by_device.values():
+        if len(spans) < 2:
+            continue
+        spans.sort()
+        for (_, prev_end), (start, _) in zip(spans, spans[1:]):
+            if start < prev_end:
+                return True
+    return False
+
+
+def _prepare_native_buffer_pairs(
+    shadow: torch.nn.Module, model: torch.nn.Module, *, require_exact_names: bool = True
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Validate buffer topology and directional aliasing before mutating any EMA tensor."""
+    shadow_buffers = dict(shadow.named_buffers(remove_duplicate=False))
+    source_buffers = dict(model.named_buffers(remove_duplicate=False))
+    if require_exact_names and shadow_buffers.keys() != source_buffers.keys():
+        raise ValueError("qEMA source model buffer names do not match initialized topology")
+
+    seen_dst: dict[int, torch.Tensor] = {}
+    pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for name, b_avg in shadow_buffers.items():
+        b_src = source_buffers.get(name)
+        if b_src is None:
+            continue
+        dst_id = id(b_avg)
+        prev_src = seen_dst.get(dst_id)
+        if prev_src is not None:
+            if prev_src is b_src:
+                continue
+            raise ValueError(
+                f"qEMA ambiguous buffer destination at {name!r}: distinct source buffers map to the same EMA buffer"
+            )
+        seen_dst[dst_id] = b_src
+        pairs.append((b_avg, b_src))
+    return pairs
+
+
+def _apply_native_buffers(
+    ema: "qEMA",
+    buffer_pairs: list[tuple[torch.Tensor, torch.Tensor]],
+    *,
+    is_first: bool,
+    decay: float,
+) -> None:
+    if not ema.use_buffers:
+        for b_avg, b_src in buffer_pairs:
+            b_avg.detach().copy_(b_src.detach())
+        return
+
+    weight = 1.0 - decay
+    for b_avg, b_src in buffer_pairs:
+        if is_first or not (torch.is_floating_point(b_avg) or torch.is_complex(b_avg)):
+            b_avg.detach().copy_(b_src.detach())
+        else:
+            b_avg.detach().lerp_(b_src.detach().to(b_avg.device), weight)
+
+
+def _update_native(ema: "qEMA", model: torch.nn.Module, decay: float) -> None:
+    # Validate buffer topology and directional alias safety before mutating any parameter.
+    buffer_pairs = _prepare_native_buffer_pairs(ema.module, model)
+    is_first = ema.n_averaged.item() == 0
+    weight = 1.0 - decay
+
+    if is_first:
+        for p_avg, p_model in zip(ema.module.parameters(), model.parameters()):
+            p_avg.detach().copy_(p_model.detach())
+    else:
+        param_pairs = [
+            (p_avg.detach(), p_model.detach()) for p_avg, p_model in zip(ema.module.parameters(), model.parameters())
+        ]
+        if _has_overlapping_storage([p_avg_d for p_avg_d, _ in param_pairs]):
+            for p_avg_d, p_model_d in param_pairs:
+                p_src = p_model_d if p_model_d.device == p_avg_d.device else p_model_d.to(p_avg_d.device)
+                p_avg_d.lerp_(p_src, weight)
+        else:
+            foreach_groups: dict[tuple[torch.device, torch.dtype], tuple[list[torch.Tensor], list[torch.Tensor]]] = {}
+            scalar_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+            for p_avg_d, p_model_d in param_pairs:
+                if _is_foreach_lerp_eligible(p_avg_d, p_model_d):
+                    key = (p_avg_d.device, p_avg_d.dtype)
+                    group = foreach_groups.get(key)
+                    if group is None:
+                        foreach_groups[key] = ([p_avg_d], [p_model_d])
+                    else:
+                        group[0].append(p_avg_d)
+                        group[1].append(p_model_d)
+                else:
+                    scalar_pairs.append((p_avg_d, p_model_d))
+
+            for avg_list, model_list in foreach_groups.values():
+                torch._foreach_lerp_(avg_list, model_list, weight)
+            for p_avg_d, p_model_d in scalar_pairs:
+                p_src = p_model_d if p_model_d.device == p_avg_d.device else p_model_d.to(p_avg_d.device)
+                p_avg_d.lerp_(p_src, weight)
+
+    _apply_native_buffers(ema, buffer_pairs, is_first=is_first, decay=decay)
+    ema.n_averaged += 1
 
 
 def _validate_order(collection, source, shadow):
@@ -115,13 +293,10 @@ def _validate_order(collection, source, shadow):
 
 def _resolve_device(model: torch.nn.Module, device: Optional[Union[str, torch.device]]) -> torch.device:
     if device is not None:
-        resolved = torch.device(device)
-    else:
-        first_tensor = next(chain(model.parameters(), model.buffers()), None)
-        resolved = first_tensor.device if first_tensor is not None else torch.device("cpu")
-    if resolved.type == "cuda" and resolved.index is None:
-        resolved = torch.device("cuda", torch.cuda.current_device())
-    return resolved
+        return normalize_concrete_device(device)
+    first_tensor = next(chain(model.parameters(), model.buffers()), None)
+    resolved = first_tensor.device if first_tensor is not None else torch.device("cpu")
+    return normalize_concrete_device(resolved)
 
 
 def _validate_precision_tensor(tensor: torch.Tensor, kind: str, name: str) -> None:
@@ -379,7 +554,7 @@ class qEMA(AveragedModel):
         self.device = _resolve_device(model, device)
 
         source_topology = _inspect_topology(model, accum_dtype) if accum_dtype is not None else None
-        self.module = self._create_safe_model_copy(model).to(self.device)
+        self.module = self._create_safe_model_copy(model, validate_native=(accum_dtype is None)).to(self.device)
         if accum_dtype is not None:
             shadow_topology = _inspect_topology(self.module, accum_dtype)
             if shadow_topology != source_topology:
@@ -398,9 +573,14 @@ class qEMA(AveragedModel):
             )
             self.register_state_dict_post_hook(_ema_state_dict_post_hook)
         else:
-            # AveragedModel updates tensors by position, even though state loading matches by name.
+            # Native updates pair parameters positionally and buffers by full registered name.
             _validate_order("parameters", model.named_parameters(), self.module.named_parameters())
-            _validate_order("buffers", model.named_buffers(), self.module.named_buffers())
+            _validate_order(
+                "buffers",
+                model.named_buffers(remove_duplicate=False),
+                self.module.named_buffers(remove_duplicate=False),
+            )
+            _prepare_native_buffer_pairs(self.module, model)
 
         self.register_load_state_dict_pre_hook(_ema_load_state_dict_pre_hook)
         self.register_buffer("n_averaged", torch.tensor(0, dtype=torch.long, device=self.device))
@@ -430,9 +610,15 @@ class qEMA(AveragedModel):
     @torch.no_grad()
     def update_parameters(self, model: torch.nn.Module) -> None:
         """Update EMA parameters from model."""
-        if self._precision is None:
+        if self._precision is not None:
+            _update_precision(self, model)
+            return
+        decay = _standard_decay(self)
+        if decay is None:
+            _validate_order("parameters", model.named_parameters(), self.module.named_parameters())
+            _validate_order("buffers", model.named_buffers(), self.module.named_buffers())
             return super().update_parameters(model)
-        _update_precision(self, model)
+        _update_native(self, model, decay)
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
         """Load EMA state with pre-mutation validation."""
@@ -479,7 +665,7 @@ class qEMA(AveragedModel):
                 raise ValueError("qEMA.to('meta') is unsupported when accum_dtype is set")
         return super().to(*args, **kwargs)
 
-    def _create_safe_model_copy(self, model):
+    def _create_safe_model_copy(self, model, *, validate_native: bool = False):
         clone_structure = getattr(model, "clone_structure", None)
         if callable(clone_structure):
             path = "clone_structure()"
@@ -506,6 +692,8 @@ class qEMA(AveragedModel):
         if shadow is model:
             raise ValueError(f"qEMA {path} must produce a fresh module, got the source model")
         if path != "copy.deepcopy":
+            if validate_native:
+                _prepare_native_buffer_pairs(shadow, model, require_exact_names=False)
             shadow.load_state_dict(model.state_dict(), strict=True)
         return shadow
 

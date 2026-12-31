@@ -66,6 +66,7 @@ class EmaParamsConfig:
     ema_decay: float = 0.99
     auto_offload: bool = False
     accum_dtype: Optional[Literal["float32", "float64"]] = None
+    device: Literal["cpu", "model"] = "cpu"
 
 
 @dataclass

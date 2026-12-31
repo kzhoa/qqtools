@@ -241,6 +241,27 @@
                     "enum": ["float32", "float64", null],
                     "default": null,
                     "description": "Optional higher-precision accumulator dtype for EMA updates (null, 'float32', or 'float64')"
+                },
+                "device": {
+                    "type": "string",
+                    "enum": ["cpu", "model"],
+                    "default": "cpu",
+                    "description": "Placement policy for EMA shadow weights: 'cpu' (default) or 'model' (co-locate with each rank's training model)"
+                }
+            },
+            "if": {
+                "properties": {
+                    "device": {
+                        "const": "model"
+                    }
+                },
+                "required": ["device"]
+            },
+            "then": {
+                "properties": {
+                    "auto_offload": {
+                        "const": false
+                    }
                 }
             },
             "description": "controls for exponential moving average (EMA) of model parameters"

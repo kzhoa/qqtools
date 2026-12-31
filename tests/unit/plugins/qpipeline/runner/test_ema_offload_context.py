@@ -345,3 +345,36 @@ def test_cuda_swap_keeps_host_buffer_and_extra_state_on_their_devices():
         assert active.weight.is_cuda and active.indices.device.type == "cpu"
         assert torch.equal(active.indices, torch.arange(3))
     assert torch.equal(model.indices, torch.arange(3) + 4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_ema_offload_context_unindexed_cuda_fast_path_and_mixed_device_guards():
+    model = _RecordingModel().cuda()
+    ema = qEMA(model, device=None)
+    ctx = EMAOffloadContext(model, ema, torch.device("cuda"), auto_offload=False)
+    with patch.object(ema, "to", wraps=ema.to) as move:
+        with ctx(model, use_ema=True) as active:
+            assert active is ema
+        move.assert_not_called()
+
+    # CUDA parameters + intentional CPU host buffer takes fast path without migrating host buffer.
+    ema.module.register_buffer("host_idx", torch.arange(3))
+    with patch.object(ema, "to", wraps=ema.to) as move:
+        with ctx(model, use_ema=True) as active:
+            assert active is ema
+            assert ema.module.host_idx.device.type == "cpu"
+        move.assert_not_called()
+    assert ema.module.host_idx.device.type == "cpu"
+
+    # Mixed off-device projection (CPU params + CUDA buffer) must fail before calling .to().
+    mixed_model = _RecordingModel()
+    mixed_ema = qEMA(mixed_model, device="cpu")
+    mixed_ema.module.register_buffer("gpu_buf", torch.ones(2, device="cuda"))
+    mixed_ctx = EMAOffloadContext(model, mixed_ema, torch.device("cuda"), auto_offload=False)
+    with patch.object(mixed_ema, "to", wraps=mixed_ema.to) as move:
+        with pytest.raises(ValueError, match="mixed-device EMA model"):
+            with mixed_ctx(model, use_ema=True):
+                pytest.fail("mixed off-device EMA should not enter evaluation")
+        move.assert_not_called()
+    assert mixed_ema.module.weight.device.type == "cpu"
+    assert mixed_ema.module.gpu_buf.device.type == "cuda"

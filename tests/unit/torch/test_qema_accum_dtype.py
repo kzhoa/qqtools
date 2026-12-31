@@ -97,8 +97,14 @@ def test_resolve_ema_params_valid_inputs():
         True, 0.999, False, torch.float64
     )
     cfg = EmaParamsConfig(ema=True, ema_decay=0.95, accum_dtype="float32")
-    assert resolve_ema_params(cfg) == ResolvedEmaParams(True, 0.95, False, torch.float32)
+    assert resolve_ema_params(cfg) == ResolvedEmaParams(True, 0.95, False, torch.float32, "cpu")
     assert resolve_ema_params({"accum_dtype": None}) == resolve_ema_params({})
+    assert resolve_ema_params({"ema": True, "device": "cpu"}) == ResolvedEmaParams(True, 0.99, False, None, "cpu")
+    assert resolve_ema_params({"ema": True, "device": "model"}) == ResolvedEmaParams(True, 0.99, False, None, "model")
+    assert resolve_ema_params(EmaParamsConfig(ema=True, device="model")) == ResolvedEmaParams(
+        True, 0.99, False, None, "model"
+    )
+    assert ResolvedEmaParams(True, 0.99, False, None).device == "cpu"
 
 
 @pytest.mark.parametrize("raw", [[], 1, "x", SimpleNamespace(ema=True)])
@@ -125,6 +131,16 @@ def test_resolve_ema_params_rejects_non_mapping(raw):
         ({"ema": False, "accum_dtype": "bfloat16"}, r"optim\.ema_params\.accum_dtype"),
         ({"ema": False, "accum_dtype": True}, r"optim\.ema_params\.accum_dtype"),
         ({"ema": False, "accum_dtype": torch.float64}, r"optim\.ema_params\.accum_dtype"),
+        ({"device": None}, r"optim\.ema_params\.device"),
+        ({"device": True}, r"optim\.ema_params\.device"),
+        ({"device": False}, r"optim\.ema_params\.device"),
+        ({"device": "cuda"}, r"optim\.ema_params\.device"),
+        ({"device": "cuda:0"}, r"optim\.ema_params\.device"),
+        ({"device": "gpu"}, r"optim\.ema_params\.device"),
+        ({"device": 0}, r"optim\.ema_params\.device"),
+        ({"ema": False, "device": "cuda"}, r"optim\.ema_params\.device"),
+        ({"ema": True, "device": "model", "auto_offload": True}, r"device='model'.*auto_offload=True"),
+        ({"ema": False, "device": "model", "auto_offload": True}, r"device='model'.*auto_offload=True"),
     ],
 )
 def test_resolve_ema_params_rejects_invalid_values(raw, pattern):

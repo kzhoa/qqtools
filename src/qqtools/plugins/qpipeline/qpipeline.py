@@ -163,11 +163,12 @@ class qPipeline:
 
         def init_ema() -> None:
             ema_params = resolve_ema_params((args.get("optim") or {}).get("ema_params"))
+            ema_device = torch.device("cpu") if ema_params.device == "cpu" else None
             self.ema_model = (
                 qEMA(
                     ema_source_model,
                     ema_params.ema_decay,
-                    torch.device("cpu"),
+                    ema_device,
                     accum_dtype=ema_params.accum_dtype,
                 )
                 if ema_params.ema

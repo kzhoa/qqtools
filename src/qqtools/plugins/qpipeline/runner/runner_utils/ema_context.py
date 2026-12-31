@@ -7,7 +7,7 @@ import torch.nn as nn
 from torch.nn.parallel import DistributedDataParallel
 
 from ...entry_utils.no_decay import unwrap_logical_model
-from ...entry_utils.qema import qEMA
+from ...entry_utils.qema import normalize_concrete_device, qEMA
 from ...qlogger import qLogger
 
 
@@ -41,8 +41,7 @@ def _non_overlapping(tensor: torch.Tensor) -> bool:
 
 def _swap_pairs(target: nn.Module, shadow: nn.Module, device: torch.device) -> list[tuple[torch.Tensor, torch.Tensor]]:
     """Match registered state by name and alias group, including non-persistent buffers."""
-    if device.type == "cuda" and device.index is None:
-        device = torch.device("cuda", torch.cuda.current_device())
+    device = normalize_concrete_device(device)
     storage_ranges = {}
     pairs = []
     for collection, live_tensors, shadow_tensors in (
@@ -185,15 +184,29 @@ class EMAOffloadContext:
                 yield active
             return
 
-        first_tensor = next(itertools.chain(self.ema_model.parameters(), self.ema_model.buffers()), None)
-        if first_tensor is None or first_tensor.device == self.device:
+        target_device = normalize_concrete_device(self.device)
+        proj = getattr(self.ema_model, "module", self.ema_model)
+        param_devices = {p.device for p in proj.parameters()}
+        buffer_devices = {b.device for b in proj.buffers()}
+        all_devices = param_devices | buffer_devices
+        if not all_devices:
             yield self.ema_model
             return
+        if all_devices == {target_device} or (
+            param_devices == {target_device} and buffer_devices <= {target_device, torch.device("cpu")}
+        ):
+            yield self.ema_model
+            return
+        if len(all_devices) > 1:
+            raise ValueError(
+                f"Cannot move mixed-device EMA model ({sorted(str(d) for d in all_devices)}) "
+                f"to '{target_device}' for evaluation."
+            )
 
-        original_device = first_tensor.device
+        original_device = next(iter(all_devices))
         if self.logger is not None:
-            self.logger.debug(f"Moving EMA model from '{original_device}' to '{self.device}' for evaluation.")
-        self.ema_model.to(self.device)
+            self.logger.debug(f"Moving EMA model from '{original_device}' to '{target_device}' for evaluation.")
+        self.ema_model.to(target_device)
         try:
             yield self.ema_model
         finally:

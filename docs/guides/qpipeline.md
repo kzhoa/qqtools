@@ -233,9 +233,10 @@ Import `copy` in your model module. Return a fresh, uncompiled module with
 independent parameters and buffers. Preserve dtypes, internal weight tying,
 non-persistent buffers and other settings that affect the forward pass, even
 outside the original context. qEMA loads the source state with `strict=True`.
-It also checks parameter and buffer names in registration order because updates
-pair tensors by position. Keep this order stable. Test both models in evaluation
-mode on the same input before the first update. Matching names and shapes alone
+It also checks parameter and buffer names in registration order (native
+parameters pair positionally while native buffers synchronize by full
+registered name). Keep this order stable. Test both models in evaluation mode
+on the same input before the first update. Matching names and shapes alone
 cannot establish equivalent behavior.
 
 qEMA prefers `clone_structure()` over `get_init_args()`. Until 1.6.0, selecting
@@ -257,17 +258,21 @@ optim:
   ema_params:
     ema: true
     ema_decay: 0.999
+    device: cpu            # "cpu" (default) | "model"
     accum_dtype: float64   # null (default) | "float32" | "float64"
     auto_offload: false
 ```
 
 `optim.ema_params` validates strictly: unknown keys are rejected, `ema_decay`
-must be a finite number strictly in `(0, 1)` (default `0.99`), and
-`accum_dtype` is global to the EMA run (not per-phase). Direct callers can pass
-`qEMA(model, decay=..., accum_dtype=torch.float64)`.
+must be a finite number strictly in `(0, 1)` (default `0.99`), `device` accepts
+`"cpu"` (default) or `"model"` (mutually exclusive with `auto_offload: true`),
+and both `device` and `accum_dtype` are global to the EMA run (not per-phase).
+Direct callers can pass `qEMA(model, decay=..., device=..., accum_dtype=torch.float64)`.
 
-**Choosing the EMA memory budget.** Leave `auto_offload: false` (default) to evaluate a
-separate EMA model. If both models do not fit on the GPU, set `auto_offload: true`.
+**Choosing the EMA memory and speed budget.**
+- Leave `device: cpu` and `auto_offload: false` (default) to keep persistent EMA off GPU VRAM and evaluate a separate EMA copy temporarily moved onto the GPU.
+- Set `device: model` (with `auto_offload: false`) when GPU VRAM has room for one extra set of weights (`4N` for native FP32, or `12N` with `accum_dtype: float64`) and per-step EMA update latency matters. Each rank keeps a symmetric local EMA shadow on its training device (`local_rank` GPU under DDP), avoiding model-sized D2H copies during updates and running zero-copy independent EMA evaluation without swap collectives. Checkpoints stay bidirectionally compatible between `device: cpu` and `device: model` on `resume` and `fork`.
+- If both models do not fit on the GPU during evaluation, keep `device: cpu` and set `auto_offload: true`.
 On a single device and under DDP, this backs up training weights and buffers to CPU,
 copies the CPU EMA values into their existing storage and restores the training state
 after the pass. Training gradients stay on the GPU. Allow extra time for transfers
@@ -300,9 +305,11 @@ already diverged, restart from a synchronized checkpoint before the affected eva
   mutating state.
 - **Compatibility**: Pre-feature readers cannot safely load promoted checkpoints
   (they silently downcast on load).
-- **Resource cost** ($N$ FP32 params on CPU with `accum_dtype: float64`): `12N`
-  persistent CPU RAM (`4N` native), `8N` checkpoint payload (`4N` native), and
-  `0` bytes persistent extra GPU accumulator storage.
+- **Resource cost** ($N$ FP32 params, per rank): `device: cpu` uses `4N`
+  persistent host RAM (native) or `12N` (`accum_dtype: float64`), `4N`/`8N`
+  checkpoint payload, and `0` persistent GPU VRAM; `device: model` on GPU uses
+  `4N` persistent GPU VRAM (native) or `12N` (`accum_dtype: float64`), `0` eval
+  GPU delta, and `0` model-sized D2H update copies.
 - **Unsupported in precision mode**: direct external mutation of `ema.module`
   parameters, `ema.half()`/`float()`/`double()`/`bfloat16()`/`type()`/
   `to_empty()`/`to(dtype=...)`/`to("meta")`, `assign=True`, `use_buffers=True`

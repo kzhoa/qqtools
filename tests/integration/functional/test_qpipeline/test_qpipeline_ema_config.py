@@ -43,6 +43,51 @@ def test_qpipeline_init_for_train_passes_accum_dtype_to_qema(
     assert pipe.ema_model.accum_dtype == expected_dtype
 
 
+@pytest.mark.parametrize("device_cfg", [None, "cpu", "model"])
+def test_qpipeline_init_for_train_respects_ema_device(monkeypatch, base_args, tiny_task, tiny_model, device_cfg):
+    seen_device_kwargs = []
+    orig_qema = qpipeline_module.qEMA
+
+    def spy_qema(*args, **kwargs):
+        seen_device_kwargs.append(args[2] if len(args) >= 3 else kwargs.get("device"))
+        return orig_qema(*args, **kwargs)
+
+    monkeypatch.setattr(qpipeline_module, "qEMA", spy_qema)
+    ema_params = {"ema": True, "ema_decay": 0.95}
+    if device_cfg is not None:
+        ema_params["device"] = device_cfg
+    args = _make_train_args(base_args, ema_params)
+    pipe = _DummyPipeline(args, mode="train", task=tiny_task, model=tiny_model)
+    assert pipe.ema_model is not None
+    expected_kwarg = None if device_cfg == "model" else torch.device("cpu")
+    assert seen_device_kwargs == [expected_kwarg]
+    expected_device = args.device if device_cfg == "model" else torch.device("cpu")
+    assert pipe.ema_model.device == expected_device
+    assert all(p.device == expected_device for p in pipe.ema_model.module.parameters())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("device_cfg", [None, "cpu", "model"])
+def test_qpipeline_init_for_train_respects_ema_device_cuda(base_args, tiny_task, tiny_model, device_cfg):
+    ema_params = {"ema": True, "ema_decay": 0.95}
+    if device_cfg is not None:
+        ema_params["device"] = device_cfg
+    args = _make_train_args(base_args, ema_params)
+    args["device"] = torch.device("cuda:0")
+    cuda_model = tiny_model.to("cuda:0")
+    pipe = _DummyPipeline(args, mode="train", task=tiny_task, model=cuda_model)
+    assert pipe.ema_model is not None
+    expected_device = torch.device("cuda:0") if device_cfg == "model" else torch.device("cpu")
+    assert pipe.ema_model.device == expected_device
+    assert all(p.device == expected_device for p in pipe.ema_model.module.parameters())
+
+
+def test_qpipeline_init_for_train_rejects_model_device_with_auto_offload(base_args, tiny_task, tiny_model):
+    args = _make_train_args(base_args, {"ema": True, "device": "model", "auto_offload": True})
+    with pytest.raises(ValueError, match="device='model'.*auto_offload=True"):
+        _DummyPipeline(args, mode="train", task=tiny_task, model=tiny_model)
+
+
 def test_qpipeline_init_for_train_default_decay_allows_multiple_updates(base_args, tiny_task, tiny_model):
     args = _make_train_args(base_args, {"ema": True})
     pipe = _DummyPipeline(args, mode="train", task=tiny_task, model=tiny_model)

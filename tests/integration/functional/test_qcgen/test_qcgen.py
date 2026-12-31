@@ -873,12 +873,23 @@ def test_optim_schema_validates_ema_params_strictly():
     assert accum_schema["default"] is None
     assert set(accum_schema["enum"]) == set(ACCUM_DTYPE_NAME_TO_TORCH) | {None}
 
+    device_schema = ema_schema["properties"]["device"]
+    assert device_schema["type"] == "string"
+    assert device_schema["default"] == "cpu"
+    assert device_schema["enum"] == ["cpu", "model"]
+
     valid_payloads = [
         {},
         {"ema": True},
         {"ema": True, "ema_decay": 0.99, "accum_dtype": None},
         {"ema": True, "ema_decay": 0.999, "accum_dtype": "float32"},
         {"ema": True, "ema_decay": 1e-6, "accum_dtype": "float64", "auto_offload": False},
+        {"device": "cpu"},
+        {"device": "model"},
+        {"auto_offload": True},
+        {"ema": True, "device": "cpu", "auto_offload": True},
+        {"ema": True, "device": "model", "auto_offload": False},
+        {"ema": False, "device": "model"},
     ]
     invalid_payloads = [
         {"ema": True, "ema_decay": 0},
@@ -888,6 +899,13 @@ def test_optim_schema_validates_ema_params_strictly():
         {"ema": True, "ema_decay": 0.99, "accum_dtype": "float16"},
         {"ema": True, "ema_decay": 0.99, "accum_dtype": True},
         {"ema": True, "ema_decay": 0.99, "decay": 0.99},
+        {"device": None},
+        {"device": True},
+        {"device": "cuda"},
+        {"device": "cuda:0"},
+        {"device": "gpu"},
+        {"device": "model", "auto_offload": True},
+        {"ema": False, "device": "model", "auto_offload": True},
     ]
 
     for payload in valid_payloads:
