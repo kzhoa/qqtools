@@ -149,6 +149,15 @@ def test_zero_epoch(key):
         )
 
 
+@pytest.mark.parametrize("key", ["steps", "until"])
+@pytest.mark.parametrize("bad_literal", ["01", "00", "00.001k", "01epoch"])
+def test_leading_zero_duration_literals_rejected(key, bad_literal):
+    with pytest.raises(ValueError, match=f"optim.phases.main.{key}"):
+        compile_optim_phase_plan(
+            config(phases={"main": constant(**{key: bad_literal})}), effective_budget=10, steps_per_epoch=10
+        )
+
+
 @pytest.mark.parametrize(
     "root",
     [
@@ -544,7 +553,13 @@ def test_real_config_schema():
         "optimizer_params",
         "ema_decay",
     }
-    assert props["scheduler"]["enum"] == ["constant", "linear", "cosine", "one_minus_sqrt", "expr"]
+    assert props["scheduler"] == {
+        "oneOf": [
+            {"type": "string", "enum": ["constant", "linear", "cosine", "one_minus_sqrt", "expr"]},
+            {"$ref": "#/definitions/arrow_scheduler"},
+        ]
+    }
+    assert "arrow_scheduler" in optim["definitions"]
     patch = props["optimizer_params"]
     assert patch["type"] == ["object", "null"]
     assert "required" not in patch and patch["additionalProperties"] is False
@@ -565,7 +580,7 @@ def test_real_config_schema():
     assert root["properties"]["lr"]["minimum"] == 1e-8
     assert set(patch["properties"]) == set(root["properties"]) - {"alpha"}
     assert props["scheduler_params"] == {"type": ["object", "null"]}
-    assert "allOf" in phase and len(phase["allOf"]) == 6
+    assert "allOf" in phase and len(phase["allOf"]) == 7
     assert props["ema_decay"] == {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}
     assert props["reset_optimizer"] == {"type": "boolean"}
     assert props["until"] == {"$ref": "#/properties/phases/additionalProperties/properties/steps"}
@@ -575,7 +590,13 @@ def test_real_config_schema():
     assert not any(re.fullmatch(literal["pattern"], v) for v in ("0k", "0epoch", "0.0k"))
 
 
-def _eval_draft07_phase_rule(rule: dict, instance: dict) -> bool:
+def _eval_draft07_phase_rule(rule: dict, instance: object, *, definitions: dict | None = None) -> bool:
+    if "$ref" in rule:
+        ref = rule["$ref"]
+        assert definitions is not None and ref.startswith("#/definitions/"), f"unsupported $ref: {ref}"
+        return _eval_draft07_phase_rule(
+            definitions[ref.removeprefix("#/definitions/")], instance, definitions=definitions
+        )
     if "required" in rule and any(k not in instance for k in rule["required"]):
         return False
     if "const" in rule and instance != rule["const"]:
@@ -607,22 +628,27 @@ def _eval_draft07_phase_rule(rule: dict, instance: dict) -> bool:
         if rule.get("additionalProperties") is False and any(k not in props for k in instance):
             return False
         for key, subrule in props.items():
-            if key in instance and not _eval_draft07_phase_rule(subrule, instance[key]):
+            if key in instance and not _eval_draft07_phase_rule(subrule, instance[key], definitions=definitions):
                 return False
-    if "not" in rule and _eval_draft07_phase_rule(rule["not"], instance):
+    if "not" in rule and _eval_draft07_phase_rule(rule["not"], instance, definitions=definitions):
         return False
-    if "if" in rule and _eval_draft07_phase_rule(rule["if"], instance):
-        return _eval_draft07_phase_rule(rule["then"], instance)
+    if "if" in rule and _eval_draft07_phase_rule(rule["if"], instance, definitions=definitions):
+        return _eval_draft07_phase_rule(rule["then"], instance, definitions=definitions)
     return True
 
 
 def _validate_phase_schema_conditionals(optim_schema: dict, phase_obj: dict) -> bool:
     phase_schema = optim_schema["properties"]["phases"]["additionalProperties"]
+    definitions = optim_schema.get("definitions", {})
     if not all(k in phase_obj for k in phase_schema["required"]):
         return False
-    if "scheduler_params" in phase_obj and not isinstance(phase_obj["scheduler_params"], dict):
+    if (
+        "scheduler_params" in phase_obj
+        and phase_obj["scheduler_params"] is not None
+        and not isinstance(phase_obj["scheduler_params"], dict)
+    ):
         return False
-    return all(_eval_draft07_phase_rule(branch, phase_obj) for branch in phase_schema["allOf"])
+    return all(_eval_draft07_phase_rule(branch, phase_obj, definitions=definitions) for branch in phase_schema["allOf"])
 
 
 def test_optim_schema_per_curve_conditionals():
@@ -639,6 +665,8 @@ def test_optim_schema_per_curve_conditionals():
         {"scheduler": "one_minus_sqrt"},
         {"scheduler": "expr", "scheduler_params": {"expr": "1 / sqrt(1 + 9 * u)"}},
         {"scheduler": "expr", "scheduler_params": {"expr": "u" * 1 + " " + "1" * 126}},
+        {"scheduler": "warmup(10, start_factor=0.1) -> stable() -> cosine(5, eta_min=1e-6)"},
+        {"scheduler": "stable() -> cosine(5)"},
     ]
     invalid = [
         {"scheduler": "constant", "scheduler_params": {"eta_min": 0.0}},
@@ -655,6 +683,9 @@ def test_optim_schema_per_curve_conditionals():
         {"scheduler": "expr", "scheduler_params": {"expr": "   "}},
         {"scheduler": "expr", "scheduler_params": {"expr": "1" * 129}},
         {"scheduler": "expr", "scheduler_params": {"expr": "1 - u", "eta_min": 0.0}},
+        {"scheduler": "warmup(10) -> cosine(5)", "scheduler_params": {}},
+        {"scheduler": "warmup(10) -> cosine(5)", "scheduler_params": None},
+        {"scheduler": "warmup(10) -> cosine(5)", "scheduler_params": {"eta_min": 0.0}},
     ]
     for obj in valid:
         assert _validate_phase_schema_conditionals(optim_schema, obj), f"expected valid: {obj}"
@@ -665,7 +696,10 @@ def test_optim_schema_per_curve_conditionals():
         import jsonschema  # type: ignore[import-not-found]
     except ImportError:
         return
-    phase_schema = optim_schema["properties"]["phases"]["additionalProperties"]
+    phase_schema = {
+        "definitions": optim_schema["definitions"],
+        **optim_schema["properties"]["phases"]["additionalProperties"],
+    }
     validator = jsonschema.Draft7Validator(phase_schema)
     for obj in valid:
         assert validator.is_valid(obj), f"jsonschema rejected valid: {obj}"

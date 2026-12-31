@@ -3,6 +3,10 @@
     "$id": "optim.json",
     "type": "object",
     "definitions": {
+        "arrow_scheduler": {
+            "type": "string",
+            "pattern": "^(?=[^>]*->)(?:\\s*(?:warmup\\(\\s*(?:(?:[1-9][0-9]*(?:[.][0-9]+)?|0[.]0*[1-9][0-9]*)(?:[kKmM]|[eE][pP][oO][cC][hH])|[1-9][0-9]*)(?:\\s*,\\s*start_factor\\s*=\\s*[+]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?)?\\s*\\)|stable\\(\\s*(?:(?:(?:[1-9][0-9]*(?:[.][0-9]+)?|0[.]0*[1-9][0-9]*)(?:[kKmM]|[eE][pP][oO][cC][hH])|[1-9][0-9]*)\\s*)?\\)|(?:linear|cosine|one_minus_sqrt)\\(\\s*(?:(?:[1-9][0-9]*(?:[.][0-9]+)?|0[.]0*[1-9][0-9]*)(?:[kKmM]|[eE][pP][oO][cC][hH])|[1-9][0-9]*)(?:\\s*,\\s*eta_min\\s*=\\s*[+]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?)?\\s*\\))\\s*(?:->(?=\\s*[a-z])|$))+$"
+        },
         "not_phased_object": {
             "not": {
                 "required": [
@@ -1019,13 +1023,20 @@
                         }
                     },
                     "scheduler": {
-                        "type": "string",
-                        "enum": [
-                            "constant",
-                            "linear",
-                            "cosine",
-                            "one_minus_sqrt",
-                            "expr"
+                        "oneOf": [
+                            {
+                                "type": "string",
+                                "enum": [
+                                    "constant",
+                                    "linear",
+                                    "cosine",
+                                    "one_minus_sqrt",
+                                    "expr"
+                                ]
+                            },
+                            {
+                                "$ref": "#/definitions/arrow_scheduler"
+                            }
                         ]
                     },
                     "scheduler_params": {
@@ -1044,6 +1055,22 @@
                     }
                 },
                 "allOf": [
+                    {
+                        "if": {
+                            "properties": {
+                                "scheduler": {
+                                    "$ref": "#/definitions/arrow_scheduler"
+                                }
+                            }
+                        },
+                        "then": {
+                            "not": {
+                                "required": [
+                                    "scheduler_params"
+                                ]
+                            }
+                        }
+                    },
                     {
                         "if": {
                             "properties": {
@@ -1242,8 +1269,7 @@
                     ]
                 },
                 {
-                    "type": "string",
-                    "pattern": "^(?=[^>]*->)(?:\\s*(?:warmup\\(\\s*(?:(?:[1-9][0-9]*(?:[.][0-9]+)?|0[.]0*[1-9][0-9]*)(?:[kKmM]|[eE][pP][oO][cC][hH])|[1-9][0-9]*)(?:\\s*,\\s*start_factor\\s*=\\s*[+]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?)?\\s*\\)|stable\\(\\s*(?:(?:(?:[1-9][0-9]*(?:[.][0-9]+)?|0[.]0*[1-9][0-9]*)(?:[kKmM]|[eE][pP][oO][cC][hH])|[1-9][0-9]*)\\s*)?\\)|(?:linear|cosine|one_minus_sqrt)\\(\\s*(?:(?:[1-9][0-9]*(?:[.][0-9]+)?|0[.]0*[1-9][0-9]*)(?:[kKmM]|[eE][pP][oO][cC][hH])|[1-9][0-9]*)(?:\\s*,\\s*eta_min\\s*=\\s*[+]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?)?\\s*\\))\\s*(?:->(?=\\s*[a-z])|$))+$"
+                    "$ref": "#/definitions/arrow_scheduler"
                 }
             ],
             "description": "Learning rate scheduler name, null/empty to disable, or WSD arrow DSL pipeline"

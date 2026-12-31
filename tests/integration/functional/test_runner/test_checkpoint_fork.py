@@ -9,6 +9,7 @@ import torch.distributed as dist
 from torch import nn
 
 import qqtools as qt
+from qqtools.plugins.qpipeline.entry_utils.phased_optim import _compile_optim_phases
 from qqtools.plugins.qpipeline.entry_utils.qema import qEMA
 from qqtools.plugins.qpipeline.entry_utils.type_qconfig import EarlyStopConfig, RunnerConfig
 from qqtools.plugins.qpipeline.qpipeline import qPipeline
@@ -21,7 +22,7 @@ from qqtools.plugins.qpipeline.runner.runner_utils.ckp_manager import (
     CheckpointPolicy,
 )
 from qqtools.plugins.qpipeline.runner.runner_utils.earlystop import EarlyStopper
-from qqtools.plugins.qpipeline.runner.runner_utils.optim_setup import OptimSetup, _has_phase_epoch_suffix
+from qqtools.plugins.qpipeline.runner.runner_utils.optim_setup import OptimSetup
 from qqtools.plugins.qpipeline.runner.runner_utils.types import RunningState
 from tests.helpers.qpipeline import TinyTask
 
@@ -413,7 +414,10 @@ def test_policy_and_typed_config(tmp_path):
 def test_arrow_mode_selection_and_exclusions():
     args = _args()
     args.optim.scheduler = "warmup(1EPOCH) -> stable(5)"
-    assert OptimSetup(args).phased and _has_phase_epoch_suffix(args.optim)
+    assert (
+        OptimSetup(args).phased
+        and _compile_optim_phases(args.optim, effective_budget=6, steps_per_epoch=1).uses_phase_epoch_suffix
+    )
     params = (FlatTask(), "step", 1, 1, None)
     OptimSetup(args).resolve_intervals(*params)
     for kwargs in ({"optimizer": object()}, {"scheduler": object()}):

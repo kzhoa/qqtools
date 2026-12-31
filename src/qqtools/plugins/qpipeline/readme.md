@@ -520,14 +520,6 @@ warn and are skipped. When exclusions exist, the regular and exempt groups share
 other optimizer settings but use configured weight decay and zero respectively.
 Without exclusions, the optimizer retains a single group.
 
-## Configuration and unfinished design notes
+## Configuration and phased optimization
 
-`$BASE` inherits configuration files; `log_dir` selects the logs, checkpoints,
-and metrics location; `ckp_file` selects a checkpoint. See the configuration guide
-for supported fields and dtype/EMA settings. Applications needing custom batch
-dtype conversion can perform it in `pre_batch_forward`.
-
-The earlier README's EMA recovery and multi-stage optimizer sections were design
-notes, not complete usage contracts. Changing optimizer hyperparameters or the
-optimizer itself between stages, including task-specific stage settings, still
-requires a concrete application design; those notes do not define a public API.
+`$BASE` inherits configuration files (duplicate explicit keys within the same YAML mapping are rejected on qConfig load); `log_dir` selects the logs, checkpoints, and metrics location; `ckp_file` selects a checkpoint. See the [configuration specification](../../../../docs/spec/qconfig.md) for supported fields, dtype/EMA settings, and [phased optimization](../../../../docs/spec/qconfig.md#phased-optimization) (including stage-local WSD arrow DSL under `optim.phases.<stage>.scheduler` and optimizer switching for `adamw`, `adam`, and `sgd`). Applications needing custom batch dtype conversion can perform it in `pre_batch_forward`.

@@ -2,7 +2,6 @@
 
 import copy
 import math
-import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,7 +13,7 @@ from torch import nn
 
 from ...entry_utils.no_decay import unwrap_logical_model
 from ...entry_utils.optimizer import prepare_optimizer
-from ...entry_utils.phased_optim import OptimPhaseController, OptimPhasePlan, ParamGroupLayout, compile_optim_phase_plan
+from ...entry_utils.phased_optim import OptimPhaseController, OptimPhasePlan, ParamGroupLayout, _compile_optim_phases
 from ...entry_utils.qema import accum_dtype_to_name, normalize_concrete_device, qEMA, resolve_ema_params
 from ...entry_utils.scheduler import (
     SCHEDULER_STEP_ON_VALID_END,
@@ -134,17 +133,6 @@ def validate_checkpoint_restore(ckp_file: str | Path | None, save_dir: str | Pat
             raise ValueError("Fork requires a valid save_dir")
         if Path(ckp_file).resolve().parent == Path(save_dir).resolve():
             raise ValueError("Fork requires a different save directory from the parent checkpoint")
-
-
-def _has_phase_epoch_suffix(optim: Mapping[str, Any]) -> bool:
-    scheduler = optim.get("scheduler")
-    if isinstance(scheduler, str) and "->" in scheduler:
-        return bool(re.search(r"[0-9]epoch\b", scheduler, re.I))
-    return any(
-        isinstance(value, str) and value.lower().endswith("epoch")
-        for phase in optim["phases"].values()
-        for value in (phase.get("steps"), phase.get("until"))
-    )
 
 
 def leftover_root_warning(optim: Mapping[str, Any]) -> str | None:
@@ -390,6 +378,7 @@ class OptimSetup:
             distributed=config.distributed,
         )
         phased = self.phased
+        uses_phase_epoch_suffix = False
         length = (
             len(task.train_loader)
             if config.distributed or phased or uses_epoch_suffix or inferred_steps or self._legacy_warmup is not None
@@ -408,14 +397,16 @@ class OptimSetup:
             optim = _field(self.args, "optim")
             mapping = optim.to_dict() if callable(getattr(optim, "to_dict", None)) else optim
             try:
-                self.plan = compile_optim_phase_plan(
+                compilation = _compile_optim_phases(
                     mapping, effective_budget=min(limits), steps_per_epoch=steps_per_epoch
                 )
             except ValueError as error:
                 if mapping.get("phases") is not None:
                     raise
                 raise ValueError(f"Invalid or unsupported optim.scheduler pipeline: {error}") from error
-            uses_epoch_suffix = uses_epoch_suffix or _has_phase_epoch_suffix(mapping)
+            self.plan = compilation.plan
+            uses_phase_epoch_suffix = compilation.uses_phase_epoch_suffix
+            uses_epoch_suffix = uses_epoch_suffix or uses_phase_epoch_suffix
             if config.use_ema != (self.plan.phases[0].ema_decay is not None):
                 raise ValueError("EMA model presence must match optim.ema_params.ema")
             self.groups = ParamGroupLayout.from_model(unwrap_logical_model(model), optim_model=model)
@@ -451,6 +442,7 @@ class OptimSetup:
             early_stop_enabled,
             self.plan.plan_digest if self.plan else None,
             self.groups.param_group_names_hash if self.groups else None,
+            uses_phase_epoch_suffix if phased else None,
             self._legacy_warmup[1] if self._legacy_warmup is not None else None,
         )
 

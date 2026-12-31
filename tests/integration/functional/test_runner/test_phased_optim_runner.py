@@ -19,6 +19,7 @@ from torch import nn
 
 import qqtools as qt
 from qqtools.config.yaml.qyaml import load_yaml
+from qqtools.plugins.qpipeline.cmd_args import prepare_cmd_args
 from qqtools.plugins.qpipeline.entry_utils.phased_optim import (
     OptimPhaseController,
     OptimPhasePlan,
@@ -919,16 +920,16 @@ def test_frozen_v154_nine_key_checkpoint_restore(tmp_path):
     assert controller.current_lr() == pytest.approx(0.02)
 
 
-def _extract_v154_src(repo_root: Path, dest: Path) -> Path | None:
+def _extract_tag_src(repo_root: Path, dest: Path, tag: str) -> Path | None:
     check = subprocess.run(
-        ["git", "-C", str(repo_root), "rev-parse", "--verify", "v1.5.4"],
+        ["git", "-C", str(repo_root), "rev-parse", "--verify", tag],
         capture_output=True,
         text=True,
     )
     if check.returncode != 0:
         return None
     archive = subprocess.run(
-        ["git", "-C", str(repo_root), "archive", "v1.5.4", "src/qqtools"],
+        ["git", "-C", str(repo_root), "archive", tag, "src/qqtools"],
         capture_output=True,
         check=True,
     )
@@ -938,9 +939,11 @@ def _extract_v154_src(repo_root: Path, dest: Path) -> Path | None:
     return dest / "src"
 
 
-def _run_v154_subprocess(v154_src: Path, repo_root: Path, cwd: Path, code: str) -> subprocess.CompletedProcess:
+def _run_tag_subprocess(
+    tag_src: Path, repo_root: Path, cwd: Path, expected_version: str, code: str
+) -> subprocess.CompletedProcess:
     env = os.environ.copy()
-    env["PYTHONPATH"] = str(v154_src)
+    env["PYTHONPATH"] = str(tag_src)
     blocked = {str(repo_root.resolve()), str((repo_root / "src").resolve())}
     # Strip the repo checkout and its src/ before importing qqtools so PYTHONPATH wins.
     bootstrap = (
@@ -949,7 +952,10 @@ def _run_v154_subprocess(v154_src: Path, repo_root: Path, cwd: Path, code: str) 
         f"_blocked = {blocked!r}\n"
         f"sys.path[:] = [p for p in sys.path if p and str(Path(p).resolve()) not in _blocked]\n"
         f"import qqtools\n"
-        f"assert qqtools.__version__ == '1.5.4', f'Expected 1.5.4, got {{qqtools.__version__}}'\n"
+        f"assert qqtools.__version__ == {expected_version!r}, f'Expected {expected_version}, got {{qqtools.__version__}}'\n"
+        f"assert Path(qqtools.__file__).resolve().is_relative_to(Path({str(tag_src.resolve())!r})), (\n"
+        f"    f'Expected qqtools from {tag_src.resolve()}, got {{qqtools.__file__}}'\n"
+        f")\n"
     )
     return subprocess.run(
         [sys.executable, "-c", bootstrap + code],
@@ -963,7 +969,7 @@ def _run_v154_subprocess(v154_src: Path, repo_root: Path, cwd: Path, code: str) 
 
 def test_cross_version_v154_checkpoint_interop(tmp_path):
     repo_root = Path(__file__).resolve().parents[4]
-    v154_src = _extract_v154_src(repo_root, tmp_path / "v154")
+    v154_src = _extract_tag_src(repo_root, tmp_path / "v154", "v1.5.4")
     assert v154_src is not None, "Expected git tag v1.5.4 to be available for live cross-version interoperability test"
 
     # (a) v1.5.4 writes a real CheckpointManager + OptimPhaseController checkpoint -> HEAD restores it.
@@ -998,7 +1004,7 @@ mgr.save(RunningState(global_step=2), model, _DummyTask(), ctrl.optimizer, optim
 print("DIGEST=" + plan.plan_digest)
 print("LR=" + repr(ctrl.current_lr()))
 """
-    save_proc = _run_v154_subprocess(v154_src, repo_root, tmp_path, save_code)
+    save_proc = _run_tag_subprocess(v154_src, repo_root, tmp_path, "1.5.4", save_code)
     assert save_proc.returncode == 0, save_proc.stderr
     v154_digest = next(line.split("=", 1)[1] for line in save_proc.stdout.splitlines() if line.startswith("DIGEST="))
     v154_lr = float(next(line.split("=", 1)[1] for line in save_proc.stdout.splitlines() if line.startswith("LR=")))
@@ -1111,8 +1117,330 @@ for tag, bad_dir, bad_ckp in {bad_checks!r}:
     else:
         raise AssertionError(f"Expected v1.5.4 to reject {{tag}} checkpoint")
 """
-    verify_proc = _run_v154_subprocess(v154_src, repo_root, tmp_path, verify_code)
+    verify_proc = _run_tag_subprocess(v154_src, repo_root, tmp_path, "1.5.4", verify_code)
     assert verify_proc.returncode == 0, verify_proc.stdout + verify_proc.stderr
     assert "ROLLBACK_OK" in verify_proc.stdout, verify_proc.stdout
     for tag, _, _ in bad_checks:
         assert f"REJECTED_{tag}:" in verify_proc.stdout, verify_proc.stdout
+
+
+def test_stage_dsl_multi_stage_runner_and_fork(tmp_path):
+    parent_args = _args(phased=False)
+    parent_args.optim.ema_params = qt.qDict({"ema": True, "ema_decay": 0.8})
+    parent_args.optim.phases = qt.qDict(
+        {
+            "stage1": {
+                "steps": 4,
+                "scheduler": "warmup(1, start_factor=0.5) -> stable() -> cosine(1, eta_min=0.01)",
+            },
+            "stage2": {
+                "optimizer": "sgd",
+                "optimizer_params": {"lr": 0.05, "momentum": 0.9},
+                "scheduler": "stable() -> cosine(1, eta_min=0.0)",
+            },
+        }
+    )
+    parent_task, parent_model, _ = _run(tmp_path / "parent", parent_args)
+    ckp = tmp_path / "parent" / "epoch1_step4.pt"
+    assert ckp.is_file()
+    payload = _read(ckp)
+    assert payload["optim_phase_state"]["completed_steps"] == 4
+    assert [p["name"] for p in payload["optim_phase_state"]["plan"]["phases"]] == [
+        "stage1_0_warmup",
+        "stage1_1_stable",
+        "stage1_2_cosine",
+        "stage2_0_stable",
+        "stage2_1_cosine",
+    ]
+
+    # Fork from switch boundary (step 4) using equivalent flat phases for stage2
+    fork_args = _args(phased=False, restore=ckp)
+    fork_args.runner.resume_mode = "fork"
+    fork_args.optim.ema_params = qt.qDict({"ema": True, "ema_decay": 0.8})
+    fork_args.optim.phases = qt.qDict(
+        {
+            "stage1_0_warmup": {"steps": 1, "scheduler": "linear", "scheduler_params": {"start_factor": 0.5}},
+            "stage1_1_stable": {"steps": 2, "scheduler": "constant"},
+            "stage1_2_cosine": {"steps": 1, "scheduler": "cosine", "scheduler_params": {"eta_min": 0.01}},
+            "stage2_0_stable": {
+                "steps": 1,
+                "optimizer": "sgd",
+                "optimizer_params": {"lr": 0.05, "momentum": 0.9},
+                "scheduler": "constant",
+            },
+            "stage2_1_cosine": {"steps": 1, "scheduler": "cosine", "scheduler_params": {"eta_min": 0.0}},
+        }
+    )
+    fork_task, _, _ = _run(tmp_path / "fork", fork_args)
+    assert [step for step, _, _ in fork_task.steps] == [5, 6]
+    assert parent_task.steps[-1][0] == 6
+    assert torch.isfinite(next(parent_model.parameters())).all()
+
+
+def test_stage_dsl_base_cli_prepare_logdir_round_trip(tmp_path, monkeypatch):
+    monkeypatch.setattr(qt, "parse_device", lambda rank: torch.device("cpu"))
+    base_yaml = tmp_path / "base.yaml"
+    base_yaml.write_text("""seed: 7
+log_dir: ./unused
+optim:
+  loss: mse
+  optimizer: adamw
+  optimizer_params: {lr: 0.01, weight_decay: 0.0001}
+  scheduler: "warmup(1, start_factor=0.5) -> stable() -> cosine(2, eta_min=0.001)"
+runner:
+  run_mode: step
+  max_steps: 6
+  max_epochs: null
+  clip_grad: null
+  eval_interval: 6
+  save_interval: 6
+""")
+    child_yaml = tmp_path / "child.yaml"
+    stage1_dsl = "warmup(1, start_factor=0.5) -> stable() -> cosine(1, eta_min=0.005)"
+    stage2_dsl = "stable() -> cosine(1, eta_min=0.0)"
+    log_dir = tmp_path / "run_out"
+    child_yaml.write_text(f"""$BASE: ./base.yaml
+log_dir: "{log_dir}"
+optim:
+  scheduler: null
+  phases:
+    stage1:
+      steps: 3
+      scheduler: "{stage1_dsl}"
+    stage2:
+      optimizer: sgd
+      optimizer_params: {{lr: 0.02, momentum: 0.9}}
+      scheduler: "{stage2_dsl}"
+""")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train.py",
+            "--config",
+            str(child_yaml),
+            "--optim.phases.stage1.steps",
+            "4",
+            "--optim.phases.stage2.optimizer_params.lr",
+            "0.05",
+        ],
+    )
+    args = prepare_cmd_args()
+    args.ddp_detect = False
+    original_plan = compile_optim_phase_plan(args.optim, effective_budget=6)
+    prepare_logdir(args)
+
+    reloaded = load_yaml(str(log_dir / "config.yaml"), reject_duplicate_keys=True)
+    reloaded_plan = compile_optim_phase_plan(reloaded.optim, effective_budget=6)
+
+    assert reloaded_plan.plan_digest == original_plan.plan_digest
+    assert tuple(p.name for p in reloaded_plan.phases) == tuple(p.name for p in original_plan.phases)
+    assert list(reloaded.optim.phases.keys()) == ["stage1", "stage2"]
+    assert reloaded.optim.phases.stage1.scheduler == stage1_dsl
+    assert reloaded.optim.phases.stage2.scheduler == stage2_dsl
+    assert reloaded.optim.phases.stage1.steps == 4
+    assert reloaded.optim.phases.stage2.optimizer_params.lr == pytest.approx(0.05)
+
+
+def test_cross_version_v156_stage_dsl_checkpoint_interop(tmp_path):
+    repo_root = Path(__file__).resolve().parents[4]
+    v156_src = _extract_tag_src(repo_root, tmp_path / "v156", "v1.5.6")
+    assert v156_src is not None, "Expected git tag v1.5.6 to be available for live cross-version interoperability test"
+
+    stage_dsl_config = {
+        "optimizer": "adamw",
+        "optimizer_params": {"lr": 0.02},
+        "scheduler": "",
+        "phases": {
+            "stage1": {
+                "steps": 4,
+                "scheduler": "warmup(1, start_factor=0.5) -> stable() -> cosine(1, eta_min=0.01)",
+            },
+            "stage2": {
+                "optimizer": "sgd",
+                "optimizer_params": {"lr": 0.05, "momentum": 0.9},
+                "scheduler": "stable() -> cosine(1, eta_min=0.0)",
+            },
+        },
+    }
+    equiv_flat_config = {
+        "optimizer": "adamw",
+        "optimizer_params": {"lr": 0.02},
+        "scheduler": "",
+        "phases": {
+            "stage1_0_warmup": {"steps": 1, "scheduler": "linear", "scheduler_params": {"start_factor": 0.5}},
+            "stage1_1_stable": {"steps": 2, "scheduler": "constant"},
+            "stage1_2_cosine": {"steps": 1, "scheduler": "cosine", "scheduler_params": {"eta_min": 0.01}},
+            "stage2_0_stable": {
+                "steps": 1,
+                "optimizer": "sgd",
+                "optimizer_params": {"lr": 0.05, "momentum": 0.9},
+                "scheduler": "constant",
+            },
+            "stage2_1_cosine": {"steps": 1, "scheduler": "cosine", "scheduler_params": {"eta_min": 0.0}},
+        },
+    }
+
+    # Deterministic 6-step reference run (fixed initial weights and per-step inputs).
+    torch.manual_seed(606)
+    init_state = copy.deepcopy(nn.Linear(6, 1).state_dict())
+    step_inputs = [torch.randn(2, 6) for _ in range(6)]
+    step_inputs_data = [[row.tolist() for row in x] for x in step_inputs]
+
+    head_plan = compile_optim_phase_plan(stage_dsl_config, effective_budget=6)
+    ref_model = nn.Linear(6, 1)
+    ref_model.load_state_dict(copy.deepcopy(init_state))
+    ref_groups = ParamGroupLayout.from_model(ref_model)
+    ref_ctrl = OptimPhaseController.from_fresh(head_plan, ref_groups)
+
+    ckp_steps = (3, 4, 5)
+    head_ckps: dict[int, tuple[Path, Path, float, dict]] = {}
+    for step_idx in range(1, 7):
+        ref_ctrl.zero_grad()
+        ref_model(step_inputs[step_idx - 1]).sum().backward()
+        ref_ctrl.step()
+        ref_ctrl.after_update()
+        if step_idx in ckp_steps:
+            ckp_dir = tmp_path / f"head_step{step_idx}"
+            CheckpointManager(str(ckp_dir)).save(
+                RunningState(global_step=step_idx),
+                ref_model,
+                RecordingTask(),
+                ref_ctrl.optimizer,
+                optim_phase_state=ref_ctrl.phase_state_dict(),
+            )
+            head_ckps[step_idx] = (
+                ckp_dir,
+                next(ckp_dir.glob("*.pt")),
+                ref_ctrl.current_lr(),
+                copy.deepcopy(ref_ctrl.optimizer.state_dict()["state"]),
+            )
+    ref_final_weights = copy.deepcopy(ref_model.state_dict())
+    ref_final_lr = ref_ctrl.current_lr()
+
+    # Check non-empty optimizer states at step=3 (AdamW) and step=5 (SGD), empty at step=4 (switch boundary).
+    assert head_ckps[3][3] and all("exp_avg" in s and "exp_avg_sq" in s for s in head_ckps[3][3].values())
+    assert not head_ckps[4][3]
+    assert head_ckps[5][3] and all("momentum_buffer" in s for s in head_ckps[5][3].values())
+
+    v156_ckp_root = tmp_path / "v156_flat_saved"
+    v156_ckp_root.mkdir()
+    head_ckp_meta = {s: (str(d), str(p), lr) for s, (d, p, lr, _) in head_ckps.items()}
+    interop_code = f"""
+import copy, json, torch
+from torch import nn
+from qqtools.plugins.qpipeline.entry_utils.phased_optim import (
+    OptimPhaseController, ParamGroupLayout, compile_optim_phase_plan,
+)
+from qqtools.plugins.qpipeline.runner.runner_utils.ckp_manager import CheckpointManager
+from qqtools.plugins.qpipeline.runner.runner_utils.types import RunningState
+
+class _DummyTask:
+    def has_implemented(self, name): return False
+    def state_dict(self): return {{}}
+    def load_state_dict(self, s): pass
+
+flat_plan = compile_optim_phase_plan({json.dumps(equiv_flat_config)}, effective_budget=6)
+assert flat_plan.plan_digest == {head_plan.plan_digest!r}
+step_inputs = [torch.tensor(x, dtype=torch.float32) for x in {json.dumps(step_inputs_data)}]
+ref_final_lr = {ref_final_lr!r}
+
+# Compare against v1.5.6 uninterrupted reference run from the same initial state.
+head_ckps = {head_ckp_meta!r}
+
+# (a) Restore HEAD stage-DSL checkpoints at steps 3, 4, 5 on v1.5.6 and run to step 6.
+v156_ref_model = nn.Linear(6, 1)
+torch.manual_seed(606)
+v156_init_state = copy.deepcopy(nn.Linear(6, 1).state_dict())
+v156_ref_model.load_state_dict(copy.deepcopy(v156_init_state))
+v156_ref_groups = ParamGroupLayout.from_model(v156_ref_model)
+v156_ref_ctrl = OptimPhaseController.from_fresh(flat_plan, v156_ref_groups)
+for step_idx in range(1, 7):
+    v156_ref_ctrl.zero_grad()
+    v156_ref_model(step_inputs[step_idx - 1]).sum().backward()
+    v156_ref_ctrl.step()
+    v156_ref_ctrl.after_update()
+    if step_idx in (3, 4, 5):
+        out_dir = f"{str(v156_ckp_root)}/step{{step_idx}}"
+        CheckpointManager(out_dir).save(
+            RunningState(global_step=step_idx),
+            v156_ref_model,
+            _DummyTask(),
+            v156_ref_ctrl.optimizer,
+            optim_phase_state=v156_ref_ctrl.phase_state_dict(),
+        )
+assert v156_ref_ctrl.current_lr() == ref_final_lr
+
+for step_idx in (3, 4, 5):
+    ckp_dir, ckp_path, expected_lr = head_ckps[step_idx]
+    payload = CheckpointManager(ckp_dir).read_checkpoint(ckp_path, map_location="cpu")
+    model = nn.Linear(6, 1)
+    model.load_state_dict(payload["model_state_dict"])
+    groups = ParamGroupLayout.from_model(model)
+    ctrl = OptimPhaseController.from_checkpoint(
+        flat_plan,
+        groups,
+        optimizer_state=payload["optimizer_state_dict"],
+        phase_state=payload["optim_phase_state"],
+        global_step=payload["global_step"],
+    )
+    assert ctrl.current_lr() == expected_lr
+    # Assert exact optimizer state tensor parity after restore
+    saved_state = payload["optimizer_state_dict"]["state"]
+    restored_state = ctrl.optimizer.state_dict()["state"]
+    assert set(restored_state.keys()) == set(saved_state.keys())
+    for pid, entry in saved_state.items():
+        for k, v in entry.items():
+            if isinstance(v, torch.Tensor):
+                torch.testing.assert_close(restored_state[pid][k], v, rtol=0, atol=0)
+            else:
+                assert restored_state[pid][k] == v
+    # Continue through step 6 (step=3 crosses the AdamW->SGD switch boundary)
+    for nxt in range(step_idx + 1, 7):
+        ctrl.zero_grad()
+        model(step_inputs[nxt - 1]).sum().backward()
+        ctrl.step()
+        ctrl.after_update()
+    assert ctrl.current_lr() == ref_final_lr
+    torch.testing.assert_close(model.state_dict(), v156_ref_model.state_dict(), rtol=0, atol=0)
+    print(f"HEAD_TO_V156_STEP{{step_idx}}_OK")
+
+print("V156_DIGEST=" + flat_plan.plan_digest)
+print("V156_FINAL_LR=" + repr(v156_ref_ctrl.current_lr()))
+"""
+    proc = _run_tag_subprocess(v156_src, repo_root, tmp_path, "1.5.6", interop_code)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    for step_idx in ckp_steps:
+        assert f"HEAD_TO_V156_STEP{step_idx}_OK" in proc.stdout, proc.stdout
+    v156_digest = next(line.split("=", 1)[1] for line in proc.stdout.splitlines() if line.startswith("V156_DIGEST="))
+    v156_final_lr = float(
+        next(line.split("=", 1)[1] for line in proc.stdout.splitlines() if line.startswith("V156_FINAL_LR="))
+    )
+    assert head_plan.plan_digest == v156_digest
+    assert v156_final_lr == pytest.approx(ref_final_lr, rel=0, abs=0)
+
+    # (b) Restore v1.5.6 flat checkpoints at steps 3, 4, 5 on HEAD stage-local DSL and run to step 6.
+    for step_idx in ckp_steps:
+        ckp_dir = v156_ckp_root / f"step{step_idx}"
+        payload = CheckpointManager(str(ckp_dir)).read_checkpoint(str(next(ckp_dir.glob("*.pt"))), map_location="cpu")
+        model = nn.Linear(6, 1)
+        model.load_state_dict(payload["model_state_dict"])
+        groups = ParamGroupLayout.from_model(model)
+        ctrl = OptimPhaseController.from_checkpoint(
+            head_plan,
+            groups,
+            optimizer_state=payload["optimizer_state_dict"],
+            phase_state=payload["optim_phase_state"],
+            global_step=payload["global_step"],
+        )
+        assert ctrl.current_lr() == pytest.approx(head_ckps[step_idx][2], rel=0, abs=0)
+        torch.testing.assert_close(
+            ctrl.optimizer.state_dict()["state"], payload["optimizer_state_dict"]["state"], rtol=0, atol=0
+        )
+        for nxt in range(step_idx + 1, 7):
+            ctrl.zero_grad()
+            model(step_inputs[nxt - 1]).sum().backward()
+            ctrl.step()
+            ctrl.after_update()
+        assert ctrl.current_lr() == pytest.approx(ref_final_lr, rel=0, abs=0)
+        torch.testing.assert_close(model.state_dict(), ref_final_weights, rtol=0, atol=0)

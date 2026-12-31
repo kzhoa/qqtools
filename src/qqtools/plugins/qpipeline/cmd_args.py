@@ -305,7 +305,7 @@ def merge_basic_args(cmd_args):
     # Prioritize using configfile
     base_args = qt.qDict()
     if cmd_args.config is not None and Path(cmd_args.config).exists():
-        file_args = qt.load_yaml(cmd_args.config)
+        file_args = qt.load_yaml(cmd_args.config, reject_duplicate_keys=True)
         base_args.recursive_update(file_args)
     else:
         warnings.warn(f"{cmd_args.config} not found, config file will be ignored.", UserWarning)

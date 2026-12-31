@@ -17,6 +17,7 @@ from ._curve_expr import EXPR_CANONICAL_MAX, compile_cached_expr, eval_expr_fact
 from ._curve_expr import check_non_negative_finite as _float
 from .no_decay import build_param_groups, hash_param_group_names
 from .qema import resolve_ema_params
+from .scheduler import SCHEDULER_GETTERS, is_disabled_scheduler_name
 
 OptimizerName = Literal["adamw", "adam", "sgd"]
 CurveName = Literal["constant", "linear", "cosine", "one_minus_sqrt", "expr"]
@@ -41,7 +42,66 @@ _PHASE_KEYS = {
     "reset_optimizer",
     "ema_decay",
 }
-_NUMBER = r"([0-9]+(?:\.[0-9]+)?)"
+_DSL_FUNCTIONS: dict[str, tuple[CurveName, str | None]] = {
+    "warmup": ("linear", "start_factor"),
+    "stable": ("constant", None),
+    "linear": ("linear", "eta_min"),
+    "cosine": ("cosine", "eta_min"),
+    "one_minus_sqrt": ("one_minus_sqrt", "eta_min"),
+}
+_STAGE_ENTRY_KEYS = ("optimizer", "optimizer_params", "reset_optimizer", "ema_decay")
+_NUMBER = r"((?:[1-9][0-9]*(?:\.[0-9]+)?|0\.0*[1-9][0-9]*))"
+
+
+@dataclass(frozen=True, slots=True)
+class _Fixed:
+    duration: int
+
+
+@dataclass(frozen=True, slots=True)
+class _Until:
+    end_step: int
+
+
+@dataclass(frozen=True, slots=True)
+class _Fill:
+    pass
+
+
+_Boundary = _Fixed | _Until | _Fill
+
+
+@dataclass(frozen=True, slots=True)
+class _SegmentSpec:
+    verb: str
+    curve: CurveName
+    duration: int | None
+    params: Mapping[str, Any]
+    source_path: str
+
+
+@dataclass(frozen=True, slots=True)
+class _StageSpec:
+    name: str
+    boundary: _Boundary
+    segments: tuple[_SegmentSpec, ...]
+    entry_patch: Mapping[str, Any]
+    kind: Literal["single", "stage_dsl", "root_dsl"]
+
+
+@dataclass(frozen=True, slots=True)
+class _LeafSpec:
+    name: str
+    end_step: int
+    curve: CurveName
+    schedule: Mapping[str, Any]
+    entry_patch: Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class _Compilation:
+    plan: "OptimPhasePlan"
+    uses_phase_epoch_suffix: bool
 
 
 def _mapping(value: Any, path: str) -> Mapping[str, Any]:
@@ -335,50 +395,19 @@ def parse_step_literal(value: int | str) -> int:
     return _positive(value, "steps")
 
 
-def _duration(value: Any, epoch: int | None, path: str) -> int:
+def _duration(value: Any, epoch: int | None, path: str) -> tuple[int, bool]:
     if isinstance(value, str) and (match := re.fullmatch(_NUMBER + "epoch", value, re.I)):
         coeff = float(match[1])
         if not math.isfinite(coeff) or coeff <= 0 or epoch is None:
             raise ValueError(f"{path} requires a positive epoch coefficient and steps_per_epoch")
         try:
-            return max(1, int(coeff * epoch))
+            return max(1, int(coeff * epoch)), True
         except OverflowError as exc:
             raise ValueError(f"{path} epoch duration overflow") from exc
     try:
-        return parse_step_literal(value)
+        return parse_step_literal(value), False
     except ValueError as exc:
         raise ValueError(f"{path} must be a positive whole step count") from exc
-
-
-def _timeline(phases: Mapping, budget: int, epoch: int | None) -> list[int]:
-    ends = []
-    wildcard = None
-    end = 0
-    for name, config in phases.items():
-        path = _phase_path(name)
-        _keys(_mapping(config, path), _PHASE_KEYS, path)
-        if "until" in config:
-            if "steps" in config or wildcard is not None:
-                raise ValueError(f"{path}.until cannot accompany steps or follow a wildcard")
-            until = _duration(config["until"], epoch, f"{path}.until")
-            if until <= end:
-                raise ValueError(f"{path}.until must exceed {end}")
-            end = until
-        elif "steps" in config:
-            end += _duration(config["steps"], epoch, f"{path}.steps")
-        elif wildcard is None:
-            wildcard = len(ends)
-        else:
-            raise ValueError(f"{path} is a second wildcard")
-        ends.append(end)
-    if wildcard is not None:
-        if end >= budget:
-            raise ValueError("optim.phases wildcard requires at least one update")
-        for i in range(wildcard, len(ends)):
-            ends[i] += budget - end
-    elif end != budget:
-        raise ValueError(f"optim.phases covers {end} steps, expected {budget}")
-    return ends
 
 
 def _resolve_curve(curve: CurveName, anchor: float, params: Mapping, path: str) -> tuple[float, float, str | None]:
@@ -401,86 +430,291 @@ def _resolve_curve(curve: CurveName, anchor: float, params: Mapping, path: str) 
     return start, scaled("end_factor"), None
 
 
-def _scheduler_phases(scheduler: str) -> dict[str, dict[str, Any]]:
-    """Translate a pipeline into ordinary phase patches before timeline validation."""
-    functions = {
-        "warmup": ("linear", "start_factor"),
-        "stable": ("constant", None),
-        "linear": ("linear", "eta_min"),
-        "cosine": ("cosine", "eta_min"),
-        "one_minus_sqrt": ("one_minus_sqrt", "eta_min"),
-    }
-    phases = {}
-    for i, stage in enumerate(scheduler.split("->")):
-        path = f"optim.scheduler stage {i + 1}"
-        match = re.fullmatch(r"([a-zA-Z_][a-zA-Z_0-9]*)\(([^()]*)\)", stage.strip())
+def _parse_arrow_dsl(
+    scheduler: str, *, base_path: str, steps_per_epoch: int | None
+) -> tuple[tuple[_SegmentSpec, ...], bool]:
+    """Parse an arrow-separated WSD pipeline into immutable segment specs."""
+    raw_calls = scheduler.split("->")
+    if len(raw_calls) < 2:
+        raise ValueError(f"{base_path} requires at least two calls separated by ->")
+    segments: list[_SegmentSpec] = []
+    has_wildcard = False
+    has_epoch = False
+    for i, raw_call in enumerate(raw_calls):
+        call_path = f"{base_path} call {i + 1}"
+        match = re.fullmatch(r"([a-zA-Z_][a-zA-Z_0-9]*)\(([^()]*)\)", raw_call.strip())
         if not match:
-            raise ValueError(f"{path} expected a function call, got {stage!r}")
+            raise ValueError(f"{call_path} expected a function call, got {raw_call!r}")
         name, args = match.groups()
-        if name not in functions:
-            raise ValueError(f"{path} unknown function {name!r}")
-        curve, keyword = functions[name]
-        phase: dict[str, Any] = {"scheduler": curve}
-        duration, *options = (arg.strip() for arg in args.split(","))
-        if "=" in duration:
-            raise ValueError(f"{path} {name} expected a positional duration, got {duration!r}")
-        if duration:
-            phase["steps"] = int(duration) if re.fullmatch("[0-9]+", duration) else duration
+        if name not in _DSL_FUNCTIONS:
+            raise ValueError(f"{call_path} unknown function {name!r}")
+        source_path = f"{call_path} ({name})"
+        curve, keyword = _DSL_FUNCTIONS[name]
+        raw_duration, *options = (arg.strip() for arg in args.split(","))
+        if "=" in raw_duration:
+            raise ValueError(f"{source_path} expected a positional duration, got {raw_duration!r}")
+        if raw_duration:
+            literal: int | str = int(raw_duration) if re.fullmatch(r"[1-9][0-9]*", raw_duration) else raw_duration
+            duration: int | None
+            duration, used_epoch = _duration(literal, steps_per_epoch, source_path)
+            has_epoch = has_epoch or used_epoch
         elif keyword or options:
-            raise ValueError(f"{path} {name} requires a duration")
+            raise ValueError(f"{source_path} requires a duration")
+        else:
+            if has_wildcard:
+                raise ValueError(f"{base_path} allows at most one stable() wildcard per stage")
+            has_wildcard = True
+            duration = None
         if keyword is None:
             if options:
-                raise ValueError(f"{path} stable accepts only an optional duration")
+                raise ValueError(f"{source_path} accepts only an optional duration")
+            schedule: dict[str, Any] = {}
         else:
             value = 0.0
             if options:
                 key, sep, raw = options[0].partition("=")
                 if len(options) != 1 or not sep or key.strip() != keyword:
-                    raise ValueError(f"{path} {name} accepts only {keyword}=number after duration")
+                    raise ValueError(f"{source_path} accepts only {keyword}=number after duration")
                 raw = raw.strip()
-                if not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", raw):
-                    raise ValueError(f"{path} {keyword} must be a number")
+                if not re.fullmatch(r"[+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", raw):
+                    raise ValueError(f"{source_path} {keyword} must be a number")
                 value = float(raw)
-            phase["scheduler_params"] = {keyword: value}
-        phases[f"phase_{i}_{name}"] = phase
-    return phases
+            schedule = {keyword: value}
+        segments.append(
+            _SegmentSpec(
+                verb=name,
+                curve=curve,
+                duration=duration,
+                params=MappingProxyType(schedule),
+                source_path=source_path,
+            )
+        )
+    return tuple(segments), has_epoch
 
 
-def compile_optim_phase_plan(
+def _infer_implicit_boundary(segments: tuple[_SegmentSpec, ...]) -> _Fixed | _Fill:
+    if all(seg.duration is not None for seg in segments):
+        return _Fixed(sum(seg.duration for seg in segments if seg.duration is not None))
+    return _Fill()
+
+
+def _parse_stages(optim: Mapping[str, Any], *, steps_per_epoch: int | None) -> tuple[tuple[_StageSpec, ...], bool]:
+    """Pass 1: validate input surface and record immutable stage/segment specs."""
+    configs = optim.get("phases")
+    scheduler = optim.get("scheduler")
+    if configs is None:
+        if isinstance(scheduler, str) and "->" in scheduler:
+            segments, has_epoch = _parse_arrow_dsl(
+                scheduler, base_path="optim.scheduler", steps_per_epoch=steps_per_epoch
+            )
+            stage = _StageSpec(
+                name="phase",
+                boundary=_infer_implicit_boundary(segments),
+                segments=segments,
+                entry_patch={},
+                kind="root_dsl",
+            )
+            return (stage,), has_epoch
+        if isinstance(scheduler, str):
+            raise ValueError("Expected optim.phases or at least two optim.scheduler stages separated by ->")
+        _mapping(configs, "optim.phases")
+
+    if isinstance(scheduler, str) and "->" in scheduler:
+        raise ValueError("optim.scheduler with -> cannot be combined with optim.phases")
+    if not is_disabled_scheduler_name(scheduler) and (
+        not isinstance(scheduler, str) or scheduler.lower() not in SCHEDULER_GETTERS
+    ):
+        raise ValueError(
+            f"optim.scheduler must be a supported scheduler name or empty/null when optim.phases is set, "
+            f"got {scheduler!r}"
+        )
+    configs = _mapping(configs, "optim.phases")
+    if not configs:
+        raise ValueError("optim.phases must be non-empty")
+
+    stages: list[_StageSpec] = []
+    has_epoch = False
+    for name, raw_config in configs.items():
+        path = _phase_path(name)
+        config = _mapping(raw_config, path)
+        _keys(config, _PHASE_KEYS, path)
+        outer_bound: _Boundary | None = None
+        if "until" in config:
+            if "steps" in config:
+                raise ValueError(f"{path}.until cannot accompany steps")
+            until_step, used_epoch = _duration(config["until"], steps_per_epoch, f"{path}.until")
+            has_epoch = has_epoch or used_epoch
+            outer_bound = _Until(until_step)
+        elif "steps" in config:
+            steps_val, used_epoch = _duration(config["steps"], steps_per_epoch, f"{path}.steps")
+            has_epoch = has_epoch or used_epoch
+            outer_bound = _Fixed(steps_val)
+
+        stage_scheduler = config.get("scheduler")
+        if isinstance(stage_scheduler, str) and "->" in stage_scheduler:
+            if "scheduler_params" in config:
+                raise ValueError(f"{path}.scheduler_params cannot be set when {path}.scheduler uses -> arrow DSL")
+            segments, used_epoch = _parse_arrow_dsl(
+                stage_scheduler, base_path=f"{path}.scheduler", steps_per_epoch=steps_per_epoch
+            )
+            has_epoch = has_epoch or used_epoch
+            kind: Literal["single", "stage_dsl"] = "stage_dsl"
+        else:
+            curve = _curve(stage_scheduler, f"{path}.scheduler")
+            schedule = dict(_patch(config, "scheduler_params", path))
+            segments = (
+                _SegmentSpec(
+                    verb=curve,
+                    curve=curve,
+                    duration=None,
+                    params=MappingProxyType(schedule),
+                    source_path=f"{path}.scheduler",
+                ),
+            )
+            kind = "single"
+
+        boundary = outer_bound if outer_bound is not None else _infer_implicit_boundary(segments)
+
+        entry_patch = {key: config[key] for key in _STAGE_ENTRY_KEYS if key in config}
+        stages.append(
+            _StageSpec(
+                name=name,
+                boundary=boundary,
+                segments=segments,
+                entry_patch=entry_patch,
+                kind=kind,
+            )
+        )
+    return tuple(stages), has_epoch
+
+
+def _solve_outer_timeline(stages: tuple[_StageSpec, ...], budget: int) -> list[tuple[int, int]]:
+    """Pass 2: solve outer stage boundaries to exact [start, end) ranges."""
+    durations: list[int] = []
+    fill_index: int | None = None
+    end = 0
+    for i, stage in enumerate(stages):
+        path = "optim.scheduler" if stage.kind == "root_dsl" else _phase_path(stage.name)
+        if isinstance(stage.boundary, _Until):
+            if fill_index is not None:
+                raise ValueError(f"{path}.until cannot follow a wildcard")
+            if stage.boundary.end_step <= end:
+                raise ValueError(f"{path}.until must exceed {end}")
+            durations.append(stage.boundary.end_step - end)
+            end = stage.boundary.end_step
+        elif isinstance(stage.boundary, _Fixed):
+            durations.append(stage.boundary.duration)
+            end += stage.boundary.duration
+        elif fill_index is None:
+            fill_index = i
+            durations.append(0)
+        else:
+            raise ValueError(f"{path} is a second wildcard")
+    if fill_index is not None:
+        if end >= budget:
+            raise ValueError("optim.phases wildcard requires at least one update")
+        durations[fill_index] = budget - end
+    elif end != budget:
+        raise ValueError(f"optim.phases covers {end} steps, expected {budget}")
+
+    ranges: list[tuple[int, int]] = []
+    cursor = 0
+    for duration in durations:
+        ranges.append((cursor, cursor + duration))
+        cursor += duration
+    return ranges
+
+
+def _solve_inner_timeline(stage: _StageSpec, stage_start: int, stage_end: int) -> list[int]:
+    """Pass 3: solve segment durations inside one resolved stage [start, end)."""
+    if stage.kind == "single":
+        return [stage_end]
+    stage_duration = stage_end - stage_start
+    explicit_sum = sum(seg.duration for seg in stage.segments if seg.duration is not None)
+    wildcard = next((seg for seg in stage.segments if seg.duration is None), None)
+    if wildcard is None:
+        if explicit_sum != stage_duration:
+            path = "optim.scheduler" if stage.kind == "root_dsl" else f"{_phase_path(stage.name)}.scheduler"
+            raise ValueError(f"{path} covers {explicit_sum} steps, expected {stage_duration}")
+        wildcard_duration = 0
+    else:
+        wildcard_duration = stage_duration - explicit_sum
+        if wildcard_duration < 1:
+            raise ValueError(
+                f"{wildcard.source_path} wildcard requires at least one update "
+                f"(stage budget {stage_duration}, explicit segments {explicit_sum})"
+            )
+
+    ends: list[int] = []
+    cursor = stage_start
+    for seg in stage.segments:
+        cursor += wildcard_duration if seg.duration is None else seg.duration
+        ends.append(cursor)
+    return ends
+
+
+def _lower_to_leaves(stages: tuple[_StageSpec, ...], inner_ends: list[list[int]]) -> list[_LeafSpec]:
+    """Pass 4: lower resolved stages into uniquely named flat leaves."""
+    declared_stage_names = {stage.name for stage in stages if stage.kind != "root_dsl"}
+    seen_leaves: dict[str, str] = {}
+    leaves: list[_LeafSpec] = []
+    for stage, seg_ends in zip(stages, inner_ends, strict=True):
+        for j, (seg, seg_end) in enumerate(zip(stage.segments, seg_ends, strict=True)):
+            if stage.kind == "root_dsl":
+                leaf_name = f"phase_{j}_{seg.verb}"
+            elif stage.kind == "stage_dsl":
+                leaf_name = f"{stage.name}_{j}_{seg.verb}"
+            else:
+                leaf_name = stage.name
+            if stage.kind != "single" and leaf_name in declared_stage_names:
+                raise ValueError(
+                    f"Generated phase name {leaf_name!r} from {seg.source_path} "
+                    f"collides with declared stage optim.phases.{leaf_name}"
+                )
+            if leaf_name in seen_leaves:
+                raise ValueError(
+                    f"Generated phase name {leaf_name!r} from {seg.source_path} collides with {seen_leaves[leaf_name]}"
+                )
+            seen_leaves[leaf_name] = seg.source_path
+            leaves.append(
+                _LeafSpec(
+                    name=leaf_name,
+                    end_step=seg_end,
+                    curve=seg.curve,
+                    schedule=seg.params,
+                    entry_patch=stage.entry_patch if j == 0 else {},
+                )
+            )
+    return leaves
+
+
+def _compile_optim_phases(
     optim: Mapping[str, Any], *, effective_budget: int, steps_per_epoch: int | None = None
-) -> OptimPhasePlan:
-    """Resolve ordered phase patches against a caller-supplied optimizer update budget.
-
-    An arrow-separated scheduler may combine warmup(duration, start_factor=0.0),
-    stable(duration), linear(duration, eta_min=0.0), cosine(duration, eta_min=0.0)
-    and one_minus_sqrt(duration, eta_min=0.0). Only stable() can fill
-    the remaining budget. Warmup ramps to the anchor learning rate.
-    """
+) -> _Compilation:
+    """Run the 5-pass ordered compilation pipeline and report epoch-suffix usage."""
     _positive(effective_budget, "effective_budget")
     if steps_per_epoch is not None:
         _positive(steps_per_epoch, "steps_per_epoch")
     _mapping(optim, "optim")
-    configs = optim.get("phases")
-    scheduler = optim.get("scheduler")
-    if isinstance(scheduler, str) and "->" in scheduler:
-        if configs is not None:
-            raise ValueError("optim.scheduler with -> cannot be combined with optim.phases")
-        configs = _scheduler_phases(scheduler)
-    elif configs is None and isinstance(scheduler, str):
-        raise ValueError("Expected optim.phases or at least two optim.scheduler stages separated by ->")
-    configs = _mapping(configs, "optim.phases")
-    if not configs:
-        raise ValueError("optim.phases must be non-empty")
-    ends = _timeline(configs, effective_budget, steps_per_epoch)
+
+    stages, uses_phase_epoch_suffix = _parse_stages(optim, steps_per_epoch=steps_per_epoch)
+    stage_ranges = _solve_outer_timeline(stages, effective_budget)
+    inner_ends = [
+        _solve_inner_timeline(stage, stage_start, stage_end)
+        for stage, (stage_start, stage_end) in zip(stages, stage_ranges, strict=True)
+    ]
+    leaves = _lower_to_leaves(stages, inner_ends)
+
     optimizer = _optimizer(optim.get("optimizer"), "optim.optimizer")
     root = _mapping(optim.get("optimizer_params"), "optim.optimizer_params")
     params = _params(optimizer, {**_DEFAULTS[optimizer], **root}, "optim.optimizer_params")
     resolved_ema = resolve_ema_params(optim.get("ema_params"))
     decay = resolved_ema.ema_decay if resolved_ema.ema else None
 
-    phases = []
-    for (name, config), end in zip(configs.items(), ends, strict=True):
-        path = _phase_path(name)
+    phases: list[OptimPhase] = []
+    for leaf in leaves:
+        path = _phase_path(leaf.name)
+        config = leaf.entry_patch
         current = _optimizer(config.get("optimizer", optimizer), f"{path}.optimizer")
         switched = current != optimizer
         patch = _patch(config, "optimizer_params", path)
@@ -492,29 +726,43 @@ def compile_optim_phase_plan(
         if "lr" not in params:
             raise ValueError(f"{path}.optimizer_params.lr is required on an optimizer switch")
         anchor = _float(params["lr"], f"{path}.optimizer_params.lr")
-        curve = _curve(config.get("scheduler"), f"{path}.scheduler")
-        schedule = _patch(config, "scheduler_params", path)
-        start_lr, end_lr, curve_expr = _resolve_curve(curve, anchor, schedule, f"{path}.scheduler_params")
+        start_lr, end_lr, curve_expr = _resolve_curve(leaf.curve, anchor, leaf.schedule, f"{path}.scheduler_params")
         if "ema_decay" in config:
             if decay is not None:
                 decay = _decay(config["ema_decay"], f"{path}.ema_decay")
             elif config["ema_decay"] is not None:
                 raise ValueError(f"{path}.ema_decay requires optim.ema_params.ema")
         phase = OptimPhase(
-            name,
-            end,
+            leaf.name,
+            leaf.end_step,
             current,
             params,
             config.get("reset_optimizer", False),
             decay,
-            curve,
+            leaf.curve,
             start_lr,
             end_lr,
             curve_expr=curve_expr,
         )
         phases.append(phase)
         optimizer = current
-    return OptimPhasePlan(tuple(phases))
+    return _Compilation(plan=OptimPhasePlan(tuple(phases)), uses_phase_epoch_suffix=uses_phase_epoch_suffix)
+
+
+def compile_optim_phase_plan(
+    optim: Mapping[str, Any], *, effective_budget: int, steps_per_epoch: int | None = None
+) -> OptimPhasePlan:
+    """Resolve ordered phase patches against a caller-supplied optimizer update budget.
+
+    Both top-level ``optim.scheduler`` (mutually exclusive with ``optim.phases``)
+    and individual ``optim.phases.<stage>.scheduler`` entries accept an
+    arrow-separated pipeline combining ``warmup(duration, start_factor=0.0)``,
+    ``stable(duration)``, ``linear(duration, eta_min=0.0)``,
+    ``cosine(duration, eta_min=0.0)`` and ``one_minus_sqrt(duration, eta_min=0.0)``.
+    Only ``stable()`` can fill the remaining stage or global budget. Warmup ramps
+    to the anchor learning rate.
+    """
+    return _compile_optim_phases(optim, effective_budget=effective_budget, steps_per_epoch=steps_per_epoch).plan
 
 
 def _format_entry(prev_end: float | None, curr_start: float) -> str:

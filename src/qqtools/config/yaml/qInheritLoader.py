@@ -59,12 +59,76 @@ def python_name_constructor(loader, suffix, node):
 
 
 class QExpandSafeLoader(yaml.SafeLoader):
-    def __init__(self, stream):
+    def __init__(self, stream, *, reject_duplicate_keys: bool = False):
         super().__init__(stream)
+        self._reject_duplicate_keys = reject_duplicate_keys
         self.add_constructor("tag:yaml.org,2002:python/tuple", python_tuple_constructor)
         self.add_constructor("tag:yaml.org,2002:python/set", python_set_constructor)
         self.add_constructor("tag:yaml.org,2002:python/complex", python_complex_constructor)
         self.add_multi_constructor("tag:yaml.org,2002:python/name:", python_name_constructor)
+
+    @staticmethod
+    def _raise_duplicate_key(node: yaml.MappingNode, key, first_mark, dup_mark) -> None:
+        raise yaml.constructor.ConstructorError(
+            "while constructing a mapping",
+            node.start_mark,
+            f"found duplicate key {key!r} (first defined at line {first_mark.line + 1}, "
+            f"column {first_mark.column + 1})",
+            dup_mark,
+        )
+
+    def _validate_unique_keys(self, root_node: yaml.Node) -> None:
+        visited: set[int] = set()
+
+        def _visit(node: yaml.Node) -> None:
+            node_id = id(node)
+            if node_id in visited:
+                return
+            visited.add(node_id)
+            if isinstance(node, yaml.SequenceNode):
+                for item in node.value:
+                    _visit(item)
+                return
+            if not isinstance(node, yaml.MappingNode):
+                return
+            seen_keys = {}
+            merge_mark = None
+            for key_node, value_node in node.value:
+                if key_node.tag == "tag:yaml.org,2002:merge":
+                    if merge_mark is not None:
+                        self._raise_duplicate_key(node, "<<", merge_mark, key_node.start_mark)
+                    merge_mark = key_node.start_mark
+                    _visit(value_node)
+                    continue
+                _visit(key_node)
+                _visit(value_node)
+                if isinstance(key_node, yaml.ScalarNode) and key_node.tag == "tag:yaml.org,2002:value":
+                    key = self.construct_scalar(key_node)
+                else:
+                    key = self.construct_object(key_node, deep=True)
+                try:
+                    is_duplicate = key in seen_keys
+                except TypeError as exc:
+                    raise yaml.constructor.ConstructorError(
+                        "while constructing a mapping",
+                        node.start_mark,
+                        f"found unacceptable key ({exc})",
+                        key_node.start_mark,
+                    ) from exc
+                if is_duplicate:
+                    self._raise_duplicate_key(node, key, seen_keys[key], key_node.start_mark)
+                seen_keys[key] = key_node.start_mark
+
+        try:
+            _visit(root_node)
+        finally:
+            self.constructed_objects.clear()
+            self.recursive_objects.clear()
+
+    def construct_document(self, node):
+        if self._reject_duplicate_keys:
+            self._validate_unique_keys(node)
+        return super().construct_document(node)
 
 
 class InheritLoader(QExpandSafeLoader):
@@ -116,8 +180,8 @@ class InheritLoader(QExpandSafeLoader):
 
     """
 
-    def __init__(self, stream, inherit_depth=0, loaded_files=None):
-        super().__init__(stream)
+    def __init__(self, stream, inherit_depth=0, loaded_files=None, *, reject_duplicate_keys: bool = False):
+        super().__init__(stream, reject_duplicate_keys=reject_duplicate_keys)
         self._loaded_files = loaded_files or set()  # prevent loop import
         self._inherit_depth = inherit_depth
         self.name = getattr(stream, "name", None)  # read open file name
@@ -136,7 +200,7 @@ class InheritLoader(QExpandSafeLoader):
         2. Loading and merging base file(s) recursively
         3. Updating the base data with current data (current overrides base)
         """
-        if "$BASE" in data:
+        if isinstance(data, dict) and "$BASE" in data:
             base_files = data.pop("$BASE")
             base_data = self._handle_inheritance(base_files)
             return qt.qDict(base_data).recursive_update(data).to_dict()
@@ -201,7 +265,12 @@ class InheritLoader(QExpandSafeLoader):
         with open(abs_path, "r") as f:
             base_data = yaml.load(
                 f,
-                lambda f: InheritLoader(f, inherit_depth=self._inherit_depth, loaded_files=self._loaded_files),
+                lambda f: InheritLoader(
+                    f,
+                    inherit_depth=self._inherit_depth,
+                    loaded_files=self._loaded_files,
+                    reject_duplicate_keys=self._reject_duplicate_keys,
+                ),
             )
             if not isinstance(base_data, dict):
                 raise yaml.constructor.ConstructorError(

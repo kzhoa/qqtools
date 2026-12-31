@@ -342,6 +342,92 @@ def test_prepare_cmd_args_rejects_trailing_unknown_positional_after_override(mon
     assert "unrecognized arguments: extra" in capsys.readouterr().err
 
 
+def test_prepare_cmd_args_rejects_duplicate_phase_key(monkeypatch, tmp_path):
+    import yaml
+
+    config_path = tmp_path / "dup_phase.yaml"
+    config_path.write_text(
+        "log_dir: ./logs\noptim:\n  phases:\n    stage1:\n      lr: 0.01\n    stage1:\n      lr: 0.001\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("sys.argv", ["prog", "-c", str(config_path)])
+
+    with pytest.raises(yaml.constructor.ConstructorError) as exc_info:
+        prepare_cmd_args()
+
+    message = str(exc_info.value)
+    assert "'stage1'" in message
+    assert "first defined at line 4, column 5" in message
+    assert "line 6, column 5" in message
+
+
+def test_prepare_cmd_args_rejects_duplicate_key_in_base_file(monkeypatch, tmp_path):
+    import yaml
+
+    base_path = tmp_path / "base.yaml"
+    base_path.write_text("optim:\n  lr: 0.01\n  lr: 0.001\n", encoding="utf-8")
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("$BASE: ./base.yaml\nlog_dir: ./logs\n", encoding="utf-8")
+    monkeypatch.setattr("sys.argv", ["prog", "-c", str(config_path)])
+
+    with pytest.raises(yaml.constructor.ConstructorError) as exc_info:
+        prepare_cmd_args()
+
+    message = str(exc_info.value)
+    assert "'lr'" in message
+    assert str(base_path) in message
+    assert "first defined at line 2, column 3" in message
+    assert "line 3, column 3" in message
+
+
+def test_prepare_cmd_args_allows_base_override_and_dotted_cli_override(monkeypatch, tmp_path):
+    base_path = tmp_path / "base.yaml"
+    base_path.write_text("runner:\n  max_epochs: 10\ntask:\n  val_split: val_id\n", encoding="utf-8")
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("$BASE: ./base.yaml\nlog_dir: ./logs\nrunner:\n  max_epochs: 5\n", encoding="utf-8")
+    monkeypatch.setattr(
+        "sys.argv",
+        ["prog", "-c", str(config_path), "--task.val_split", "val_ood"],
+    )
+
+    args = prepare_cmd_args()
+
+    assert args.runner.max_epochs == 5
+    assert args.task.val_split == "val_ood"
+
+
+def test_prepare_cmd_args_allows_chained_anchor_merges(monkeypatch, tmp_path):
+    config_path = tmp_path / "chained_merge.yaml"
+    config_path.write_text(
+        "log_dir: ./logs\na: &a {scheduler: constant, steps: 1}\nb: &b {<<: *a, steps: 2}\nc: {<<: *b, steps: 3}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("sys.argv", ["prog", "-c", str(config_path)])
+
+    args = prepare_cmd_args()
+
+    assert [args.a.steps, args.b.steps, args.c.steps] == [1, 2, 3]
+    assert args.c.scheduler == "constant"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "",
+        "42\n",
+        "false\n",
+        "- [seed, 1]\n- [seed, 2]\n",
+    ],
+)
+def test_prepare_cmd_args_rejects_non_mapping_root_yaml(monkeypatch, tmp_path, content):
+    config_path = tmp_path / "bad_root.yaml"
+    config_path.write_text(content, encoding="utf-8")
+    monkeypatch.setattr("sys.argv", ["prog", "-c", str(config_path)])
+
+    with pytest.raises(ValueError, match="Expected a YAML mapping at root"):
+        prepare_cmd_args()
+
+
 def test_optimizer_name_invalid_raises_keyerror():
     with pytest.raises(KeyError):
         getCanonicalName("nonexistent_optim")

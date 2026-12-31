@@ -2208,7 +2208,7 @@ def test_end_to_end_wizard_default_and_templates_roundtrip(tmp_path):
     assert plan_a.budget == 601
 
     # Anti-rot uncomment Option B (complete WSD optim.phases; double-commented ## lines stay commented)
-    opt_b_text = _uncomment_template_option(raw_text, "Option B -", None)
+    opt_b_text = _uncomment_template_option(raw_text, "Option B -", "Option C -")
     opt_b_cfg = _load_yaml_no_duplicate_keys(opt_b_text)
     assert list(opt_b_cfg["optim"]["phases"].keys()) == ["warmup", "stable", "cooldown"]
     assert "ema_decay" not in opt_b_cfg["optim"]["phases"]["stable"]
@@ -2217,3 +2217,17 @@ def test_end_to_end_wizard_default_and_templates_roundtrip(tmp_path):
     plan_b = compile_optim_phase_plan(opt_b_cfg["optim"], effective_budget=601)
     assert plan_b.budget == 601
     assert plan_a.plan_digest == plan_b.plan_digest
+
+    # Anti-rot uncomment Option C (multi-stage optimizer-switching stage-local arrow DSL)
+    opt_c_text = _uncomment_template_option(raw_text, "Option C -", None)
+    opt_c_cfg = _load_yaml_no_duplicate_keys(opt_c_text)
+    assert list(opt_c_cfg["optim"]["phases"].keys()) == ["stage1", "stage2"]
+    assert "->" in opt_c_cfg["optim"]["phases"]["stage1"]["scheduler"]
+    assert "->" in opt_c_cfg["optim"]["phases"]["stage2"]["scheduler"]
+    if validator is not None:
+        assert validator.is_valid(opt_c_cfg), list(validator.iter_errors(opt_c_cfg))
+    plan_c = compile_optim_phase_plan(opt_c_cfg["optim"], effective_budget=151)
+    assert plan_c.budget == 151
+    assert plan_c.action_at(100) == "switch:adamw->sgd"
+    with pytest.raises(ValueError, match="wildcard requires at least one update"):
+        compile_optim_phase_plan(opt_c_cfg["optim"], effective_budget=150)

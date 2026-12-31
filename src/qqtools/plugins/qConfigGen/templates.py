@@ -21,9 +21,9 @@ TASK_NODE_ALIGNED_COMMENT = '  # node_aligned_output_keys: ["force"]  # DDP grap
 def render_optim_phases_template() -> str:
     """Render standard commented DSL and complete WSD optim.phases templates."""
     lines = [
-        "  # --- Phased Optimization Standard Examples (uncomment ONE of Option A or Option B) ---",
+        "  # --- Phased Optimization Standard Examples (uncomment ONE of Option A, Option B, or Option C) ---",
         "  # Effective budget = min(max_steps, max_epochs * ceil(len(train_loader) / accum_grad)).",
-        "  # This example uses 100 + remainder + 500 -> requires >= 601 completed optimizer updates.",
+        "  # Minimum completed optimizer updates: Options A & B >= 601 (100 + remainder + 500); Option C >= 151 (100 + remainder + 50).",
         "  # Phased mode supports root optimizer: adamw | adam | sgd (not rmsprop).",
         "  # Standard checkpoints cannot be resumed directly into phased mode; start fresh or fork a phased checkpoint.",
         "  #",
@@ -56,6 +56,18 @@ def render_optim_phases_template() -> str:
         "  #     ## scheduler: expr",
         "  #     ## scheduler_params:",
         '  #     ##   expr: "1 / sqrt(1 + 9 * u)"',
+        "  #",
+        "  # Option C - Multi-Stage `optim.phases` with Stage-Local Arrow DSL (switches to sgd if root optimizer differs):",
+        "  # phases:",
+        "  #   stage1:",
+        "  #     steps: 100",
+        '  #     scheduler: "warmup(20, start_factor=0.0) -> stable() -> cosine(30, eta_min=0.0)"',
+        "  #   stage2:",
+        "  #     optimizer: sgd",
+        "  #     optimizer_params:",
+        "  #       lr: 1.0e-3",
+        "  #       momentum: 0.9",
+        '  #     scheduler: "stable() -> cosine(50, eta_min=0.0)"',
     ]
     return "\n".join(lines)
 

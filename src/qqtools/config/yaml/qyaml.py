@@ -95,15 +95,21 @@ def dump_yaml(cfg, path, sort_keys=False, verbose=False):
         print(f"yaml dump to : {path} .")
 
 
-def load_yaml(path, inherit=True, ignore_keys=[]) -> qDict:
+def load_yaml(path, inherit=True, ignore_keys=[], *, reject_duplicate_keys: bool = False) -> qDict:
     """load_yaml with qinheritance support"""
     if (path is None) or (not Path(path).exists()):
         warnings.warn(f"file:{path} not exists")
         return qDict()
 
-    loader = InheritLoader if inherit else QExpandSafeLoader
+    loader_cls = InheritLoader if inherit else QExpandSafeLoader
+
+    def _loader(stream):
+        return loader_cls(stream, reject_duplicate_keys=reject_duplicate_keys)
+
     with open(path, "r") as f:
-        cfg = yaml.load(f, Loader=loader)
+        cfg = yaml.load(f, Loader=_loader)
+    if reject_duplicate_keys and not isinstance(cfg, dict):
+        raise ValueError(f"Expected a YAML mapping at root of {path}, got {type(cfg).__name__}")
     cfg = qDict(cfg)
     for k in ignore_keys:
         if k in cfg:

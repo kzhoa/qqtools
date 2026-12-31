@@ -91,6 +91,10 @@ _FOUR_STEP_TRACE = _LOSS_SCHEMA + _LOSS_COUNTS * 2 + _SAVE_COLLECTIVES + _LAST_T
 def _assert_startup_descriptor(descriptor, *, expected_mode: str) -> None:
     assert descriptor[0] == expected_mode
     assert descriptor[-2] is None
+    if expected_mode == "phased":
+        assert isinstance(descriptor[-3], bool)
+    else:
+        assert descriptor[-3] is None
     runner_controls = descriptor[-1]
     assert isinstance(runner_controls, dict)
     assert set(runner_controls) == {"clip_grad", "print_freq", "ddp_eval_dedup", "task_cache", "best", "early_stop"}
@@ -1527,6 +1531,122 @@ def test_two_rank_p2_control_agreement_and_accum_grad(tmp_path):
     try:
         while not processes.join(timeout=1):
             assert time.monotonic() < deadline, "Two-rank P2 control/accum DDP test exceeded its deadline"
+    finally:
+        for process in processes.processes:
+            if process.is_alive():
+                process.kill()
+            process.join(timeout=5)
+
+
+def _stage_dsl_epoch_suffix_worker(rank: int, root_str: str) -> None:
+    root = Path(root_str)
+    dist.init_process_group(
+        "gloo",
+        init_method=(root / "stage_dsl_gloo").as_uri(),
+        world_size=2,
+        rank=rank,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        from qqtools.plugins.qpipeline.runner.runner_utils.optim_setup import OptimSetup, verify_ddp_startup_agreement
+        from qqtools.plugins.qpipeline.runner.runner_utils.types import RunConfig, RunMode
+
+        # Tiny 4-batch loader with accum_grad=1 => steps_per_epoch=4.
+        # Both ranks pass uses_epoch_suffix=True (e.g. from runner interval).
+        # Rank 0 uses a stage-internal epoch suffix ("0.5epoch" == 2 steps),
+        # while Rank 1 uses the equivalent literal integer (2 steps).
+        # The compiled plans have identical plan_digest, yet independent
+        # uses_phase_epoch_suffix MUST trigger DDP startup_descriptor mismatch.
+        stage_sched = "warmup(0.5epoch) -> cosine(2)" if rank == 0 else "warmup(2) -> cosine(2)"
+        args = qt.qDict(
+            {
+                "optim": {
+                    "optimizer": "adamw",
+                    "optimizer_params": {"lr": 1e-2},
+                    "scheduler": None,
+                    "phases": {"s1": {"scheduler": stage_sched}},
+                }
+            }
+        )
+        task = type("DummyTask", (), {"train_loader": [0, 1, 2, 3]})()
+        model = nn.Linear(4, 1)
+        cfg = RunConfig(
+            run_mode=RunMode.STEP,
+            max_steps=4,
+            eval_interval=1,
+            accum_grad=1,
+            distributed=True,
+            rank=rank,
+            device="cpu",
+        )
+        setup = OptimSetup(args)
+        desc = setup.startup_descriptor(
+            config=cfg,
+            task=task,
+            model=model,
+            restore_path=None,
+            save_interval=1,
+            completion_save=False,
+            uses_epoch_suffix=True,
+            inferred_steps=False,
+        )
+        assert setup.plan is not None
+        assert desc[-1] is None
+        assert desc[-2] is (rank == 0)
+        with pytest.raises(RuntimeError, match="startup_descriptor mismatch"):
+            verify_ddp_startup_agreement(desc, distributed=True)
+
+        # Compact stage-DSL vs equivalent flat config MUST agree on BatchContext leaf phase names.
+        compact_args = qt.qDict(
+            {
+                "optim": {
+                    "optimizer": "adamw",
+                    "optimizer_params": {"lr": 1e-2},
+                    "scheduler": None,
+                    "phases": {
+                        "s1": {"scheduler": "warmup(1) -> stable() -> cosine(1)"},
+                    },
+                }
+            }
+        )
+        flat_args = qt.qDict(
+            {
+                "optim": {
+                    "optimizer": "adamw",
+                    "optimizer_params": {"lr": 1e-2},
+                    "scheduler": None,
+                    "phases": {
+                        "s1_0_warmup": {"steps": 1, "scheduler": "linear", "scheduler_params": {"start_factor": 0.0}},
+                        "s1_1_stable": {"steps": 2, "scheduler": "constant"},
+                        "s1_2_cosine": {"steps": 1, "scheduler": "cosine", "scheduler_params": {"eta_min": 0.0}},
+                    },
+                }
+            }
+        )
+        agree_setup = OptimSetup(compact_args if rank == 0 else flat_args)
+        agree_desc = agree_setup.startup_descriptor(
+            config=cfg,
+            task=task,
+            model=model,
+            restore_path=None,
+            save_interval=1,
+            completion_save=False,
+            uses_epoch_suffix=False,
+            inferred_steps=False,
+        )
+        phase_names = tuple(p.name for p in agree_setup.plan.phases)
+        verify_ddp_startup_agreement(agree_desc, distributed=True, batch_ctx_agreement=((True, True), phase_names))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux CPU/Gloo integration")
+def test_stage_dsl_epoch_suffix_and_batch_ctx_ddp_agreement(tmp_path):
+    processes = mp.spawn(_stage_dsl_epoch_suffix_worker, args=(str(tmp_path),), nprocs=2, join=False)
+    deadline = time.monotonic() + 60
+    try:
+        while not processes.join(timeout=1):
+            assert time.monotonic() < deadline, "Stage DSL DDP agreement test exceeded its deadline"
     finally:
         for process in processes.processes:
             if process.is_alive():

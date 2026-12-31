@@ -174,21 +174,28 @@ runner:
   max_steps: 8000
 ```
 
-For a separate run with an AdamW → SGD switch and a new EMA decay during cooldown, replace the parent's `optim.scheduler` with these settings under `optim`. Enable EMA from the start.
+For a separate run with an AdamW → SGD switch and independent annealing per stage, use the stage-local arrow DSL under `optim.phases`. Enable EMA from the start when overriding `ema_decay` in a later stage.
 
 ```yaml
+runner:
+  run_mode: step
+  max_steps: 160000
 optim:
+  optimizer: adamw
+  optimizer_params: {lr: 0.001, weight_decay: 0.0001}
   ema_params: {ema: true, ema_decay: 0.99}
   phases:
-    warmup: {scheduler: linear, steps: 1k, scheduler_params: {start_factor: 0.0}}
-    stable: {scheduler: constant}
-    cooldown:
-      scheduler: cosine
-      steps: 2k
+    stage1:
+      steps: 120k
+      scheduler: "warmup(1k) -> stable() -> cosine(20k, eta_min=1e-5)"
+    stage2:
       optimizer: sgd
-      optimizer_params: {lr: 0.01, momentum: 0.9}
+      optimizer_params: {lr: 0.02, momentum: 0.9}
       ema_decay: 0.999
+      scheduler: "stable() -> cosine(10k, eta_min=1e-6)"
 ```
+
+Stage-local arrow DSL lowers directly to flat leaves (`{stage}_{index}_{verb}`, such as `stage1_0_warmup`, `stage1_1_stable`, `stage1_2_cosine`, `stage2_0_stable`, `stage2_1_cosine`). It produces the same `plan_digest` and supports bidirectional checkpoint `resume` and `fork` with the equivalent flat `optim.phases` mapping. Do not pass `scheduler_params` alongside a stage-local arrow DSL string (even `{}` or `null`). When a stage omits outer `steps` and `until`, an all-explicit inner DSL derives `Fixed(sum(inner))` automatically, while a stage containing `stable()` fills the remaining global budget (at most one unresolved stage globally).
 
 For a standalone loop with the first schedule, use the public controller API.
 
@@ -238,11 +245,23 @@ class PhasedLossPipeline(qPipeline):
 
 Under DDP with `find_unused_parameters=False`, keep `batch_forward(..., *, ctx)` parameter-graph-preserving across ranks (conditional skipping of parameterized branches requires downstream DDP/model handling).
 
-Use structured `optim.phases` when matching by explicit phase name (the arrow DSL generates `phase_{i}_{verb}` names). Because `batch_metric` and `post_metrics_to_value` remain phase-independent, tasks using phase-dependent `batch_forward` or `batch_loss` remain responsible for keeping forward outputs and checkpoint/early-stop metrics (such as MAE) comparable across phases. Because `BatchContext` reports the pre-step coordinates directly on each training microbatch (shared by identity when both hooks opt in), phase-aware logic stays aligned across gradient accumulation, mid-epoch resume, and checkpoint fork without task-side hook relays. See [ADR-QPIPELINE-0007](../adr/qpipeline/0007-train-batch-context-and-phase-boundary.md).
+Use explicit leaf-name mappings in `BatchContext` tasks when matching by phase name: flat `optim.phases` uses the declared phase names, top-level arrow DSL generates `phase_{i}_{verb}`, and stage-local arrow DSL generates `{stage}_{i}_{verb}` (avoid fragile prefix regexes). For example:
+
+```python
+LOSS_BY_PHASE = {
+    "stage1_0_warmup": "smooth_l1",
+    "stage1_1_stable": "smooth_l1",
+    "stage1_2_cosine": "smooth_l1",
+    "stage2_0_stable": "l1",
+    "stage2_1_cosine": "l1",
+}
+```
+
+Because `batch_metric` and `post_metrics_to_value` remain phase-independent, tasks using phase-dependent `batch_forward` or `batch_loss` remain responsible for keeping forward outputs and checkpoint/early-stop metrics (such as MAE) comparable across phases. Because `BatchContext` reports the pre-step coordinates directly on each training microbatch (shared by identity when both hooks opt in), phase-aware logic stays aligned across gradient accumulation, mid-epoch resume, and checkpoint fork without task-side hook relays. See [ADR-QPIPELINE-0007](../adr/qpipeline/0007-train-batch-context-and-phase-boundary.md).
 
 In the runner, read `RunningAgent.optimizer` when needed. This read-only property follows optimizer replacements.
 
-**Operational compatibility (L0, `v1.5.4` → next `1.5.x`)**: upgrade is package-only (`pip install --upgrade qqtools`), with zero migration command and no required interruption for existing runs. Plans compiled to `constant`, `linear`, or `cosine` keep bidirectional checkpoint compatibility (identical 9-key serialization and `plan_digest`). New arrow-DSL `linear(...)` produces a `v1.5.4`-compatible checkpoint, but `v1.5.4`'s DSL parser does not recognize `linear(...)`; rolling back to `v1.5.4` requires rewriting the config to equivalent structured `optim.phases` with explicit `eta_min` (including `eta_min: 0.0` when omitted in the DSL). `v1.5.4` rejects checkpoints containing `one_minus_sqrt` or `expr` fail-fast. Homogeneous package versions are required within each DDP process group.
+**Operational compatibility (L0, `v1.5.6` → next release)**: upgrade is package-only (`pip install --upgrade qqtools`), with zero migration command and no required interruption for existing runs. Stage-local arrow DSL writes the unchanged `optim_phase_state.version == 1` schema (9-key built-in / 10-key `expr` serialization and name-agnostic `plan_digest`). Rolling back a stage-local arrow DSL checkpoint to `v1.5.6` requires only rewriting the config to equivalent flat `optim.phases` (no checkpoint migration). Plans compiled to `constant`, `linear`, or `cosine` also remain bidirectionally checkpoint-compatible with `v1.5.4` (rolling back arrow-DSL `linear(...)` to `v1.5.4` requires structured `optim.phases` with explicit `eta_min`, and `v1.5.4` rejects checkpoints containing `one_minus_sqrt` or `expr` fail-fast). Homogeneous package versions are required within each DDP process group. Invalid non-arrow root `optim.scheduler` strings alongside `optim.phases` and duplicate explicit keys within the same qConfig YAML mapping now fail fast.
 
 The WSD arrow DSL supports five flat verbs (`warmup`, `stable`, `linear`, `cosine`, `one_minus_sqrt`). For custom fixed-budget curves, use structured `optim.phases` with `scheduler: expr` (e.g. `expr: "1 / sqrt(1 + 9 * u)"`, zero `eval()`), and inspect the `entry` column in the startup `format_plan_summary()` table for boundary jumps. Standalone standard-mode `scheduler: expr` (`expr` + `T_max`) shares the same safe AST `u in [0, 1]` curve syntax as `optim.phases` `expr`. Legacy `scheduler: lambda` is deprecated (scheduled for removal in `1.6.0`); see the [phase rules](../spec/qconfig.md#phased-optimization), [fork constraints](../spec/qconfig.md#resume_mode-checkpoint-restore), and [Lambda LR migration paths](../spec/qconfig.md#lambda-lr-deprecated).
 
