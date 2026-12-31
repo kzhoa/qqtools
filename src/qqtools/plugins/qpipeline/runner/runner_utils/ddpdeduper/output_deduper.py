@@ -8,6 +8,7 @@ from torch.utils.data.sampler import BatchSampler
 
 import qqtools as qt
 
+from ..common import _loader_runtime_kwargs
 from .eval_contract import EvalBatch, EvalBatchControl, EvalDedupRuntime, _all_gather_object
 
 __all__ = [
@@ -152,16 +153,8 @@ class DDPOutputDeduper:
             dataset=wrapped_dataset,
             batch_sampler=_OccurrenceBatchSampler(occurrence_batches),
             collate_fn=wrapped_collate,
-            num_workers=self.loader.num_workers,
-            pin_memory=self.loader.pin_memory,
-            timeout=self.loader.timeout,
-            worker_init_fn=self.loader.worker_init_fn,
-            multiprocessing_context=self.loader.multiprocessing_context,
-            generator=self.loader.generator,
-            prefetch_factor=self.loader.prefetch_factor,
             persistent_workers=self.loader.persistent_workers,
-            pin_memory_device=self.loader.pin_memory_device,
-            in_order=getattr(self.loader, "in_order", True),
+            **_loader_runtime_kwargs(self.loader, include_in_order=True),
         )
 
         runtime = EvalDedupRuntime(

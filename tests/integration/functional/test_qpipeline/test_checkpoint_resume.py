@@ -551,3 +551,80 @@ def test_non_terminal_loop_directive_end_epoch_breaks_and_restarts_next_epoch():
     assert task.finalized == [0, 1]
     # Epoch 0 consumed batches 0, 1; epoch 1 restarted fresh iterator from batch 0..3.
     assert task.updates == [(0, 0, 1), (0, 1, 2), (1, 0, 3), (1, 1, 4), (1, 2, 5), (1, 3, 6)]
+
+
+def test_standard_dataloader_mid_epoch_resume_skips_io_and_matches_uninterrupted(base_args, tmp_path):
+    def _make_task(batches: int = 6):
+        task = ResumeTask(batches=batches)
+        base_ds = task.train_loader.dataset
+        gets: list[int] = []
+        collates = [0]
+
+        class _CountingDS(torch.utils.data.Dataset):
+            def __len__(self):
+                return len(base_ds)
+
+            def __getitem__(self, idx):
+                gets.append(int(idx))
+                return base_ds[idx]
+
+        def _collate(samples):
+            collates[0] += 1
+            xs, ys = zip(*samples)
+            return torch.stack(xs), torch.stack(ys)
+
+        ds = _CountingDS()
+        task.train_loader = DataLoader(ds, batch_size=1, sampler=RecordingSampler(ds), collate_fn=_collate)
+        return task, gets, collates
+
+    torch.manual_seed(123)
+    ref_task, _, _ = _make_task()
+    _, _, ref_model, _, _ = run_training(
+        base_args,
+        tmp_path / "ref",
+        task=ref_task,
+        model=torch.nn.Linear(1, 1),
+        epochs=2,
+        accum_grad=2,
+        save_interval=99,
+    )
+
+    torch.manual_seed(123)
+    p1_task, _, _ = _make_task()
+    run_training(
+        base_args,
+        tmp_path / "p1",
+        task=p1_task,
+        model=torch.nn.Linear(1, 1),
+        mode="step",
+        steps=2,
+        accum_grad=2,
+        save_interval=99,
+        completion=True,
+    )
+    ckp = tmp_path / "p1" / "epoch0_step2.pt"
+    assert torch.load(ckp, weights_only=True)["state"]["batch_idx_in_epoch"] == 4
+
+    p2_task, gets, collates = _make_task()
+    res, _, p2_model, _, _ = run_training(
+        base_args, tmp_path / "p2", task=p2_task, restore=ckp, epochs=2, accum_grad=2, save_interval=99
+    )
+    assert gets == [4, 5, 0, 1, 2, 3, 4, 5] and collates == [8]
+    assert (res["final_epoch"], res["final_step"]) == (2, 6)
+    assert torch.allclose(p2_model.weight, ref_model.weight) and torch.allclose(p2_model.bias, ref_model.bias)
+
+    # Exhausted cursor normalizes to epoch 1 without replaying epoch 0.
+    ex_src, _, _ = _make_task()
+    run_training(base_args, tmp_path / "ex_src", task=ex_src, epochs=1, accum_grad=2, save_interval=1)
+    ex_task, ex_gets, ex_collates = _make_task()
+    ex_res, _, _, _, _ = run_training(
+        base_args,
+        tmp_path / "ex_res",
+        task=ex_task,
+        restore=tmp_path / "ex_src" / "epoch0_step3.pt",
+        epochs=2,
+        accum_grad=2,
+        save_interval=99,
+    )
+    assert ex_res["final_epoch"] == 2 and ex_task.finalized == [0, 1]
+    assert ex_gets == [0, 1, 2, 3, 4, 5] and ex_collates == [6]

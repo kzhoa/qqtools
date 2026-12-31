@@ -7,6 +7,7 @@ Design Philosophy:
 """
 
 import gc
+import itertools
 import math
 import time
 from collections.abc import Iterator
@@ -17,7 +18,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.nn.utils.clip_grad import clip_grad_norm_
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, IterableDataset, Sampler
 
 import qqtools as qt
 
@@ -49,7 +50,7 @@ from .contracts import (
 from .hooks import OptimizerStepEndContext, RunnerBoundaryContext, RunnerHooks, ValidationHookContext
 from .runner_utils.avgbank import AvgBank
 from .runner_utils.best_model import BestMetricSnapshot, BestModelTracker
-from .runner_utils.common import _is_periodic_trigger, forward_batch, move_batch_to_device
+from .runner_utils.common import _is_periodic_trigger, _loader_runtime_kwargs, forward_batch, move_batch_to_device
 from .runner_utils.ddpdeduper import EvalDedupRuntime, prepare_eval_loader_for_ddp, unwrap_eval_batch
 from .runner_utils.earlystop import EarlyStopController
 from .runner_utils.ema_context import EMAOffloadContext, preserve_module_modes
@@ -99,6 +100,67 @@ class NaNDetectedError(RuntimeError):
 
 
 BoundaryStop = Literal["run_limit", "early_stop"]
+
+
+class _SkipIndicesSampler(Sampler[Any]):
+    """Re-iterable index sampler wrapper that drops the first ``skip`` entries."""
+
+    def __init__(self, base: Any, skip: int) -> None:
+        self._base = base
+        self._skip = skip
+
+    def __iter__(self) -> Iterator[Any]:
+        return itertools.islice(iter(self._base), self._skip, None)
+
+    def __len__(self) -> int:
+        return max(len(self._base) - self._skip, 0)
+
+
+def _can_skip_indices(loader: Any) -> bool:
+    return (
+        isinstance(loader, DataLoader)
+        and type(loader).__iter__ is DataLoader.__iter__
+        and type(loader)._get_iterator is DataLoader._get_iterator
+        and type(loader)._index_sampler is DataLoader._index_sampler
+        and not isinstance(loader.dataset, IterableDataset)
+        and (loader.num_workers == 0 or getattr(loader, "in_order", True) is True)
+        and (loader.batch_sampler is not None or loader.sampler is not None)
+    )
+
+
+def _validate_training_cursor(start_batch_idx: Any, total_batches: int) -> None:
+    if (
+        isinstance(start_batch_idx, bool)
+        or not isinstance(start_batch_idx, int)
+        or not 0 <= start_batch_idx < total_batches
+    ):
+        raise ValueError(
+            "Invalid training batch cursor for epoch start: "
+            f"batch_idx_in_epoch={start_batch_idx!r}, len(train_loader)={total_batches}."
+        )
+
+
+def _make_resume_loader(loader: DataLoader, start_batch_idx: int) -> DataLoader:
+    kwargs = _loader_runtime_kwargs(loader, include_in_order=False)
+    if loader.batch_sampler is not None:
+        kwargs["batch_sampler"] = _SkipIndicesSampler(loader.batch_sampler, start_batch_idx)
+    else:
+        kwargs["batch_size"] = None
+        kwargs["sampler"] = _SkipIndicesSampler(loader.sampler, start_batch_idx)
+    return DataLoader(
+        dataset=loader.dataset,
+        collate_fn=loader.collate_fn,
+        persistent_workers=False,
+        **kwargs,
+    )
+
+
+def _iter_training_batches(loader: Any, start_batch_idx: int) -> Iterator[tuple[int, Any]]:
+    if start_batch_idx == 0:
+        return enumerate(loader)
+    if not _can_skip_indices(loader):
+        return itertools.islice(enumerate(loader), start_batch_idx, None)
+    return enumerate(_make_resume_loader(loader, start_batch_idx), start=start_batch_idx)
 
 
 class RunningAgent:
@@ -232,9 +294,6 @@ class RunningAgent:
         return batch_data
 
     def _start_new_epoch(self):
-        if self.train_tensor_bank:
-            self.train_tensor_bank.reset()
-
         seen_sampler_ids = set()
         for sampler in (
             getattr(self.train_loader, "sampler", None),
@@ -245,8 +304,13 @@ class RunningAgent:
                 set_epoch(self.state.epoch)
                 seen_sampler_ids.add(id(sampler))
 
-        self.state.mark_epoch_end_eval_trigger(eval_triggered=False)
         total_batches = len(self.train_loader)
+        _validate_training_cursor(self.state.batch_idx_in_epoch, total_batches)
+
+        if self.train_tensor_bank:
+            self.train_tensor_bank.reset()
+
+        self.state.mark_epoch_end_eval_trigger(eval_triggered=False)
         self.event_listeners.dispatch(
             "epoch_start",
             TaskEpochStartContext(
@@ -1088,18 +1152,16 @@ class RunningAgent:
         return batch_metrics, did_optimizer_step
 
     def _training_loop(self) -> Optional[BoundaryStop]:
+        _validate_training_cursor(self.state.batch_idx_in_epoch, len(self.train_loader))
         while True:
             if self._reached_run_limits():
                 return None
 
             self._start_new_epoch()
             total_batches = len(self.train_loader)
-            start_batch_idx = min(self.state.batch_idx_in_epoch, total_batches)
+            start_batch_idx = self.state.batch_idx_in_epoch
 
-            for batch_idx, batch_data in enumerate(self.train_loader):
-                if batch_idx < start_batch_idx:
-                    continue
-
+            for batch_idx, batch_data in _iter_training_batches(self.train_loader, start_batch_idx):
                 self.state.batch_idx_in_epoch = batch_idx + 1
                 _, did_optimizer_step = self._train_one_batch(batch_data, total_batches, emit_events=True)
 

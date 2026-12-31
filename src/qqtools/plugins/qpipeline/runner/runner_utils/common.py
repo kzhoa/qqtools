@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import inspect
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
+from torch.utils.data import DataLoader
 
 import qqtools as qt
 
@@ -12,6 +14,26 @@ if TYPE_CHECKING:
     import torch.nn as nn
 
     from ...types import BatchContext
+
+_DATALOADER_INIT_PARAMS = frozenset(inspect.signature(DataLoader.__init__).parameters)
+
+
+def _loader_runtime_kwargs(loader: DataLoader, *, include_in_order: bool = True) -> dict[str, Any]:
+    """Extract version-safe PyTorch DataLoader runtime kwargs for derived loaders."""
+    kwargs: dict[str, Any] = {
+        "num_workers": loader.num_workers,
+        "pin_memory": loader.pin_memory,
+        "timeout": loader.timeout,
+        "worker_init_fn": loader.worker_init_fn,
+        "multiprocessing_context": loader.multiprocessing_context,
+        "generator": loader.generator,
+        "prefetch_factor": loader.prefetch_factor if loader.num_workers > 0 else None,
+    }
+    if "pin_memory_device" in _DATALOADER_INIT_PARAMS and hasattr(loader, "pin_memory_device"):
+        kwargs["pin_memory_device"] = loader.pin_memory_device
+    if include_in_order and "in_order" in _DATALOADER_INIT_PARAMS and hasattr(loader, "in_order"):
+        kwargs["in_order"] = loader.in_order
+    return kwargs
 
 
 def move_batch_to_device(batch_data, device: torch.device):
