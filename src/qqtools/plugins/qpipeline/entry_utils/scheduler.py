@@ -1,5 +1,6 @@
 import math
 import warnings
+import weakref
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Union
 
@@ -450,6 +451,17 @@ def get_reduce_lr_on_plateau(scheduler_params: dict, optimizer: Optimizer) -> Re
     )
 
 
+_LAMBDA_LR_EXPRS: weakref.WeakKeyDictionary[LambdaLR, str] = weakref.WeakKeyDictionary()
+
+
+def get_lambda_lr_expr(scheduler: object) -> str | None:
+    """Return the live string expression attached to a ``get_lambda_lr()`` scheduler."""
+    try:
+        return _LAMBDA_LR_EXPRS.get(scheduler)  # type: ignore[arg-type]
+    except TypeError:
+        return None
+
+
 def get_lambda_lr(scheduler_params: dict, optimizer: Optimizer) -> LambdaLR:
     """
     Create a LambdaLR scheduler with specified parameters.
@@ -490,7 +502,7 @@ def get_lambda_lr(scheduler_params: dict, optimizer: Optimizer) -> LambdaLR:
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
     if raw_expr is not None:
-        scheduler._qqtools_lr_lambda_expr = raw_expr
+        _LAMBDA_LR_EXPRS[scheduler] = raw_expr
     return scheduler
 
 

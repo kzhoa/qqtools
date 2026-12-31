@@ -22,6 +22,56 @@
                 "type": "number"
             }
         },
+        "loss_params_none": {
+            "type": ["object", "null"],
+            "maxProperties": 0,
+            "additionalProperties": false
+        },
+        "loss_params_huber": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "properties": {
+                "delta": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                }
+            }
+        },
+        "loss_params_smooth_l1": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "properties": {
+                "beta": {
+                    "type": "number",
+                    "minimum": 0
+                }
+            }
+        },
+        "loss_params_ce": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "properties": {
+                "label_smoothing": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                }
+            }
+        },
+        "loss_params_focal": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "properties": {
+                "alpha": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                },
+                "gamma": {
+                    "type": "number",
+                    "minimum": 0
+                }
+            }
+        },
         "dict_loss_head": {
             "oneOf": [
                 {"$ref": "#/definitions/loss_name_leaf"},
@@ -32,7 +82,79 @@
                     "properties": {
                         "name": {"$ref": "#/definitions/loss_name_leaf"},
                         "params": {"$ref": "#/definitions/loss_param_object"}
-                    }
+                    },
+                    "allOf": [
+                        {
+                            "if": {
+                                "properties": {
+                                    "name": {
+                                        "pattern": "^(?:[Mm][Ss][Ee]|[Rr][Mm][Ss][Ee]|[Mm][Aa][Ee]|[Ll]1|[Ll]2[Mm][Aa][Ee]|[Bb][Cc][Ee])$"
+                                    }
+                                }
+                            },
+                            "then": {
+                                "properties": {
+                                    "params": {"$ref": "#/definitions/loss_params_none"}
+                                }
+                            }
+                        },
+                        {
+                            "if": {
+                                "properties": {
+                                    "name": {
+                                        "pattern": "^[Hh][Uu][Bb][Ee][Rr]$"
+                                    }
+                                }
+                            },
+                            "then": {
+                                "properties": {
+                                    "params": {"$ref": "#/definitions/loss_params_huber"}
+                                }
+                            }
+                        },
+                        {
+                            "if": {
+                                "properties": {
+                                    "name": {
+                                        "pattern": "^[Ss][Mm][Oo][Oo][Tt][Hh]_[Ll]1$"
+                                    }
+                                }
+                            },
+                            "then": {
+                                "properties": {
+                                    "params": {"$ref": "#/definitions/loss_params_smooth_l1"}
+                                }
+                            }
+                        },
+                        {
+                            "if": {
+                                "properties": {
+                                    "name": {
+                                        "pattern": "^(?:[Cc][Ee]|[Cc][Rr][Oo][Ss][Ss]_[Ee][Nn][Tt][Rr][Oo][Pp][Yy])$"
+                                    }
+                                }
+                            },
+                            "then": {
+                                "properties": {
+                                    "params": {"$ref": "#/definitions/loss_params_ce"}
+                                }
+                            }
+                        },
+                        {
+                            "if": {
+                                "properties": {
+                                    "name": {
+                                        "pattern": "^(?:[Ff][Oo][Cc][Aa][Ll]|[Ff][Oo][Cc][Aa][Ll]_[Ll][Oo][Ss][Ss])$"
+                                    }
+                                }
+                            },
+                            "then": {
+                                "properties": {
+                                    "params": {"$ref": "#/definitions/loss_params_focal"}
+                                }
+                            }
+                        }
+                    ]
                 }
             ]
         },
@@ -97,6 +219,86 @@
                         "type": ["object", "null"],
                         "maxProperties": 0
                     }
+                }
+            }
+        },
+        {
+            "if": {
+                "properties": {
+                    "loss": {
+                        "type": "string",
+                        "pattern": "^(?:[Mm][Ss][Ee]|[Rr][Mm][Ss][Ee]|[Mm][Aa][Ee]|[Ll]1|[Ll]2[Mm][Aa][Ee]|[Bb][Cc][Ee])$"
+                    }
+                },
+                "required": ["loss"]
+            },
+            "then": {
+                "properties": {
+                    "loss_params": {"$ref": "#/definitions/loss_params_none"}
+                }
+            }
+        },
+        {
+            "if": {
+                "properties": {
+                    "loss": {
+                        "type": "string",
+                        "pattern": "^[Hh][Uu][Bb][Ee][Rr]$"
+                    }
+                },
+                "required": ["loss"]
+            },
+            "then": {
+                "properties": {
+                    "loss_params": {"$ref": "#/definitions/loss_params_huber"}
+                }
+            }
+        },
+        {
+            "if": {
+                "properties": {
+                    "loss": {
+                        "type": "string",
+                        "pattern": "^[Ss][Mm][Oo][Oo][Tt][Hh]_[Ll]1$"
+                    }
+                },
+                "required": ["loss"]
+            },
+            "then": {
+                "properties": {
+                    "loss_params": {"$ref": "#/definitions/loss_params_smooth_l1"}
+                }
+            }
+        },
+        {
+            "if": {
+                "properties": {
+                    "loss": {
+                        "type": "string",
+                        "pattern": "^(?:[Cc][Ee]|[Cc][Rr][Oo][Ss][Ss]_[Ee][Nn][Tt][Rr][Oo][Pp][Yy])$"
+                    }
+                },
+                "required": ["loss"]
+            },
+            "then": {
+                "properties": {
+                    "loss_params": {"$ref": "#/definitions/loss_params_ce"}
+                }
+            }
+        },
+        {
+            "if": {
+                "properties": {
+                    "loss": {
+                        "type": "string",
+                        "pattern": "^(?:[Ff][Oo][Cc][Aa][Ll]|[Ff][Oo][Cc][Aa][Ll]_[Ll][Oo][Ss][Ss])$"
+                    }
+                },
+                "required": ["loss"]
+            },
+            "then": {
+                "properties": {
+                    "loss_params": {"$ref": "#/definitions/loss_params_focal"}
                 }
             }
         }

@@ -2205,6 +2205,26 @@ class TestSinglePassMetricScalarizationAndAccumGrad:
         assert epoch["train_loss.a"] == 2
         assert epoch["train_loss.b"] == 6.5
 
+    def test_single_loss_rejects_malformed_sequences(self):
+        from qqtools.plugins.qpipeline.runner.runner_utils.training_loss import prepare_training_loss
+
+        val = torch.tensor(2.0, requires_grad=True)
+        terms, backward_loss, invalid = prepare_training_loss(
+            {"loss": val}, schema=None, distributed=False, device=torch.device("cpu"), accumulating=False
+        )
+        assert terms["loss"][1] == 1.0 and backward_loss is val and not invalid
+
+        for accumulating in (False, True):
+            for bad in ((), [], (val,), [val], (val, 2, 3), [val, 2, 3]):
+                with pytest.raises(ValueError, match=r"loss must be a \(value, count\) pair"):
+                    prepare_training_loss(
+                        {"loss": bad},
+                        schema=None,
+                        distributed=False,
+                        device=torch.device("cpu"),
+                        accumulating=accumulating,
+                    )
+
     def test_evaluate_all_models_preserves_mixed_submodule_modes_with_ema_offload(self):
         from qqtools.plugins.qpipeline.entry_utils.qema import qEMA
 

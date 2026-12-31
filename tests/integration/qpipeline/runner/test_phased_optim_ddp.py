@@ -377,6 +377,33 @@ def _check_standard_suffix_restore_retry(rank, root):
     assert retry_args.optim.scheduler_params["T_max"] == 3
 
 
+def _check_lambda_expr_restore_mismatch(rank, root):
+    seed_dir = root / "lambda_seed"
+    torch.manual_seed(321)
+    seed_args = _args(rank, phased=False)
+    seed_args.optim.scheduler = "lambda"
+    seed_args.optim.scheduler_params = qt.qDict({"lr_lambda": "lambda s: 1.0"})
+    assert (
+        _run(seed_dir, seed_args, DistributedDataParallel(nn.Linear(6, 1)), _Task(32), max_steps=2, save_interval=2)[
+            "final_step"
+        ]
+        == 2
+    )
+    seed_ckp = seed_dir / "epoch0_step2.pt"
+    if rank == 0:
+        payload = torch.load(seed_ckp, map_location="cpu", weights_only=True)
+        assert "_qqtools_lr_lambda_expr" not in payload["scheduler_state_dict"]["main"]
+    dist.barrier()
+
+    restore_args = _args(rank, phased=False, restore=seed_ckp)
+    restore_args.optim.scheduler = "lambda"
+    restore_args.optim.scheduler_params = qt.qDict(
+        {"lr_lambda": "lambda s: 0.9 ** s" if rank else "lambda s: 0.5 ** s"}
+    )
+    with pytest.raises(RuntimeError, match="standard_restore"):
+        _run(root / "lambda_mismatch", restore_args, DistributedDataParallel(nn.Linear(6, 1)), _Task(32), max_steps=4)
+
+
 def _worker(rank, directory):
     root = Path(directory)
     dist.init_process_group(
@@ -418,6 +445,7 @@ def _worker(rank, directory):
         _check_profiler_failure(rank, root, model)
         _check_save_failure(rank, root / "failed", model)
         _check_standard_suffix_restore_retry(rank, root)
+        _check_lambda_expr_restore_mismatch(rank, root)
     finally:
         dist.destroy_process_group()
 

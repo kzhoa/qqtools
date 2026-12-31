@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 
 from qqtools.plugins.qpipeline.entry_utils.qema import qEMA
-from qqtools.plugins.qpipeline.runner.runner_utils.ema_context import EMAOffloadContext
+from qqtools.plugins.qpipeline.runner.runner_utils.ema_context import EMAOffloadContext, preserve_module_modes
 
 
 class _BufferOnlyModel(nn.Module):
@@ -378,3 +378,95 @@ def test_ema_offload_context_unindexed_cuda_fast_path_and_mixed_device_guards():
         move.assert_not_called()
     assert mixed_ema.module.weight.device.type == "cpu"
     assert mixed_ema.module.gpu_buf.device.type == "cuda"
+
+
+def test_preserve_module_modes_invokes_custom_train_and_handles_mixed_shared_dag():
+    class CustomTrainLinear(nn.Linear):
+        def __init__(self, in_features: int, out_features: int):
+            super().__init__(in_features, out_features)
+            self.train_calls: list[bool] = []
+
+        def train(self, mode: bool = True):
+            self.train_calls.append(mode)
+            self.weight.requires_grad_(mode)
+            return super().train(mode)
+
+    # Normal exit restores custom train() side effects and allows subsequent gradient updates.
+    layer = CustomTrainLinear(2, 1)
+    opt = torch.optim.SGD(layer.parameters(), lr=0.1)
+    before = layer.weight.detach().clone()
+    with preserve_module_modes(layer):
+        layer.eval()
+        assert layer.training is False
+        assert layer.weight.requires_grad is False
+    assert layer.training is True
+    assert layer.weight.requires_grad is True
+    assert layer.train_calls == [False, True]
+    opt.zero_grad()
+    loss = layer(torch.ones(1, 2)).sum()
+    loss.backward()
+    assert layer.weight.grad is not None
+    opt.step()
+    assert not torch.equal(layer.weight, before)
+
+    # Exception inside evaluation still restores custom train() side effects.
+    layer.train_calls.clear()
+    with pytest.raises(RuntimeError, match="eval boom"):
+        with preserve_module_modes(layer):
+            layer.eval()
+            assert layer.weight.requires_grad is False
+            raise RuntimeError("eval boom")
+    assert layer.training is True
+    assert layer.weight.requires_grad is True
+    assert layer.train_calls == [False, True]
+
+    # Mixed submodule modes and shared-module DAG preserve each module's saved mode.
+    shared = CustomTrainLinear(2, 2)
+    branch_eval = nn.Sequential(shared)
+    branch_train = nn.Sequential(shared)
+
+    class SharedDagModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.a = branch_eval
+            self.b = branch_train
+            self.head = CustomTrainLinear(2, 1)
+
+    dag = SharedDagModel()
+    dag.train(True)
+    dag.a.eval()
+    dag.b.train(True)
+    shared.eval()
+    shared.train_calls.clear()
+    dag.head.train_calls.clear()
+
+    with preserve_module_modes(dag):
+        dag.eval()
+        assert dag.head.weight.requires_grad is False
+
+    assert dag.training is True
+    assert dag.a.training is False
+    assert dag.b.training is True
+    assert shared.training is False
+    assert shared.weight.requires_grad is False
+    assert dag.head.training is True
+    assert dag.head.weight.requires_grad is True
+
+
+def test_preserve_module_modes_releases_discarded_model_without_gc():
+    import gc
+    import weakref
+
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        for _ in range(3):
+            model = nn.Sequential(nn.Linear(8, 4), nn.Linear(4, 1))
+            weight_ref = weakref.ref(model[0].weight)
+            with preserve_module_modes(model):
+                model.eval()
+            del model
+            assert weight_ref() is None
+    finally:
+        if was_enabled:
+            gc.enable()

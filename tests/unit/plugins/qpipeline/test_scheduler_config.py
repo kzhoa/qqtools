@@ -115,6 +115,29 @@ def test_get_lambda_lr_warning_mentions_standard_expr() -> None:
     assert "T_max" in message
 
 
+def test_get_lambda_lr_does_not_persist_expr_and_preserves_live_restore_descriptor() -> None:
+    from qqtools.plugins.qpipeline.runner.runner_utils.optim_setup import build_standard_restore_scheduler_descriptor
+
+    def _make_wrapped(expr: str) -> qWarmupScheduler:
+        opt = _make_sgd((1.0,))
+        with pytest.warns(FutureWarning, match=r"1\.6\.0"):
+            main = get_lambda_lr({"lr_lambda": expr}, opt)
+        return qWarmupScheduler(opt, warmup_steps=0, warmup_factor=1.0, main_scheduler=main)
+
+    saved = _make_wrapped("lambda s: 1.0")
+    assert not hasattr(saved.main_scheduler, "_qqtools_lr_lambda_expr")
+    ckpt_state = saved.state_dict()
+    assert "_qqtools_lr_lambda_expr" not in ckpt_state["main"]
+
+    sched_a = _make_wrapped("lambda s: 0.5 ** s")
+    sched_b = _make_wrapped("lambda s: 0.9 ** s")
+    assert build_standard_restore_scheduler_descriptor(sched_a) != build_standard_restore_scheduler_descriptor(sched_b)
+
+    sched_a.load_state_dict(ckpt_state)
+    sched_b.load_state_dict(ckpt_state)
+    assert build_standard_restore_scheduler_descriptor(sched_a) != build_standard_restore_scheduler_descriptor(sched_b)
+
+
 def _make_sgd(lrs=(1.0,)):
     params = [{"params": [torch.nn.Parameter(torch.zeros(1))], "lr": lr} for lr in lrs]
     return torch.optim.SGD(params)

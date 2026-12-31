@@ -11,15 +11,37 @@ from ...entry_utils.qema import normalize_concrete_device, qEMA
 from ...qlogger import qLogger
 
 
+def _topological_modules(model: nn.Module) -> list[nn.Module]:
+    order: list[nn.Module] = []
+    visited: set[int] = set()
+    stack: list[tuple[nn.Module, bool]] = [(model, False)]
+    while stack:
+        module, expanded = stack.pop()
+        if expanded:
+            order.append(module)
+            continue
+        module_id = id(module)
+        if module_id in visited:
+            continue
+        visited.add(module_id)
+        stack.append((module, True))
+        for child in reversed(list(module.children())):
+            if id(child) not in visited:
+                stack.append((child, False))
+    order.reverse()
+    return order
+
+
 @contextmanager
 def preserve_module_modes(model: nn.Module) -> Iterator[None]:
-    """Restore each submodule's training flag after evaluation, even on error."""
-    modes = [(module, module.training) for module in model.modules()]
+    """Restore each submodule's training mode after evaluation, even on error."""
+    modes = [(module, module.training) for module in _topological_modules(model)]
     try:
         yield
     finally:
         for module, training in modes:
-            module.training = training
+            if module.training != training:
+                module.train(training)
 
 
 def _unsupported(reason: str) -> ValueError:

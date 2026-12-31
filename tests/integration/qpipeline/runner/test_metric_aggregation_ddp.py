@@ -374,10 +374,32 @@ def _check_uneven_training_means(rank):
 
 def _check_rejected_losses(rank):
     x = torch.ones(1, 1, dtype=torch.float64)
-    for case in ("empty", "pair", "key", "missing", "detached", "nonscalar", "invalid", "zero", "accum", "change"):
+    for case in (
+        "empty",
+        "pair",
+        "single_empty",
+        "single_one",
+        "single_three",
+        "key",
+        "missing",
+        "detached",
+        "nonscalar",
+        "invalid",
+        "zero",
+        "accum",
+        "change",
+    ):
 
         def objective(out, _):
             pair = (out.sum(), 0 if case == "zero" else 1)
+            if case.startswith("single_"):
+                if rank == 0:
+                    if case == "single_empty":
+                        return ()
+                    if case == "single_one":
+                        return (out.sum(),)
+                    return (out.sum(), 2, 3)
+                return pair
             if rank == 0:
                 if case == "empty":
                     return {}
@@ -404,6 +426,21 @@ def _check_rejected_losses(rank):
             agent._train_one_batch(x, 2)
         torch.testing.assert_close(weight, before)
         assert agent.state.global_step == int(case == "change")
+
+    # Malformed single-loss sequences also fail under gradient accumulation on one rank.
+    for bad_seq in ((), (1,), (1, 2, 3)):
+
+        def accum_bad(out, _):
+            if rank == 0:
+                return tuple(out.sum() if idx == 0 else val for idx, val in enumerate(bad_seq))
+            return (out.sum(), 1)
+
+        agent, weight = _loss_agent(rank, accum_bad, accum_grad=2)
+        before = weight.detach().clone()
+        with pytest.raises(ValueError, match="must be a \\(value, count\\) pair|disable accumulation"):
+            agent._train_one_batch(x, 2)
+        torch.testing.assert_close(weight, before)
+        assert agent.state.global_step == 0
 
     # A bad numeric count has zero reporting weight before a failed tail flush.
     for bad in (float("nan"), 0):

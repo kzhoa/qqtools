@@ -20,6 +20,7 @@ from ...entry_utils.scheduler import (
     SCHEDULER_STEP_ON_VALID_END,
     NullOptimizer,
     _normalize_warmup_count,
+    get_lambda_lr_expr,
     is_disabled_scheduler_name,
     prepare_scheduler,
     qWarmupScheduler,
@@ -113,9 +114,7 @@ def build_standard_restore_scheduler_descriptor(scheduler: qWarmupScheduler | No
         None
         if scheduler is None or scheduler.main_scheduler is None
         else _freeze_primitive_state(scheduler.main_scheduler.state_dict()),
-        None
-        if scheduler is None or scheduler.main_scheduler is None
-        else getattr(scheduler.main_scheduler, "_qqtools_lr_lambda_expr", None),
+        None if scheduler is None or scheduler.main_scheduler is None else get_lambda_lr_expr(scheduler.main_scheduler),
         None if scheduler is None else tuple(normalize_comparable(float(lr)) for lr in scheduler.get_lr()),
     )
 

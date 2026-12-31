@@ -3,8 +3,16 @@
 ## Unreleased
 
 - **qpipeline training behavior change** ([migration guide](docs/guides/qpipeline.md#training-loss-and-counts)). Return a local mean and its effective count. Remove task-side DDP scaling before upgrading. The runner now uses that count for ordinary DDP steps and training reports, including unequal batches. For fixed-width `[N, 3]` MSE this corrects a threefold gradient error. A custom cubic example with counts 1 and 3 gives gradient 61.5 instead of 42 with equal rank weights or 91.5 with duplicate scaling.
-- Named loss pairs support independent denominators with accumulation disabled. The guide's example gives 8.5 for independent means and 7 for a shared per-graph mean. Each head has its own `loss.<name>` average. Invalid counts and entirely empty optimizer windows fail before updates. Built-in training means handle empty selections and no longer replace nonfinite predictions.
-- Legacy DDP loss arguments `natoms` and `batch_size` and extra `ComboLoss` keywords warn pending removal in 1.6.0. Operational level L0 from 1.5.5. Upgrade the package for new jobs, using one version across ranks. Checkpoint formats are unchanged. Existing jobs continue with zero interruption and no migration command.
+- Named loss pairs support independent denominators with accumulation disabled. The guide's example gives 8.5 for independent means and 7 for a shared per-graph mean. Each head has its own `loss.<name>` average. Invalid counts, malformed loss pairs, and entirely empty optimizer windows fail before updates. Built-in training means handle empty selections and no longer replace nonfinite predictions.
+- Built-in loss hyperparameters (`optim.loss_params` and per-head `params` in multi-head dict `optim.loss`) are now validated and passed through to built-in losses (`huber.delta`, `smooth_l1.beta`, `ce.label_smoothing`, `focal.alpha`/`gamma`). Previously ignored `loss_params` now activate or fail fast; set `loss_params: null` when overriding inherited parameterized configs to a parameterless loss. `optim.loss: comboloss` (and aliases), `parse_comboloss_params()`, `ComboLoss`, legacy DDP loss arguments `natoms`/`batch_size`, and extra `ComboLoss` keywords emit `FutureWarning` pending removal in 1.6.0 (`QQTOOLS-COMPAT-0047`–`0049`).
+- **qpipeline EMA, DDP, and resume updates**:
+  - Preserve DDP gradient synchronization across EMA evaluation (`ADR-QPIPELINE-0010`) and change the default `optim.ema_params.auto_offload` from `true` to `false`. Unchanged configs with EMA enabled now keep training weights in place and evaluate on the EMA copy, which may require GPU memory for a second model copy during evaluation unless `auto_offload: true` is set explicitly.
+  - Add `optim.ema_params.device` placement (`"cpu"` default or `"model"` co-located with training weights; mutually exclusive with `auto_offload: true`) and vectorized native `qEMA` updates.
+  - Pack DDP metric reductions, tighten runner startup and checkpoint tracker-policy validation, and skip mid-epoch resume batch I/O at the sampler layer for standard map-style `DataLoader`s.
+- **Retired APIs and removals**:
+  - `qPipeline.regist_extra_ckp_caches()`, `qPipeline.extra_ckp_caches`, and `train_runner(extra_ckp_caches=...)` now fail fast with `RuntimeError` until removal in 1.6.0 (`QQTOOLS-COMPAT-0046`); persist task state via `qTaskBase.state_dict()` or model `state_dict()`.
+  - Remove legacy `qqtools.plugins.qpipeline.middleware` (`bspm`, `ef`) and duplicate `qqtools.utils.AvgBank`.
+- Operational level L0 from 1.5.5. Upgrade the package for new jobs, using one version across ranks. Checkpoint formats are unchanged. Existing jobs continue with zero interruption and no migration command.
 
 ## v1.5.5
 

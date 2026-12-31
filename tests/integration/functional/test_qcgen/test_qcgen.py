@@ -503,8 +503,8 @@ def test_optim_json_loss_schema_structure_and_draft7_validation():
     }
 
     all_of = optim_schema["allOf"]
-    assert len(all_of) == 2
-    combo_cond, dict_cond = all_of
+    assert len(all_of) == 7
+    combo_cond, dict_cond = all_of[:2]
     combo_pattern = combo_cond["if"]["properties"]["loss"]["pattern"]
     assert combo_pattern == defs["loss_name_leaf"]["not"]["pattern"]
     for alias in COMPOSITE_ALIASES:
@@ -539,7 +539,11 @@ def test_optim_json_loss_schema_structure_and_draft7_validation():
     valid_payloads = [
         {**base_opt, "loss": "mse"},
         {**base_opt, "loss": "mse", "loss_params": None},
+        {**base_opt, "loss": "mse", "loss_params": {}},
         {**base_opt, "loss": "huber", "loss_params": {"delta": 0.2}},
+        {**base_opt, "loss": "smooth_l1", "loss_params": {"beta": 0.0}},
+        {**base_opt, "loss": "ce", "loss_params": {"label_smoothing": 0.1}},
+        {**base_opt, "loss": "focal", "loss_params": {"alpha": 0.25, "gamma": 0.0}},
         {
             **base_opt,
             "loss": "ComboLoss",
@@ -561,6 +565,16 @@ def test_optim_json_loss_schema_structure_and_draft7_validation():
         {**base_opt, "loss": None},
         {**base_opt, "loss": ""},
         {**base_opt, "loss": {}},
+        {**base_opt, "loss": "mse", "loss_params": {"delta": 1}},
+        {**base_opt, "loss": "MSE", "loss_params": {"delta": 1}},
+        {**base_opt, "loss": "huber", "loss_params": {"delta": 0}},
+        {**base_opt, "loss": "huber", "loss_params": {"delta": -1}},
+        {**base_opt, "loss": "huber", "loss_params": {"beta": 1.0}},
+        {**base_opt, "loss": "smooth_l1", "loss_params": {"beta": -0.1}},
+        {**base_opt, "loss": "ce", "loss_params": {"label_smoothing": 2}},
+        {**base_opt, "loss": "cross_entropy", "loss_params": {"label_smoothing": -0.1}},
+        {**base_opt, "loss": "focal", "loss_params": {"alpha": 0}},
+        {**base_opt, "loss": "focal_loss", "loss_params": {"gamma": -0.5}},
         {**base_opt, "loss": "mse", "loss_params": {"reduction": "sum"}},
         {**base_opt, "loss": "mse", "loss_params": {"reduction": 1}},
         {**base_opt, "loss": "comboloss"},
@@ -570,12 +584,105 @@ def test_optim_json_loss_schema_structure_and_draft7_validation():
         {**base_opt, "loss": "comboloss", "loss_params": {"force": {"name": "huber", "weight": 0.5}}},
         {**base_opt, "loss": {"energy": "comboloss"}},
         {**base_opt, "loss": {"force": {"name": "smooth_l1", "weight": 0.5}}},
+        {**base_opt, "loss": {"energy": {"name": "mse", "params": {"delta": 1}}}},
+        {**base_opt, "loss": {"energy": {"name": "huber", "params": {"delta": 0}}}},
+        {**base_opt, "loss": {"cls": {"name": "ce", "params": {"label_smoothing": 2}}}},
+        {**base_opt, "loss": {"cls": {"name": "FOCAL_LOSS", "params": {"alpha": 0}}}},
         {**base_opt, "loss": {"energy": "mse"}, "loss_params": {"delta": 0.1}},
     ]
     for payload in valid_payloads:
         assert validator.is_valid(payload), (payload, list(validator.iter_errors(payload)))
     for payload in invalid_payloads:
         assert not validator.is_valid(payload), payload
+
+
+def test_optim_json_builtin_loss_schema_matches_runtime_catalog():
+    import re
+
+    from qqtools.plugins.qpipeline._loss_catalog import (
+        CANONICAL_LOSS_PARAMS,
+        LEAF_LOSS_ALIASES,
+        RESERVED_LOSS_PARAM_KEYS,
+    )
+
+    optim_schema = _load_optim_schema()
+    defs = optim_schema["definitions"]
+    single_rules = optim_schema["allOf"][2:]
+    head_rules = defs["dict_loss_head"]["oneOf"][1]["allOf"]
+    assert len(single_rules) == len(head_rules) == 5
+
+    domain_schema = {
+        "positive": {"type": "number", "exclusiveMinimum": 0},
+        "nonnegative": {"type": "number", "minimum": 0},
+        "unit_interval": {"type": "number", "minimum": 0, "maximum": 1},
+    }
+
+    def _resolve_param_schema(rules: list[dict], field: str, loss_name: str) -> dict:
+        matched = []
+        for rule in rules:
+            pattern = rule["if"]["properties"][field]["pattern"]
+            if re.search(pattern, loss_name) is not None:
+                ref = rule["then"]["properties"]["loss_params" if field == "loss" else "params"]["$ref"]
+                matched.append(defs[ref.rsplit("/", 1)[-1]])
+        assert len(matched) == 1, (field, loss_name, matched)
+        return matched[0]
+
+    for canonical, specs in CANONICAL_LOSS_PARAMS.items():
+        expected_schema = (
+            {"type": ["object", "null"], "maxProperties": 0, "additionalProperties": False}
+            if not specs
+            else {
+                "type": ["object", "null"],
+                "additionalProperties": False,
+                "properties": {spec.name: domain_schema[spec.domain] for spec in specs},
+            }
+        )
+        for alias in LEAF_LOSS_ALIASES[canonical]:
+            for variant in (alias, alias.upper()):
+                assert _resolve_param_schema(single_rules, "loss", variant) == expected_schema
+                assert _resolve_param_schema(head_rules, "name", variant) == expected_schema
+
+    try:
+        import jsonschema
+    except ImportError:
+        return
+
+    import qqtools as qt
+    from qqtools.plugins.qpipeline.entry_utils.loss import prepare_loss
+
+    validator = jsonschema.Draft7Validator(optim_schema)
+    base_opt = {"optimizer": "adamw", "optimizer_params": {"lr": 1e-3}}
+    domain_samples = {
+        "positive": ([1e-6, 0.5, 2.0], [0, 0.0, -1.0, True]),
+        "nonnegative": ([0, 0.0, 0.5, 2.0], [-1e-6, -1.0, True]),
+        "unit_interval": ([0, 0.0, 0.25, 1, 1.0], [-0.01, 1.01, 2, True]),
+    }
+
+    def _runtime_accepts(optim_payload: dict) -> bool:
+        args = qt.qDict({"optim": optim_payload, "distributed": False})
+        try:
+            prepare_loss(args)
+        except (TypeError, ValueError):
+            return False
+        return True
+
+    for canonical, specs in CANONICAL_LOSS_PARAMS.items():
+        for alias in LEAF_LOSS_ALIASES[canonical]:
+            for variant in (alias, alias.upper()):
+                candidate_params: list[dict | None] = [None, {}, {"unknown_param": 1.0}]
+                for reserved in sorted(RESERVED_LOSS_PARAM_KEYS):
+                    candidate_params.append({reserved: 1.0})
+                for spec in specs:
+                    valid_vals, invalid_vals = domain_samples[spec.domain]
+                    for val in (*valid_vals, *invalid_vals):
+                        candidate_params.append({spec.name: val})
+
+                for params in candidate_params:
+                    single_payload = {**base_opt, "loss": variant, "loss_params": params}
+                    assert validator.is_valid(single_payload) is _runtime_accepts(single_payload), single_payload
+
+                    dict_payload = {**base_opt, "loss": {"head": {"name": variant, "params": params}}}
+                    assert validator.is_valid(dict_payload) is _runtime_accepts(dict_payload), dict_payload
 
 
 def test_qcgen_and_loss_catalog_import_remains_torch_free():

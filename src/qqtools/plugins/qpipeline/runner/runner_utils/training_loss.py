@@ -32,17 +32,15 @@ def _parse_terms(losses: Mapping[str, Any]) -> tuple[_Terms, bool]:
     invalid_count = False
     for key, item in entries.items():
         paired = isinstance(item, (tuple, list))
-        if named and (not paired or len(item) != 2):
+        if (named and not paired) or (paired and len(item) != 2):
             raise ValueError(f"{key} must be a (value, count) pair")
-        if paired and not item:
-            raise ValueError("Training loss cannot be an empty sequence")
         value = item[0] if paired else item
         if not isinstance(value, torch.Tensor):
             raise ValueError("task.batch_loss['loss'] must contain a torch.Tensor during training")
         if value.ndim or not value.is_floating_point() or not value.requires_grad:
             raise ValueError(f"{key} must be a differentiable floating-point scalar tensor")
 
-        raw_count = item[1] if paired and len(item) >= 2 else 1.0
+        raw_count = item[1] if paired else 1.0
         if getattr(raw_count, "ndim", 0) or getattr(raw_count, "requires_grad", False):
             raise ValueError(f"{key} requires a scalar count independent of gradients")
         count = float(qt.ensure_scala(raw_count))
