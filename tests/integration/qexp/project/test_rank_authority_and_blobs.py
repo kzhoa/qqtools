@@ -227,7 +227,7 @@ def test_blob_store_dedup_max_bytes_and_read_only_verification(tmp_path: Path) -
         blobs.read_json(corrupt_digest)
 
 
-def test_blob_gc_ab01_delete_and_refusals(tmp_path: Path) -> None:
+def test_blob_gc_delete_and_refusals(tmp_path: Path) -> None:
     layout, store, locks = _init_project(tmp_path)
     blobs = ProjectBlobStore(layout, storage=store, locks=locks)
 

@@ -628,7 +628,7 @@ def test_isolation_exports_and_import_purity() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_schema_codec_st07_canonical_parity_with_strict_json_codec() -> None:
+def test_schema_codec_canonical_parity_with_strict_json_codec() -> None:
     codec = SchemaCodec()
     strict = StrictJsonCodec(max_depth=16)
 

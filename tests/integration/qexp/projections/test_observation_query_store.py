@@ -722,7 +722,7 @@ def test_uninitialized_shards_degrade_honestly(tmp_path: Path) -> None:
         assert paused_ids == () and p_env.state is CoverageState.UNVERIFIED
 
 
-def test_separated_id_prefix_and_exact_name_lookups_d08(tmp_path: Path) -> None:
+def test_separated_id_prefix_and_exact_name_lookups(tmp_path: Path) -> None:
     _layout, _store, proj_store, _ts, _gs, _ptx, obs_index, _verifier, qstore = _setup_env(tmp_path)
     tid_id = kernel.TaskId("abcd00000001")
     tid_id_2 = kernel.TaskId("abcd00000002")

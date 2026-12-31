@@ -774,7 +774,7 @@ def test_dirty_scope_fence_reports_non_verified_coverage(tmp_path: Path) -> None
     assert status.coverage.state is not CoverageState.VERIFIED
 
 
-def test_r1_orphan_archive_corrupt_evidence_and_detached_cold_chain(
+def test_orphan_archive_corrupt_evidence_and_detached_cold_chain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fx = _build_fixture(tmp_path)
@@ -878,7 +878,7 @@ def test_r1_orphan_archive_corrupt_evidence_and_detached_cold_chain(
     assert any(w.startswith("archive_digest_mismatch") for w in tampered_view.warnings)
 
 
-def test_r1_raw_log_bytes_unreadable_and_retried_why(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_raw_log_bytes_unreadable_and_retried_why(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fx = _build_fixture(tmp_path)
     layout: project.ProjectLayout = fx["layout"]
     facade = QueryFacade(shared_root=fx["root"], process_wide_guard=True)
@@ -960,7 +960,7 @@ def test_r1_raw_log_bytes_unreadable_and_retried_why(tmp_path: Path, monkeypatch
     monkeypatch.setattr(project.ProjectTruthReader, "read_task", orig_read_task)
 
 
-def test_r1_project_status_machine_registration_truth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_project_status_machine_registration_truth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fx = _build_fixture(tmp_path)
     layout: project.ProjectLayout = fx["layout"]
     facade = QueryFacade(shared_root=fx["root"], process_wide_guard=True)
@@ -1020,7 +1020,7 @@ def test_r1_project_status_machine_registration_truth(tmp_path: Path, monkeypatc
     assert any(w.startswith("machine_registration_unreadable:gpu-retired") for w in st_bad.warnings)
 
 
-def test_r2_close_unconsumed_final_mismatch_guard_prop_and_machine_lock(
+def test_close_unconsumed_final_mismatch_guard_prop_and_machine_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fx = _build_fixture(tmp_path)
@@ -1226,7 +1226,7 @@ def test_r2_close_unconsumed_final_mismatch_guard_prop_and_machine_lock(
     monkeypatch.setattr(project, "validate_safe_attempt_log_path", orig_val)
 
 
-def test_r3_final_missing_field_implicit_latest_corrupt_and_zero_mutation_intercept(
+def test_final_missing_field_implicit_latest_corrupt_and_zero_mutation_intercept(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fx = _build_fixture(tmp_path)

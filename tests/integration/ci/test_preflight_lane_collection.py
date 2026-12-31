@@ -73,16 +73,16 @@ def test_parallel_preflight_unit_lanes_partition_tests_unit_with_exact_multiplic
     # Part B pure qexp parser test remains once in qexp-unit.
     bridge_prefix = "tests/unit/plugins/qpipeline/runner/test_qexp_progress_pull_bridge.py::"
     for name in (
-        "test_a2_27_qpipeline_validation_progress_visible_to_pull",
-        "test_r2_34_part_a_eval_runner_emits_explicit_stage_for_pull_log",
+        "test_qpipeline_validation_progress_visible_to_pull",
+        "test_eval_runner_emits_explicit_stage_for_pull_log",
     ):
         nodeid = bridge_prefix + name
         assert core_unit_counts[nodeid] == 1
         assert qexp_counts[nodeid] == 0
 
     part_b = (
-        "tests/unit/qexp/test_audit_r2_notify_progress.py::"
-        "test_r2_34_part_b_early_stop_preserves_observed_counters_and_clears_validation_stage"
+        "tests/unit/qexp/test_notify_progress_regressions.py::"
+        "test_early_stop_preserves_observed_counters_and_clears_validation_stage"
     )
     assert qexp_counts[part_b] == 1
     assert core_unit_counts[part_b] == 0

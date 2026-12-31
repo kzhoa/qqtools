@@ -1854,7 +1854,7 @@ def test_preemptible_go_gate_try_revoke_nonblocking_under_contention() -> None:
     assert _open_fd_count() == baseline_fds
 
 
-def test_r2_f5_busy_lock_yield_preserves_preemptible_go_gate_for_retry(tmp_path: Path) -> None:
+def test_busy_lock_yield_preserves_preemptible_go_gate_for_retry(tmp_path: Path) -> None:
     """Finding 5: BusyLockYield before activation checks must keep PreemptibleGoGate open for retry."""
     baseline_fds = _open_fd_count()
     owner = _current_owner_identity()

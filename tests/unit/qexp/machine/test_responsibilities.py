@@ -1100,7 +1100,7 @@ def test_supporting_pure_value_types() -> None:
     assert snap.summary.hot_count == 1
 
 
-def test_m2_state_specific_cross_field_invariants_and_round_trip() -> None:
+def test_state_specific_cross_field_invariants_and_round_trip() -> None:
     proc_dict = _make_process_identity()
     proc_payload = {
         "host_id": proc_dict.host_id.value,
@@ -1469,7 +1469,7 @@ def test_m2_state_specific_cross_field_invariants_and_round_trip() -> None:
         )
 
 
-def test_m11_resources_admission_role_matches_admitted_as_borrow() -> None:
+def test_resources_admission_role_matches_admitted_as_borrow() -> None:
     for role, flag in (("borrow", False), ("primary", True)):
         with pytest.raises(ResponsibilityTransitionError) as exc_info:
             ResponsibilityResources(
@@ -1486,7 +1486,7 @@ def test_m11_resources_admission_role_matches_admitted_as_borrow() -> None:
         assert exc_info.value.code == "admission_role_borrow_mismatch"
 
 
-def test_m2_r3_unstarted_and_local_exit_proof_strictly_separated() -> None:
+def test_unstarted_and_local_exit_proof_strictly_separated() -> None:
     # Helper distinguishes strict unstarted_closed=True marker only.
     assert resp_mod._is_unstarted_exit_proof({"unstarted_closed": True}) is True
     assert resp_mod._is_unstarted_exit_proof({"unstarted_closed": True, "aborted_digest": _DIGEST_A.value}) is True

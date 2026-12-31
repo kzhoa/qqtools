@@ -694,7 +694,7 @@ def test_arming_crash_3c_cancelled_task_and_retired_machine_roll_back(tmp_path: 
     assert env_c.tasks.read_task(_TASK_NEW).scheduling.gather is None  # type: ignore[union-attr]
 
 
-def test_expected_gather_generation_ab01_guard(tmp_path: Path) -> None:
+def test_expected_gather_generation_guard(tmp_path: Path) -> None:
     env = _make_env(tmp_path)
 
     # Uninitialized synthetic IDLE (gen=0) vs expected_gather_generation=1
@@ -867,9 +867,7 @@ def test_strict_lock_order_no_rank_inversions(tmp_path: Path) -> None:
     env.locks.assert_stack_empty()
 
 
-def test_reconcile_ab01_race_after_plan_zero_scope_fence_writes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_reconcile_race_after_plan_zero_scope_fence_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env = _make_env(tmp_path)
     actor = _cli_actor()
 

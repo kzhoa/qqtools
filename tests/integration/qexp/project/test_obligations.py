@@ -352,7 +352,7 @@ def test_commit_obligation_step_cas_conflicts_progression_and_retirement(tmp_pat
     assert replay.status == "already_terminal"
 
 
-def test_confirm_outbox_tail_ab02_quiescence_and_concurrency(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_confirm_outbox_tail_quiescence_and_concurrency(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _, _, _, store = _make_store(tmp_path)
 
     with read_only_guard("tail_empty"):
@@ -447,7 +447,7 @@ def test_confirm_outbox_tail_ab02_quiescence_and_concurrency(tmp_path: Path, mon
     assert raced.reason is not None
 
 
-def test_p0_1_crash_atomic_pending_sync_recovery_all_three_ops(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_crash_atomic_pending_sync_recovery_all_three_ops(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     layout, storage, locks, store = _make_store(tmp_path)
     pending_path = layout.obligation_outbox_dir / OBLIGATION_PENDING_SYNC_FILENAME
 
@@ -568,7 +568,7 @@ def test_p0_1_crash_atomic_pending_sync_recovery_all_three_ops(tmp_path: Path, m
     assert (layout.obligation_retired_dir / "obl-crash-1.1.json").is_file()
 
 
-def test_p0_1_pending_sync_with_absent_item_cleans_up(tmp_path: Path) -> None:
+def test_pending_sync_with_absent_item_cleans_up(tmp_path: Path) -> None:
     layout, storage, _, store = _make_store(tmp_path)
     pending_path = layout.obligation_outbox_dir / OBLIGATION_PENDING_SYNC_FILENAME
     storage.ensure_directory(layout.obligation_outbox_dir, mode=0o755)
@@ -591,7 +591,7 @@ def test_p0_1_pending_sync_with_absent_item_cleans_up(tmp_path: Path) -> None:
     assert store.confirm_outbox_tail(now_utc=_T0).confirmed_global_empty is True
 
 
-def test_p1_5_non_blocking_wait_scope_enforced_strictly(tmp_path: Path) -> None:
+def test_non_blocking_wait_scope_enforced_strictly(tmp_path: Path) -> None:
     layout, storage, _, store = _make_store(tmp_path)
     empty_digest = Digest(canonical_json_digest({}))
 
@@ -702,7 +702,7 @@ def test_p1_5_non_blocking_wait_scope_enforced_strictly(tmp_path: Path) -> None:
     assert proof.idle_blocking is True
 
 
-def test_p1_6_capability_and_drain_policy_enforcement(tmp_path: Path) -> None:
+def test_capability_and_drain_policy_enforcement(tmp_path: Path) -> None:
     _, _, _, store = _make_store(tmp_path)
 
     # actor=None forbidden on all write/reconcile entry points.
@@ -796,7 +796,7 @@ def test_p1_6_capability_and_drain_policy_enforcement(tmp_path: Path) -> None:
         )
 
 
-def test_p1_8_retirement_archive_canonical_conflict_and_identical_retry(tmp_path: Path) -> None:
+def test_retirement_archive_canonical_conflict_and_identical_retry(tmp_path: Path) -> None:
     layout, storage, _, store = _make_store(tmp_path)
     enq = store.enqueue_obligation(
         obligation_id=OperationId("obl-ret"),
@@ -867,7 +867,7 @@ def test_p1_8_retirement_archive_canonical_conflict_and_identical_retry(tmp_path
     assert store.read_obligation_outbox().active_slot_count == 0
 
 
-def test_p2_11_marker_kinds_exact_schema_and_immutable_locators(tmp_path: Path) -> None:
+def test_marker_kinds_exact_schema_and_immutable_locators(tmp_path: Path) -> None:
     layout, _, _, store = _make_store(tmp_path)
 
     for bad_payload in (
@@ -997,7 +997,7 @@ def test_p2_11_marker_kinds_exact_schema_and_immutable_locators(tmp_path: Path) 
     assert not layout.obligation_item_dir(OperationId("obl-fenced")).exists()
 
 
-def test_r2_p1_2_outbox_index_overflow_and_active_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_outbox_index_overflow_and_active_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     layout, storage, locks, store = _make_store(tmp_path)
 
     # Seed 40 real data pages (long target_ids force > 32 pages and > OBLIGATION_OUTBOX_HEAD_MAX_BYTES inline).
@@ -1106,7 +1106,7 @@ def test_r2_p1_2_outbox_index_overflow_and_active_cap(tmp_path: Path, monkeypatc
     assert not layout.obligation_item_dir(OperationId("obl-over-cap")).exists()
 
 
-def test_r2_p1_3_terminal_item_before_retirement_archive_prevents_poisoning(
+def test_terminal_item_before_retirement_archive_prevents_poisoning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     layout, storage, locks, store = _make_store(tmp_path)
@@ -1197,9 +1197,7 @@ def test_r2_p1_3_terminal_item_before_retirement_archive_prevents_poisoning(
     assert recoverer.read_obligation_outbox().active_slot_count == 0
 
 
-def test_r2_p1_4_pending_sync_drain_auth_blocks_non_drain_recovery(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_pending_sync_drain_auth_blocks_non_drain_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     layout, storage, locks, store = _make_store(tmp_path)
     pending_path = layout.obligation_outbox_dir / OBLIGATION_PENDING_SYNC_FILENAME
 

@@ -1802,7 +1802,7 @@ def test_cpu_lane_blocks_preemptible_go_and_post_write_expiry_keeps_armed(
 # ---------------------------------------------------------------------------
 
 
-def test_m1_fsync_failure_invalidates_admission_and_cross_instance_revalidation(
+def test_fsync_failure_invalidates_admission_and_cross_instance_revalidation(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -1946,7 +1946,7 @@ def _advance_to_terminating(ledger: CapacityLedger, acq_id: AcquisitionId) -> Lo
     return t4.record
 
 
-def test_m2_tampered_terminating_as_exit_or_reserved_fails_closed(
+def test_tampered_terminating_as_exit_or_reserved_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -2103,7 +2103,7 @@ def test_m2_tampered_terminating_as_exit_or_reserved_fails_closed(
     )
 
 
-def test_m2_tampered_shared_settled_record_blocks_census_and_admission(
+def test_tampered_shared_settled_record_blocks_census_and_admission(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -2127,7 +2127,7 @@ def test_m2_tampered_shared_settled_record_blocks_census_and_admission(
     assert rej.reason == MachineReasonCode.CAPACITY_UNCERTAIN.to_reason_ref()
 
 
-def test_m5_strict_exit_receipt_and_unknown_outcome_validation(
+def test_strict_exit_receipt_and_unknown_outcome_validation(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -2199,7 +2199,7 @@ def test_m5_strict_exit_receipt_and_unknown_outcome_validation(
     assert paths.preemptible_lease_file.exists()
 
 
-def test_m6_failed_conditional_unlink_fails_closed(
+def test_failed_conditional_unlink_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -2276,7 +2276,7 @@ def test_m6_failed_conditional_unlink_fails_closed(
     assert ledger.census_summary().capacity_uncertain is True
 
 
-def test_m9_hard_4096_cap_and_tmp_symlink_rejected(
+def test_hard_4096_cap_and_tmp_symlink_rejected(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -2420,7 +2420,7 @@ def test_m9_hard_4096_cap_and_tmp_symlink_rejected(
             bad_path.unlink()
 
 
-def test_m10_read_census_readonly_cache_reuse_and_check7_short_circuit(
+def test_read_census_readonly_cache_reuse_and_check7_short_circuit(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -2487,14 +2487,14 @@ def test_m10_read_census_readonly_cache_reuse_and_check7_short_circuit(
     assert json_reads == 1
 
 
-def test_m11_provisional_request_admission_role_consistency() -> None:
+def test_provisional_request_admission_role_consistency() -> None:
     for role, flag in (("borrow", False), ("primary", True)):
         with pytest.raises(ValidationError) as exc_info:
             _gpu_req(admission_role=role, admitted_as_borrow=flag)
         assert exc_info.value.code == "admission_role_borrow_mismatch"
 
 
-def test_m2_r3_live_and_terminating_reject_unstarted_exit_proof_and_tampered_disk(
+def test_live_and_terminating_reject_unstarted_exit_proof_and_tampered_disk(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -2715,7 +2715,7 @@ def test_m2_r3_live_and_terminating_reject_unstarted_exit_proof_and_tampered_dis
 # ---------------------------------------------------------------------------
 
 
-def test_r1_p0_1_slot_first_install_crash_resume_loss_and_legacy_cutover(
+def test_slot_first_install_crash_resume_loss_and_legacy_cutover(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -2854,7 +2854,7 @@ def test_r1_p0_1_slot_first_install_crash_resume_loss_and_legacy_cutover(
             assert os.path.lexists(legacy_path)
 
 
-def test_r1_p1_2_runtime_and_generation_fence_all_mutations_and_fresh_ledger(
+def test_runtime_and_generation_fence_all_mutations_and_fresh_ledger(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -2981,7 +2981,7 @@ def test_r1_p1_2_runtime_and_generation_fence_all_mutations_and_fresh_ledger(
             assert paths.preemptible_lease_file.read_bytes() == expected_bytes
 
 
-def test_r1_p1_3_immutable_preparing_facts_block_refreshed_activation(
+def test_immutable_preparing_facts_block_refreshed_activation(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -3074,7 +3074,7 @@ def test_r1_p1_3_immutable_preparing_facts_block_refreshed_activation(
     assert paths.preemptible_lease_file.read_bytes() == preparing_bytes
 
 
-def test_r1_p1_4_pure_gpu_reresolution_and_no_fallback(
+def test_pure_gpu_reresolution_and_no_fallback(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -3182,7 +3182,7 @@ def test_r1_p1_4_pure_gpu_reresolution_and_no_fallback(
     assert isinstance(act2, PreemptibleActivated)
 
 
-def test_r1_p1_5_guardian_scope_mismatch_rejected_activation_and_decode(
+def test_guardian_scope_mismatch_rejected_activation_and_decode(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -3277,7 +3277,7 @@ def test_r1_p1_5_guardian_scope_mismatch_rejected_activation_and_decode(
     assert PreemptibleLease.from_dict(ok_armed).process_identity == good_pi
 
 
-def test_r1_p1_8_strict_exit_receipt_phase_witness_retry_and_replay(
+def test_strict_exit_receipt_phase_witness_retry_and_replay(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -3477,7 +3477,7 @@ def test_r1_p1_8_strict_exit_receipt_phase_witness_retry_and_replay(
     assert rej_run.detail == "exit_receipt_unstarted_forbidden_after_running"
 
 
-def test_r1_p2_12_and_13_active_slot_write_failure_borrow_and_single_parent_sync(
+def test_active_slot_write_failure_borrow_and_single_parent_sync(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -3616,7 +3616,7 @@ def test_r1_p2_12_and_13_active_slot_write_failure_borrow_and_single_parent_sync
         assert reused.reason == MachineReasonCode.BORROW_GRANT_CONSUMED.to_reason_ref()
 
 
-def test_r2_f1_f2_f6_f8_f9_capacity_and_bootstrap_regressions(
+def test_capacity_and_bootstrap_regressions(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -3790,7 +3790,7 @@ def test_r2_f1_f2_f6_f8_f9_capacity_and_bootstrap_regressions(
     assert cap_exc_2.value.code == "invalid_capabilities"
 
 
-def test_r3_f1_late_identity_corrupt_gen_latch_and_f8_locked_update_bootstrap(
+def test_late_identity_corrupt_gen_latch_and_locked_update_bootstrap(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:

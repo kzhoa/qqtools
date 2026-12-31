@@ -224,7 +224,7 @@ def test_projection_leaf_lock_rank_and_paths(tmp_path: Path) -> None:
         ("dependency", ScopeKey("dep:graph"), "dependency", ScopeKey("dep:00")),
     ],
 )
-def test_ab03_catalog_fence_gap_refuses_verified(
+def test_catalog_fence_gap_refuses_verified(
     tmp_path: Path,
     domain: str,
     catalog_scope: ScopeKey,

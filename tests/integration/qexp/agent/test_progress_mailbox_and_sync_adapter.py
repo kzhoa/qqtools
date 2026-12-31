@@ -221,7 +221,7 @@ def _v3_payload(local_seq: int, *, step: int | None = None) -> dict[str, Any]:
     }
 
 
-def test_p1_monotonic_progress_seq_emission_and_dedup(tmp_path: Path) -> None:
+def test_monotonic_progress_seq_emission_and_dedup(tmp_path: Path) -> None:
     assert PROGRESS_SEQ_STRIDE == 1_000_000_000
     assert MAX_SIGNED_INT64 == (1 << 63) - 1
     assert PROGRESS_MAILBOX_SDK_MAX_BYTES == 8_192
@@ -254,7 +254,7 @@ def test_p1_monotonic_progress_seq_emission_and_dedup(tmp_path: Path) -> None:
     assert batch2[0].progress_seq == 3 * PROGRESS_SEQ_STRIDE + 11
 
 
-def test_p2_restart_startup_sequence_suppresses_local_seq_regression(tmp_path: Path) -> None:
+def test_restart_startup_sequence_suppresses_local_seq_regression(tmp_path: Path) -> None:
     ref = _make_ref(tmp_path, 2)
     assert ref.mailbox_path is not None
     assert compute_progress_seq(6, 1) > compute_progress_seq(5, 999)  # type: ignore[operator]
@@ -272,7 +272,7 @@ def test_p2_restart_startup_sequence_suppresses_local_seq_regression(tmp_path: P
     assert second[0].progress_seq > first[0].progress_seq
 
 
-def test_p3_fair_round_robin_capped_at_four_per_tick(tmp_path: Path) -> None:
+def test_fair_round_robin_capped_at_four_per_tick(tmp_path: Path) -> None:
     refs = [_make_ref(tmp_path, i) for i in range(10)]
     for i, ref in enumerate(refs):
         assert ref.mailbox_path is not None
@@ -294,7 +294,7 @@ def test_p3_fair_round_robin_capped_at_four_per_tick(tmp_path: Path) -> None:
     assert seen == {r.attempt_id.value for r in refs}
 
 
-def test_p4_error_isolation_symlink_oversized_corrupt_missing(tmp_path: Path) -> None:
+def test_error_isolation_symlink_oversized_corrupt_missing(tmp_path: Path) -> None:
     r_sym = _make_ref(tmp_path, 0)
     r_big = _make_ref(tmp_path, 1)
     r_bad = _make_ref(tmp_path, 2)
@@ -325,7 +325,7 @@ def test_p4_error_isolation_symlink_oversized_corrupt_missing(tmp_path: Path) ->
     assert r_ok.attempt_key not in reader.last_errors
 
 
-def test_p5_int64_overflow_latches_and_emits_reason_and_forget_clears(tmp_path: Path) -> None:
+def test_int64_overflow_latches_and_emits_reason_and_forget_clears(tmp_path: Path) -> None:
     assert compute_progress_seq(0, 1) is None
     assert compute_progress_seq(1, -1) is None
     assert compute_progress_seq(1, PROGRESS_SEQ_STRIDE) is None
@@ -364,7 +364,7 @@ def test_p5_int64_overflow_latches_and_emits_reason_and_forget_clears(tmp_path: 
     assert recovered[0].local_seq == 1
 
 
-def test_p6_subprocess_isolated_import_guards() -> None:
+def test_subprocess_isolated_import_guards() -> None:
     repo_src = str(Path(os.path.abspath(__file__)).parents[4] / "src")
     env = dict(os.environ)
     env["PYTHONPATH"] = repo_src
@@ -815,7 +815,7 @@ def test_responsibility_sink_all_5_methods_and_stale_completion(
         assert lane.stop(join_timeout_s=1.0) is True
 
 
-def test_p0_1_busy_lock_yield_preserved_across_supervisor_and_cleanup(
+def test_busy_lock_yield_preserved_across_supervisor_and_cleanup(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     paths, ledger = _make_ledger(monkeypatch, tmp_path)
@@ -921,9 +921,7 @@ def test_p0_1_busy_lock_yield_preserved_across_supervisor_and_cleanup(
         assert lane.stop(join_timeout_s=1.0) is True
 
 
-def test_p1_10_supervisor_and_sync_sink_share_semantic_inflight_keys(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_supervisor_and_sync_sink_share_semantic_inflight_keys(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     paths, ledger = _make_ledger(monkeypatch, tmp_path)
     lane = LocalCommitLane(ledger)
     port = _FakeProjectPort()
@@ -985,9 +983,7 @@ def test_p1_10_supervisor_and_sync_sink_share_semantic_inflight_keys(
         assert lane.stop(join_timeout_s=1.0) is True
 
 
-def test_p2_12_stale_completion_checks_binding_key_and_enabled_state(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_stale_completion_checks_binding_key_and_enabled_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     _, ledger = _make_ledger(monkeypatch, tmp_path)
     lane = LocalCommitLane(ledger)
     try:
@@ -1123,9 +1119,7 @@ def test_p2_12_stale_completion_checks_binding_key_and_enabled_state(
         assert lane.stop(join_timeout_s=1.0) is True
 
 
-def test_p2_10_shared_op_id_distinct_acquisitions_reverse_order(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_shared_op_id_distinct_acquisitions_reverse_order(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     _, ledger = _make_ledger(monkeypatch, tmp_path)
     lane = LocalCommitLane(ledger)
     try:
@@ -1250,7 +1244,7 @@ def _advance_to_live(
     return acq_id, task_id, attempt_id
 
 
-def test_p1_8_observe_scope_state_verified_vs_stale_end_to_end(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_observe_scope_state_verified_vs_stale_end_to_end(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     paths, ledger = _make_ledger(monkeypatch, tmp_path)
     lane = LocalCommitLane(ledger)
     port = _FakeProjectPort()
@@ -1340,9 +1334,7 @@ def test_p1_8_observe_scope_state_verified_vs_stale_end_to_end(monkeypatch: pyte
         assert lane.stop(join_timeout_s=1.0) is True
 
 
-def test_p0_1_empty_census_then_locked_refresh_is_not_quiescent(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_empty_census_then_locked_refresh_is_not_quiescent(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     paths, ledger = _make_ledger(monkeypatch, tmp_path)
     lane = LocalCommitLane(ledger)
     port = _FakeProjectPort()
@@ -1442,7 +1434,7 @@ def test_p0_1_empty_census_then_locked_refresh_is_not_quiescent(
         ),
     ],
 )
-def test_r3_p1_5_invalid_observe_payloads_clear_observation_and_reschedule(
+def test_invalid_observe_payloads_clear_observation_and_reschedule(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     case_name: str,
@@ -1535,9 +1527,7 @@ def test_r3_p1_5_invalid_observe_payloads_clear_observation_and_reschedule(
         assert lane.stop(join_timeout_s=1.0) is True
 
 
-def test_r3_p1_5_supervisor_rejects_observe_attempt_missing_verdict(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_supervisor_rejects_observe_attempt_missing_verdict(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     paths, ledger = _make_ledger(monkeypatch, tmp_path)
     lane = LocalCommitLane(ledger)
     port = _FakeProjectPort()
@@ -1577,9 +1567,7 @@ def test_r3_p1_5_supervisor_rejects_observe_attempt_missing_verdict(
         assert lane.stop(join_timeout_s=1.0) is True
 
 
-def test_r3_p2_7_binding_enabled_resolver_requires_binding_resolver(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_binding_enabled_resolver_requires_binding_resolver(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     _, ledger = _make_ledger(monkeypatch, tmp_path)
     lane = LocalCommitLane(ledger)
     try:

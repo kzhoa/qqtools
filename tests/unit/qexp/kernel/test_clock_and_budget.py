@@ -322,7 +322,7 @@ def test_evaluate_clock_capability_conflict_degradation_and_priority() -> None:
     assert ClockCapability(ClockCapabilityStatus.HEALTHY, "healthy", None).is_healthy is False
 
 
-def test_t4_randomized_clock_degradation_properties() -> None:
+def test_randomized_clock_degradation_properties() -> None:
     rng = random.Random(20261220)
     for idx in range(200):
         skew_limit = rng.uniform(0.05, 2.0)
@@ -799,7 +799,7 @@ def test_work_budget_first_overrun_exemption_and_admitted_context() -> None:
         assert after.bytes_consumed == before.bytes_consumed + 10
 
 
-def test_t5_randomized_interleaved_budget_conservation() -> None:
+def test_randomized_interleaved_budget_conservation() -> None:
     rng = random.Random(20261220)
     for _trial in range(50):
         now = [0]

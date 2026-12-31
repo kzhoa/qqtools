@@ -1490,7 +1490,7 @@ def test_stalled_epoch_fsync_respects_single_shutdown_deadline_and_monotonic_gua
     assert store_c.read().active is False
 
 
-def test_i1_pause_during_tag_rewrite_and_idle_clear_excludes_b_serves_a(
+def test_pause_during_tag_rewrite_and_idle_clear_excludes_b_serves_a(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1718,7 +1718,7 @@ def test_i1_pause_during_tag_rewrite_and_idle_clear_excludes_b_serves_a(
         new_port_c.close()
 
 
-def test_i2a_stalled_assignment_and_idle_writes_and_epoch_read_stay_bounded(
+def test_stalled_assignment_and_idle_writes_and_epoch_read_stay_bounded(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2039,7 +2039,7 @@ def test_i2c_isolated_final_deactivation_failure_reports_timeout_and_retries_on_
     assert on_disk_2 is not None and on_disk_2.mode == "stop_epoch" and on_disk_2.active is False
 
 
-def test_i2a_cold_slot_lease_creation_bounded_under_fsync_stall(
+def test_cold_slot_lease_creation_bounded_under_fsync_stall(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2361,7 +2361,7 @@ _INVOKED_WORKER_STUB_BODY = """
         (1, "request_before_deadline", True, False),
     ],
 )
-def test_i2a_interrupted_sending_frame_enforces_request_and_stop_cutoffs(
+def test_interrupted_sending_frame_enforces_request_and_stop_cutoffs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     initial_bytes: int,
@@ -2472,7 +2472,7 @@ def test_i2a_interrupted_sending_frame_enforces_request_and_stop_cutoffs(
         (1, "request_before_deadline", True, False),
     ],
 )
-def test_i2a_two_slot_poll_straddling_cutoff_fences_second_slot(
+def test_two_slot_poll_straddling_cutoff_fences_second_slot(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     initial_bytes: int,
@@ -2618,7 +2618,7 @@ def test_i2a_two_slot_poll_straddling_cutoff_fences_second_slot(
 
 
 @pytest.mark.parametrize("phase", ["initial_flush", "poll_resume"])
-def test_i2a_multi_send_short_write_stops_at_deadline_mid_flush(
+def test_multi_send_short_write_stops_at_deadline_mid_flush(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     phase: str,
@@ -2720,7 +2720,7 @@ def test_i2a_multi_send_short_write_stops_at_deadline_mid_flush(
         (1, False),
     ],
 )
-def test_i2a_sending_past_overdue_never_strands_slot_and_enforces_deadline(
+def test_sending_past_overdue_never_strands_slot_and_enforces_deadline(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     initial_bytes: int,

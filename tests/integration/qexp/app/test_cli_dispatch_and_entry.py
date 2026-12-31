@@ -1832,7 +1832,7 @@ def test_cli_cwd_and_manifest_ancestor_discovery_notices_and_fail_closed(
     assert "Project:" not in err_help
 
 
-def test_phase1b_cli_env_capture_replay_clone_and_group_live_progress_precedence(
+def test_cli_env_capture_replay_clone_and_group_live_progress_precedence(
     cli_world: tuple[Path, Path, Path],
 ) -> None:
     from qqtools.plugins.qexp.machine import MachineIdentity

@@ -752,7 +752,7 @@ def test_unchanged_runtime_id_rejected_before_mutation(tmp_path: Path) -> None:
     assert MachineIdentity(paths).load_readonly().runtime_id.value == rid  # type: ignore[union-attr]
 
 
-def test_r2_03_surviving_generation_blocks_unchanged_and_conflicting_runtime_id(tmp_path: Path) -> None:
+def test_surviving_generation_blocks_unchanged_and_conflicting_runtime_id(tmp_path: Path) -> None:
     same_seed = "1" * 64
     fresh_seed = "f" * 64
     # (a) identity.json deleted while current-generation.json + lifecycle + valid empty lease remain.
@@ -799,7 +799,7 @@ def test_r2_03_surviving_generation_blocks_unchanged_and_conflicting_runtime_id(
     assert not p_conflict.replacement_transaction_file.exists()
 
 
-def test_r2_04_hardlinked_worker_slot_fails_closed(tmp_path: Path) -> None:
+def test_hardlinked_worker_slot_fails_closed(tmp_path: Path) -> None:
     paths = _paths(tmp_path, "hardlink-slot")
     _install_healthy(paths)
     paths.isolation_dir.mkdir(parents=True, exist_ok=True)

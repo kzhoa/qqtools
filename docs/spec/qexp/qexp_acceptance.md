@@ -21,7 +21,7 @@ Governing budgets (Linux, Python 3.13, healthy local storage, default 120s bound
 | Budget / Gate | Limit | Enforcement / Live Path |
 | --- | --- | --- |
 | Format-7 static architecture & lock-rank gates | Fast unit gate | `tests/unit/qexp/gates/` (`test_layer_dag.py`, `test_l4_boundaries.py`, `test_lock_ranks.py`) & `tests/unit/qexp/project/test_group_control_boundaries.py` |
-| Return-to-convergence (4 healthy-storage Attempts) | < 15 s | Real-process 4-Attempt cross-restart convergence assertion (`elapsed < 15.0`) in `tests/integration/qexp/p0/test_execution_lifecycle.py`; do not raise to accept failures |
+| Return-to-convergence (4 healthy-storage Attempts) | < 15 s | Real-process 4-Attempt cross-restart convergence assertion (`elapsed < 15.0`) in `tests/integration/qexp/protocols/test_execution_lifecycle.py`; do not raise to accept failures |
 | Representative lifecycle performance target | ≤ 90 s (target) | `tests/integration/qexp/test_agent_lifecycle_independence.py` enforces individual convergence deadlines; `scripts/qexp_integration_gate.py` applies the aggregate hard deadline below (no separately enforced 90 s lifecycle gate) |
 | Complete `qexp-integration` aggregate gate | ≤ 600 s soft / 1200 s hard | `scripts/qexp_integration_gate.py` (`DEFAULT_BUDGET_SECONDS = 600.0`, `DEFAULT_HARD_TIMEOUT_SECONDS = 1200.0`, local `ordinary` + serial `epoch_io` + `lifecycle` phases; CI shards preserve 2-phase `ordinary` + `lifecycle`) |
 
@@ -46,7 +46,7 @@ Invariants:
   - `LI-07`: `test_li07_cold_start_and_dynamic_bindings_isolate_identity`
   - `LI-08`: `test_li08_offline_cancellation_is_honored`
   - `LI-09`: *Unmapped* (no `LI-09` test label currently exists under `tests/`).
-- Additional lifecycle coverage (global idle exit in `tests/integration/qexp/test_agent_lifecycle_independence.py` and `tests/integration/qexp/agent/test_reactor.py`, storage/capacity outage isolation, and protocol contracts) remains enforced across `tests/integration/qexp/test_agent_lifecycle_independence.py`, `tests/integration/qexp/p0/`, and `tests/integration/qexp/`.
+- Additional lifecycle coverage (global idle exit in `tests/integration/qexp/test_agent_lifecycle_independence.py` and `tests/integration/qexp/agent/test_reactor.py`, storage/capacity outage isolation, and protocol contracts) remains enforced across `tests/integration/qexp/test_agent_lifecycle_independence.py`, `tests/integration/qexp/protocols/`, and `tests/integration/qexp/`.
 
 ## Format-7 cleanup upgrade from 1.5.1
 

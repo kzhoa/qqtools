@@ -914,7 +914,7 @@ def test_guard_errors_never_swallowed(tmp_path: Path, monkeypatch: pytest.Monkey
         monkeypatch.undo()
 
 
-def test_r1_health_and_doctor_strictness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_health_and_doctor_strictness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env = _setup_machine_and_project(tmp_path)
     _rebuild_clean_scopes(env)
     paths: MachinePaths = env["paths"]
@@ -995,7 +995,7 @@ def test_r1_health_and_doctor_strictness(tmp_path: Path, monkeypatch: pytest.Mon
     assert not paths.local_admission_lock.exists()
 
 
-def test_r1_format_operation_locks_and_prelaunch_contradictions(tmp_path: Path) -> None:
+def test_format_operation_locks_and_prelaunch_contradictions(tmp_path: Path) -> None:
     env = _setup_machine_and_project(tmp_path)
     _rebuild_clean_scopes(env)
     paths: MachinePaths = env["paths"]
@@ -1112,7 +1112,7 @@ def test_r1_format_operation_locks_and_prelaunch_contradictions(tmp_path: Path) 
     assert obs_con.coverage.verdict is ProofVerdict.CORRUPT
 
 
-def test_r2_evidence_strict_validation_and_require_lock(tmp_path: Path) -> None:
+def test_evidence_strict_validation_and_require_lock(tmp_path: Path) -> None:
     from qqtools.plugins.qexp.machine import BusyLockYield
 
     env = _setup_machine_and_project(tmp_path)
@@ -1230,7 +1230,7 @@ def test_r2_evidence_strict_validation_and_require_lock(tmp_path: Path) -> None:
     assert not schema_lock.exists()
 
 
-def test_r3_evidence_field_invariants(tmp_path: Path) -> None:
+def test_evidence_field_invariants(tmp_path: Path) -> None:
     env = _setup_machine_and_project(tmp_path)
     paths: MachinePaths = env["paths"]
     pid: ProjectId = env["proj_ident"].project_id

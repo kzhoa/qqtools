@@ -975,7 +975,7 @@ def test_m3d_bootstrap_recovery_rejects_surviving_generation_without_identity(
 
 @pytest.mark.parametrize("legacy_leaf", ["ownership.json", "demand.json", "state.json"])
 @pytest.mark.parametrize("as_symlink", [False, True])
-def test_p0_identity_rejects_legacy_idle_markers_on_existing_runtime(
+def test_identity_rejects_legacy_idle_markers_on_existing_runtime(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     legacy_leaf: str,
@@ -1007,7 +1007,7 @@ def test_p0_identity_rejects_legacy_idle_markers_on_existing_runtime(
         assert legacy_path.read_text(encoding="utf-8") == "{}"
 
 
-def test_p0_preemptible_lease_bootstrap_marker_validation(
+def test_preemptible_lease_bootstrap_marker_validation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1050,7 +1050,7 @@ def test_p0_preemptible_lease_bootstrap_marker_validation(
     assert sym_exc.value.code == "preemptible_lease_bootstrap_corrupt"
 
 
-def test_r2_f4_lease_bootstrap_marker_blocks_identity_recovery_republication(
+def test_lease_bootstrap_marker_blocks_identity_recovery_republication(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

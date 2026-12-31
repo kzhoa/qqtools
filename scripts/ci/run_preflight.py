@@ -173,15 +173,15 @@ def _common_commands() -> tuple[tuple[str, ...], ...]:
     )
 
 
-def _representative_p0_command() -> tuple[str, ...]:
+def _representative_protocol_command() -> tuple[str, ...]:
     return (
         PYTHON,
         "-m",
         "pytest",
         "tests/integration/qexp/test_entrypoint_isolation.py",
-        "tests/integration/qexp/p0/test_storage_cas_and_mount.py",
-        "tests/integration/qexp/p0/test_project_truth_and_protocols.py",
-        "tests/integration/qexp/p0/test_agent_protocols.py",
+        "tests/integration/qexp/protocols/test_storage_cas_and_mount.py",
+        "tests/integration/qexp/protocols/test_project_truth_and_protocols.py",
+        "tests/integration/qexp/protocols/test_agent_protocols.py",
         "-q",
     )
 
@@ -201,7 +201,7 @@ def _representative_lifecycle_command() -> tuple[str, ...]:
 
 def _feature_tail_commands() -> tuple[tuple[str, ...], ...]:
     return (
-        _representative_p0_command(),
+        _representative_protocol_command(),
         _representative_lifecycle_command(),
     )
 

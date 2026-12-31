@@ -625,7 +625,7 @@ def test_prepare_exemptions_guarded_waiver_and_idempotency(tmp_path: Path) -> No
 # ---------------------------------------------------------------------------
 
 
-def test_record_cleanup_ack_ad02_validation_and_idempotency(tmp_path: Path) -> None:
+def test_record_cleanup_ack_validation_and_idempotency(tmp_path: Path) -> None:
     env = _init_env(tmp_path)
     service: CleanupService = env["service"]
     cli = _cli_actor()
@@ -949,7 +949,7 @@ def test_finalize_waits_then_tombstone_first_crash_resume_and_locks(tmp_path: Pa
 # ---------------------------------------------------------------------------
 
 
-def test_gc_unreferenced_blob_delegates_ab01_and_checks_cap(tmp_path: Path) -> None:
+def test_gc_unreferenced_blob_delegates_and_checks_cap(tmp_path: Path) -> None:
     env = _init_env(tmp_path)
     service: CleanupService = env["service"]
     blobs: ProjectBlobStore = env["blobs"]

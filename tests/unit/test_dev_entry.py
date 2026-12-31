@@ -711,9 +711,9 @@ def test_release_preflight_rejects_missing_skipped_or_unexecuted_stages(entry, m
 def test_feature_qexp_checks_share_one_process_and_release_source_does_not_repeat_them():
     paths = {
         "tests/integration/qexp/test_entrypoint_isolation.py",
-        "tests/integration/qexp/p0/test_storage_cas_and_mount.py",
-        "tests/integration/qexp/p0/test_project_truth_and_protocols.py",
-        "tests/integration/qexp/p0/test_agent_protocols.py",
+        "tests/integration/qexp/protocols/test_storage_cas_and_mount.py",
+        "tests/integration/qexp/protocols/test_project_truth_and_protocols.py",
+        "tests/integration/qexp/protocols/test_agent_protocols.py",
     }
     feature = run_preflight._commands("feature", None, None, None)
     selected = [command for command in feature if paths.intersection(command)]

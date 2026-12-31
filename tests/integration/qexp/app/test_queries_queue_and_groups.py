@@ -708,7 +708,7 @@ def test_queue_module_never_uses_external_vram_observer_cache() -> None:
             assert node.attr != "load_cached_readonly"
 
 
-def test_r1_local_identity_isolation_partial_telemetry_and_no_double_omitted(tmp_path: Path) -> None:
+def test_local_identity_isolation_partial_telemetry_and_no_double_omitted(tmp_path: Path) -> None:
     env = _FixtureEnv(tmp_path)
     facade = env.facade()
 
@@ -739,7 +739,7 @@ def test_r1_local_identity_isolation_partial_telemetry_and_no_double_omitted(tmp
     assert limited.coverage.omitted_count == 1
 
 
-def test_r2_stale_mono_and_unverified_owner_reject_gpu_probe(tmp_path: Path) -> None:
+def test_stale_mono_and_unverified_owner_reject_gpu_probe(tmp_path: Path) -> None:
     env = _FixtureEnv(tmp_path)
     facade = env.facade()
 
@@ -774,7 +774,7 @@ def test_r2_stale_mono_and_unverified_owner_reject_gpu_probe(tmp_path: Path) -> 
     assert "telemetry_process_unverified" in unver_view.warnings
 
 
-def test_r3_complete_telemetry_missing_freshness_or_pid_mismatch_rejected(tmp_path: Path) -> None:
+def test_complete_telemetry_missing_freshness_or_pid_mismatch_rejected(tmp_path: Path) -> None:
     env = _FixtureEnv(tmp_path)
     facade = env.facade()
 
@@ -798,7 +798,7 @@ def test_r3_complete_telemetry_missing_freshness_or_pid_mismatch_rejected(tmp_pa
     assert "telemetry_partial" in bad_pid.warnings
 
 
-def test_r1_groups_missing_dir_unresolved_entry_missing_lock_and_bounded_total(tmp_path: Path) -> None:
+def test_groups_missing_dir_unresolved_entry_missing_lock_and_bounded_total(tmp_path: Path) -> None:
     env = _FixtureEnv(tmp_path)
     facade = env.facade()
 

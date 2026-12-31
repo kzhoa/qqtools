@@ -903,7 +903,7 @@ def test_multi_page_outbox_continuation_converges_under_tight_budget(
         assert rec.state in ("COMPLETED", "RETIRED"), f"{oid} stuck in {rec.state}"
 
 
-def test_d16_deterministic_retry_backoff_cross_process_and_dispersion(
+def test_deterministic_retry_backoff_cross_process_and_dispersion(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -985,7 +985,7 @@ print(json.dumps({
     assert store_a is not None
 
 
-def test_d16_retry_count_progress_reset_and_non_shared_isolation(
+def test_retry_count_progress_reset_and_non_shared_isolation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1089,7 +1089,7 @@ def test_d16_retry_count_progress_reset_and_non_shared_isolation(
 # ---------------------------------------------------------------------------
 
 
-def test_d01_cli_admin_repair_recovery_loop_and_strict_exit_codes(tmp_path: Path) -> None:
+def test_cli_admin_repair_recovery_loop_and_strict_exit_codes(tmp_path: Path) -> None:
     store, _ctx, _obl, _elig = _make_project(tmp_path)
     for i in range(1, 5):
         _put_task(store, _task_id(300 + i), phase="queued", queue_rank=i)

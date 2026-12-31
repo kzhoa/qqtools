@@ -334,7 +334,7 @@ def test_lock_order_zero_rank70_inversion_workload_and_lifecycle(
     assert rec_hier.held_locks() == ()
 
 
-def test_ab02_exit_gate_all_four_combinations(tmp_path: Path) -> None:
+def test_exit_gate_all_four_combinations(tmp_path: Path) -> None:
     # Direct predicate truth table across all 4 (more, idle_blocking) combinations.
     assert runner.is_outbox_idle_clear(runner.OutboxTailProof(False, False, True, kernel.Revision(1), 0, 0)) is True
     assert runner.is_outbox_idle_clear(runner.OutboxTailProof(False, False, False, kernel.Revision(1), 1, 1)) is True
@@ -512,7 +512,7 @@ def test_concurrent_dual_runners_converge_idempotently(tmp_path: Path) -> None:
     assert tail.confirmed_global_empty is True
 
 
-def test_ad02_worker_mode_local_cleanup_intent_and_ack_round_trip(tmp_path: Path) -> None:
+def test_worker_mode_local_cleanup_intent_and_ack_round_trip(tmp_path: Path) -> None:
     store, ctx, _obl_store = _make_store(tmp_path)
     tid = _task_id(42)
     _put_task(store, tid, phase="succeeded")
@@ -782,7 +782,7 @@ def test_runner_exports_and_import_hygiene() -> None:
 
 
 @pytest.mark.parametrize("mutate_kind", ["cursor", "payload"])
-def test_p1_cleanup_cas_refresh_rejects_concurrent_progress_interleaving(
+def test_cleanup_cas_refresh_rejects_concurrent_progress_interleaving(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mutate_kind: str,
@@ -872,7 +872,7 @@ def test_p1_cleanup_cas_refresh_rejects_concurrent_progress_interleaving(
         assert after.payload.get("concurrent_note") == "peer-won"
 
 
-def test_p1_stale_cleanup_intent_suppressed_on_failed_cas(
+def test_stale_cleanup_intent_suppressed_on_failed_cas(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -924,7 +924,7 @@ def test_p1_stale_cleanup_intent_suppressed_on_failed_cas(
     assert prepared.obligation_id.value not in snap.entries
 
 
-def test_p1_full_audit_one_item_budget_converges_without_stall(tmp_path: Path) -> None:
+def test_full_audit_one_item_budget_converges_without_stall(tmp_path: Path) -> None:
     _store, ctx, obl_store = _make_store(tmp_path)
     for idx in (1, 2):
         obl_store.enqueue_obligation(
@@ -949,7 +949,7 @@ def test_p1_full_audit_one_item_budget_converges_without_stall(tmp_path: Path) -
     assert report.phases_completed == runner.FULL_AUDIT_PHASE_ORDER
 
 
-def test_p1_audit_cursor_lexical_stability_and_cross_project_reject(
+def test_audit_cursor_lexical_stability_and_cross_project_reject(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1030,7 +1030,7 @@ def test_p1_audit_cursor_lexical_stability_and_cross_project_reject(
     assert exc_info.value.code == "audit_cursor_project_mismatch"
 
 
-def test_p1_readonly_audit_checks_indexed_outbox_edge_shards_and_partial_flag(tmp_path: Path) -> None:
+def test_readonly_audit_checks_indexed_outbox_edge_shards_and_partial_flag(tmp_path: Path) -> None:
     store, ctx, obl_store = _make_store(tmp_path)
     t_a, t_b = _task_id(201), _task_id(202)
     _put_task(store, t_a, phase="queued", queue_rank=1)
@@ -1132,7 +1132,7 @@ def test_p1_readonly_audit_checks_indexed_outbox_edge_shards_and_partial_flag(tm
     assert any(f.code == "outbox_corrupt" for f in rep_ob.findings)
 
 
-def test_p1_projection_repair_rechecks_health_after_rebuild(tmp_path: Path) -> None:
+def test_projection_repair_rechecks_health_after_rebuild(tmp_path: Path) -> None:
     store, ctx, _obl_store = _make_store(tmp_path)
     tid = _task_id(301)
     _put_task(store, tid, phase="queued", queue_rank=1)
@@ -1167,7 +1167,7 @@ def test_p1_projection_repair_rechecks_health_after_rebuild(tmp_path: Path) -> N
     assert any(f.code == "unresolved_dirty_scopes" for f in rep.findings)
 
 
-def test_r2_p1_cleanup_port_blocked_rejects_concurrent_ack_and_ready_to_ack_refreshes(tmp_path: Path) -> None:
+def test_cleanup_port_blocked_rejects_concurrent_ack_and_ready_to_ack_refreshes(tmp_path: Path) -> None:
     store, ctx, _obl_store = _make_store(tmp_path)
     tid = _task_id(401)
     _put_task(store, tid, phase="succeeded")
@@ -1265,7 +1265,7 @@ def test_r2_p1_cleanup_port_blocked_rejects_concurrent_ack_and_ready_to_ack_refr
     assert store.reader.read_task_tombstone(tid2, ensure_durable=True) is not None
 
 
-def test_r2_p1_audit_detects_insertion_sorting_before_last_key(
+def test_audit_detects_insertion_sorting_before_last_key(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1308,7 +1308,7 @@ def test_r2_p1_audit_detects_insertion_sorting_before_last_key(
     assert any(f.code == "directory_changed_during_audit" for f in report.findings)
 
 
-def test_r2_p1_audit_resumes_multipage_indexed_outbox_and_dep_shards_within_budget(
+def test_audit_resumes_multipage_indexed_outbox_and_dep_shards_within_budget(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1449,7 +1449,7 @@ def test_r2_p1_audit_resumes_multipage_indexed_outbox_and_dep_shards_within_budg
     assert any(f.code == "outbox_corrupt" for f in rep_bad.findings)
 
 
-def test_r2_p1_audit_findings_overflow_preserves_corrupt_verdict_and_cursor_bound(tmp_path: Path) -> None:
+def test_audit_findings_overflow_preserves_corrupt_verdict_and_cursor_bound(tmp_path: Path) -> None:
     store, ctx, _obl_store = _make_store(tmp_path)
     # Create 135 invalid task directories sorting before real TaskId '0000000000nx' to overflow _MAX_FINDINGS=128.
     for idx in range(135):
@@ -1491,7 +1491,7 @@ def test_r2_p1_audit_findings_overflow_preserves_corrupt_verdict_and_cursor_boun
         "locks/scopes/observation/00.lock",
     ],
 )
-def test_r2_p1_audit_probes_all_precreated_locks_without_creation(
+def test_audit_probes_all_precreated_locks_without_creation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     rel_lock: str,
@@ -1523,7 +1523,7 @@ def test_r2_p1_audit_probes_all_precreated_locks_without_creation(
     assert any(f.code == "missing_lock_file" and f.target_id == target.name for f in report.findings)
 
 
-def test_r3_p1_bounded_dir_traversal_and_o1_stamp_under_one_op_budget(
+def test_bounded_dir_traversal_and_o1_stamp_under_one_op_budget(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1588,7 +1588,7 @@ def test_r3_p1_bounded_dir_traversal_and_o1_stamp_under_one_op_budget(
     assert final_ver_scandirs <= 2  # only CAS cell reads for dep_graph/outbox; verify_dirs uses O(1) fstat
 
 
-def test_r3_p1_audit_cursor_bounded_on_long_chain_and_many_dirty_scopes(tmp_path: Path) -> None:
+def test_audit_cursor_bounded_on_long_chain_and_many_dirty_scopes(tmp_path: Path) -> None:
     store, ctx, _obl_store = _make_store(tmp_path)
     t_a, t_b = _task_id(801), _task_id(802)
     _put_task(store, t_a, phase="queued", queue_rank=1)
@@ -1675,7 +1675,7 @@ def test_r3_p1_audit_cursor_bounded_on_long_chain_and_many_dirty_scopes(tmp_path
     assert report.healthy is False
 
 
-def test_r3_p1_dependency_graph_read_failure_after_header_terminates(
+def test_dependency_graph_read_failure_after_header_terminates(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1719,7 +1719,7 @@ def test_r3_p1_dependency_graph_read_failure_after_header_terminates(
 
 
 @pytest.mark.parametrize("mode", ["outbox", "dep_graph", "owner_dir"])
-def test_r3_p1_snapshot_pinning_detects_dep_outbox_and_owner_changes(tmp_path: Path, mode: str) -> None:
+def test_snapshot_pinning_detects_dep_outbox_and_owner_changes(tmp_path: Path, mode: str) -> None:
     store, ctx, obl_store = _make_store(tmp_path)
     t_a, t_b, t_c = _task_id(821), _task_id(822), _task_id(823)
     for t in (t_a, t_b, t_c):
@@ -1788,7 +1788,7 @@ def test_r3_p1_snapshot_pinning_detects_dep_outbox_and_owner_changes(tmp_path: P
 
 
 @pytest.mark.parametrize("kind", ["symlink", "directory", "permission_error"])
-def test_r3_p1_invalid_mandatory_lock_files_do_not_abort_audit(
+def test_invalid_mandatory_lock_files_do_not_abort_audit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     kind: str,
@@ -1822,7 +1822,7 @@ def test_r3_p1_invalid_mandatory_lock_files_do_not_abort_audit(
 
 
 @pytest.mark.parametrize("size", [32, 33, 2048, 2049])
-def test_n06_fresh_coordinator_cold_resume_is_o1_and_converges(
+def test_fresh_coordinator_cold_resume_is_o1_and_converges(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     size: int,
@@ -1872,7 +1872,7 @@ def test_n06_fresh_coordinator_cold_resume_is_o1_and_converges(
     assert total_bytes == total_page_bytes[0] > 0
 
 
-def test_n06_junk_regular_files_empty_intermediate_pages_converge(
+def test_junk_regular_files_empty_intermediate_pages_converge(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1907,7 +1907,7 @@ def test_n06_junk_regular_files_empty_intermediate_pages_converge(
     assert target_tid.value in seen_tasks
 
 
-def test_n06_initially_missing_mandatory_root_fails_unhealthy(tmp_path: Path) -> None:
+def test_initially_missing_mandatory_root_fails_unhealthy(tmp_path: Path) -> None:
     store, ctx, _obl_store = _make_store(tmp_path)
     _rebuild_all_projections(store)
     store.layout.tasks_dir.rmdir()
@@ -1926,7 +1926,7 @@ def test_n06_initially_missing_mandatory_root_fails_unhealthy(tmp_path: Path) ->
 
 
 @pytest.mark.parametrize("fail_kind", ["symlink", "oserror"])
-def test_n06_owner_scan_failure_cursor_decodes_on_one_item_cold_resume(
+def test_owner_scan_failure_cursor_decodes_on_one_item_cold_resume(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     fail_kind: str,
@@ -1962,7 +1962,7 @@ def test_n06_owner_scan_failure_cursor_decodes_on_one_item_cold_resume(
     assert any(f.code == want_code for f in rep.findings)
 
 
-def test_n06_admin_audit_repair_converges_with_max_work_items_one_and_64(tmp_path: Path) -> None:
+def test_admin_audit_repair_converges_with_max_work_items_one_and_64(tmp_path: Path) -> None:
     from qqtools.plugins.qexp.app.commands.admin_ops import audit_repair_project
 
     store, _ctx, _obl_store = _make_store(tmp_path)
@@ -1986,7 +1986,7 @@ def test_n06_admin_audit_repair_converges_with_max_work_items_one_and_64(tmp_pat
         assert result["healthy"] is True
 
 
-def test_n05_compact_obs_scope_uses_parent_sub_budget(
+def test_compact_obs_scope_uses_parent_sub_budget(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2101,7 +2101,7 @@ def test_n05_compact_obs_scope_uses_parent_sub_budget(
     assert dl_child.snapshot().exhaustion_reason is kernel.ExhaustionReason.DEADLINE
 
 
-def test_r4_p1_retry_intervention_never_certifies_clean_same_pass(
+def test_retry_intervention_never_certifies_clean_same_pass(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2175,7 +2175,7 @@ def test_r4_p1_retry_intervention_never_certifies_clean_same_pass(
         "bad_digest",
     ],
 )
-def test_r4_p1_cursor_decode_rejects_inconsistent_state_and_finalize_checks_phases(
+def test_cursor_decode_rejects_inconsistent_state_and_finalize_checks_phases(
     tmp_path: Path,
     tamper: str,
 ) -> None:
@@ -2263,7 +2263,7 @@ def test_r4_p1_cursor_decode_rejects_inconsistent_state_and_finalize_checks_phas
     assert rep.coverage.state is cov.CoverageState.INCOMPLETE
 
 
-def test_r6_p1_genuine_intermediate_cursors_reject_cleared_pending_work(tmp_path: Path) -> None:
+def test_genuine_intermediate_cursors_reject_cleared_pending_work(tmp_path: Path) -> None:
     store, ctx, _ = _make_store(tmp_path)
     _put_task(store, _task_id(1), queue_rank=10)
     _put_task(store, _task_id(2), queue_rank=20)
@@ -2308,7 +2308,7 @@ def test_r6_p1_genuine_intermediate_cursors_reject_cleared_pending_work(tmp_path
     assert exc_tasks.value.code == "invalid_audit_cursor"
 
 
-def test_r4_p2_chain_step_uses_declared_page_count_without_4096_cap() -> None:
+def test_chain_step_uses_declared_page_count_without_4096_cap() -> None:
     meta: dict[str, Any] = {}
     for i in range(5000):
         runner.audit._chain_step(meta, f"pages/p{i:05d}.json", "corrupt_dependency_edge_page", 5000)
@@ -2324,7 +2324,7 @@ def test_r4_p2_chain_step_uses_declared_page_count_without_4096_cap() -> None:
     assert exc_cycle.value.code == "corrupt_dependency_edge_page"
 
 
-def test_r4_p2_dir_entry_is_dir_oserror_does_not_abort_or_leak(
+def test_dir_entry_is_dir_oserror_does_not_abort_or_leak(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2360,7 +2360,7 @@ def test_r4_p2_dir_entry_is_dir_oserror_does_not_abort_or_leak(
     assert any(f.code == "directory_unreadable" for f in rep_c.findings)
 
 
-def test_r5_p1_interrupted_reseek_charges_visited_entries_and_deadline_preserves_cursor(
+def test_interrupted_reseek_charges_visited_entries_and_deadline_preserves_cursor(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

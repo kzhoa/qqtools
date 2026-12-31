@@ -572,7 +572,7 @@ def test_repair_project_rebuild_counters_exclude_errors_and_catalog(
 
 
 @pytest.mark.parametrize("action", ("advance", "pause", "plan", "apply", "validate", "resume"))
-def test_d17_admin_upgrade_guidance_honest_l3_runbook(action: str) -> None:
+def test_admin_upgrade_guidance_honest_l3_runbook(action: str) -> None:
     res = admin_ops.admin_upgrade_action(action)  # type: ignore[arg-type]
     low = res.guidance.lower()
 
@@ -681,7 +681,7 @@ def test_repair_project_repair_ranks_false_delegates_to_coordinator_without_rank
     assert pstore.reader.read_rank_authority().empty
 
 
-def test_d17_views_admin_fallback_guidance_honest_l3_runbook() -> None:
+def test_views_admin_fallback_guidance_honest_l3_runbook() -> None:
     out = views_admin.render_upgrade_registry_status(
         {
             "shared_root": "/shared/legacy/.qexp",

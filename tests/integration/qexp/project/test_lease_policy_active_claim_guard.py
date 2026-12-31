@@ -241,7 +241,7 @@ def _claim_task(
     )
 
 
-def test_n03_set_reset_save_rejected_with_active_claim_and_allowed_when_idle(tmp_path: Path) -> None:
+def test_set_reset_save_rejected_with_active_claim_and_allowed_when_idle(tmp_path: Path) -> None:
     env = _build_env(tmp_path)
     root: Path = env["root"]
     locks: ProjectLockManager = env["locks"]
@@ -284,7 +284,7 @@ def test_n03_set_reset_save_rejected_with_active_claim_and_allowed_when_idle(tmp
     assert pstore.reader.read_lease_policy().ttl_seconds == kernel.LeasePolicy().ttl_seconds
 
 
-def test_n03_race_claim_wins_during_scan_rejects_policy_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_race_claim_wins_during_scan_rejects_policy_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env = _build_env(tmp_path)
     root: Path = env["root"]
     locks: ProjectLockManager = env["locks"]
@@ -331,9 +331,7 @@ def test_n03_race_claim_wins_during_scan_rejects_policy_update(tmp_path: Path, m
     locks.assert_stack_empty()
 
 
-def test_n03_race_policy_update_wins_first_claim_reads_new_policy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_race_policy_update_wins_first_claim_reads_new_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env = _build_env(tmp_path)
     locks: ProjectLockManager = env["locks"]
     pstore: ProjectStore = env["pstore"]
@@ -410,7 +408,7 @@ def test_n03_race_policy_update_wins_first_claim_reads_new_policy(
     locks.assert_stack_empty()
 
 
-def test_n03_unresolved_obs_pending_intent_fails_closed(tmp_path: Path) -> None:
+def test_unresolved_obs_pending_intent_fails_closed(tmp_path: Path) -> None:
     env = _build_env(tmp_path)
     root: Path = env["root"]
     locks: ProjectLockManager = env["locks"]
@@ -441,7 +439,7 @@ def test_n03_unresolved_obs_pending_intent_fails_closed(tmp_path: Path) -> None:
     locks.assert_stack_empty()
 
 
-def test_n03_corrupt_task_head_fails_closed(tmp_path: Path) -> None:
+def test_corrupt_task_head_fails_closed(tmp_path: Path) -> None:
     env = _build_env(tmp_path)
     root: Path = env["root"]
     layout: ProjectLayout = env["layout"]
@@ -459,7 +457,7 @@ def test_n03_corrupt_task_head_fails_closed(tmp_path: Path) -> None:
     locks.assert_stack_empty()
 
 
-def test_n03_missing_tasks_dir_fails_closed(tmp_path: Path) -> None:
+def test_missing_tasks_dir_fails_closed(tmp_path: Path) -> None:
     env = _build_env(tmp_path)
     root: Path = env["root"]
     layout: ProjectLayout = env["layout"]
@@ -475,7 +473,7 @@ def test_n03_missing_tasks_dir_fails_closed(tmp_path: Path) -> None:
     locks.assert_stack_empty()
 
 
-def test_n03_missing_task_head_without_tombstone_fails_closed(tmp_path: Path) -> None:
+def test_missing_task_head_without_tombstone_fails_closed(tmp_path: Path) -> None:
     env = _build_env(tmp_path)
     root: Path = env["root"]
     layout: ProjectLayout = env["layout"]
@@ -490,7 +488,7 @@ def test_n03_missing_task_head_without_tombstone_fails_closed(tmp_path: Path) ->
     locks.assert_stack_empty()
 
 
-def test_n03_missing_task_head_with_corrupt_tombstone_fails_closed(tmp_path: Path) -> None:
+def test_missing_task_head_with_corrupt_tombstone_fails_closed(tmp_path: Path) -> None:
     env = _build_env(tmp_path)
     root: Path = env["root"]
     layout: ProjectLayout = env["layout"]
@@ -508,7 +506,7 @@ def test_n03_missing_task_head_with_corrupt_tombstone_fails_closed(tmp_path: Pat
     locks.assert_stack_empty()
 
 
-def test_n03_missing_task_head_with_mismatched_tombstone_fails_closed(tmp_path: Path) -> None:
+def test_missing_task_head_with_mismatched_tombstone_fails_closed(tmp_path: Path) -> None:
     env = _build_env(tmp_path)
     root: Path = env["root"]
     layout: ProjectLayout = env["layout"]
@@ -541,7 +539,7 @@ def test_n03_missing_task_head_with_mismatched_tombstone_fails_closed(tmp_path: 
     locks.assert_stack_empty()
 
 
-def test_n03_symlink_in_tasks_dir_fails_closed(tmp_path: Path) -> None:
+def test_symlink_in_tasks_dir_fails_closed(tmp_path: Path) -> None:
     env = _build_env(tmp_path)
     root: Path = env["root"]
     layout: ProjectLayout = env["layout"]
@@ -557,7 +555,7 @@ def test_n03_symlink_in_tasks_dir_fails_closed(tmp_path: Path) -> None:
     locks.assert_stack_empty()
 
 
-def test_n03_bootstrap_toctou_falls_into_guarded_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_bootstrap_toctou_falls_into_guarded_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env = _build_env(tmp_path)
     root: Path = env["root"]
     locks: ProjectLockManager = env["locks"]

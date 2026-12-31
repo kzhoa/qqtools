@@ -773,7 +773,7 @@ def test_stream_task_logs_raw_bytes_and_follow_to_terminal(tmp_path: Path) -> No
 # ---------------------------------------------------------------------------
 
 
-def test_r1_timed_wait_fail_closed_and_unresponsive_oneshot_deadline(tmp_path: Path) -> None:
+def test_timed_wait_fail_closed_and_unresponsive_oneshot_deadline(tmp_path: Path) -> None:
     shared_root, runtime_root, store, _durable = _init_project(tmp_path)
     t1 = _tid(801)
     _submit(store, (t1,), op_suffix="r1iso", group="iso-grp", create_group_flag=True)
@@ -838,7 +838,7 @@ def test_r1_timed_wait_fail_closed_and_unresponsive_oneshot_deadline(tmp_path: P
     assert elapsed < 0.35, f"oneshot timeout overran single deadline: {elapsed:.3f}s"
 
 
-def test_r1_atomic_l1_expected_rev_and_gather_dry_run_eligibility(tmp_path: Path) -> None:
+def test_atomic_l1_expected_rev_and_gather_dry_run_eligibility(tmp_path: Path) -> None:
     shared_root, _runtime_root, store, _durable = _init_project(tmp_path)
     t1, t2 = _tid(811), _tid(812)
     _submit(store, (t1, t2), op_suffix="r1cas", requested_gpus=2)
@@ -889,7 +889,7 @@ def test_r1_atomic_l1_expected_rev_and_gather_dry_run_eligibility(tmp_path: Path
     assert ug_conf.conflict_count == 1 and ug_conf.items[0].status == "conflict"
 
 
-def test_r1_activation_outcome_dep_graph_rev_and_short_write_logs(tmp_path: Path) -> None:
+def test_activation_outcome_dep_graph_rev_and_short_write_logs(tmp_path: Path) -> None:
     shared_root, runtime_root, store, _durable = _init_project(tmp_path)
     t_f, t_a, t_b = _tid(821), _tid(822), _tid(823)
     _submit(store, (t_f, t_a, t_b), op_suffix="r1act")
@@ -959,7 +959,7 @@ def test_r1_activation_outcome_dep_graph_rev_and_short_write_logs(tmp_path: Path
     assert exc_sw.value.code == "stdout_short_write"
 
 
-def test_r1_multistep_group_cancel_pagination_and_worker_guards(tmp_path: Path) -> None:
+def test_multistep_group_cancel_pagination_and_worker_guards(tmp_path: Path) -> None:
     shared_root, runtime_root, store, _durable = _init_project(tmp_path)
     g_multi = "multi-step-grp"
     t1, t2, t3 = _tid(831), _tid(832), _tid(833)
@@ -1020,7 +1020,7 @@ def test_r1_multistep_group_cancel_pagination_and_worker_guards(tmp_path: Path) 
     assert exc_pg.value.code == "worker_removal_pending"
 
 
-def test_r1_real_notification_event_sink_post_lock_delivery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_real_notification_event_sink_post_lock_delivery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     shared_root, runtime_root, store, durable = _init_project(tmp_path)
     t1 = _tid(851)
     _submit(store, (t1,), op_suffix="r1notif")
@@ -1426,7 +1426,7 @@ def test_real_oneshot_worker_fragmented_group_wait_verified_short_pages(tmp_path
     assert all(p.scope_vector_digest == pages_seen[0].scope_vector_digest for p in pages_seen)
 
 
-def test_b_p1_4_timed_wait_mode_any_short_circuits_after_group_sweep_and_first_point_hit(tmp_path: Path) -> None:
+def test_timed_wait_mode_any_short_circuits_after_group_sweep_and_first_point_hit(tmp_path: Path) -> None:
     """B-P1-4: Timed mode='any' returns immediately once satisfied by Group sweep or 1st verified point RPC."""
     from qqtools.plugins.qexp.isolation import ObservedTaskState
 

@@ -122,7 +122,7 @@ def _deny_fence(root: Path, calls: list[str]) -> MutationFence:
     return MutationFence(root=root, before_write=_deny)
 
 
-def test_lock_ranks_and_aa03_symlink_canonicalization(tmp_path: Path) -> None:
+def test_lock_ranks_and_symlink_canonicalization(tmp_path: Path) -> None:
     assert list(SharedRegistrationLockRank) == [
         SharedRegistrationLockRank.REGISTRATIONS,
         SharedRegistrationLockRank.MACHINE,
@@ -815,7 +815,7 @@ def test_read_only_guard_zero_writes_zero_lock_creation(tmp_path: Path) -> None:
     locks.assert_stack_empty()
 
 
-def test_p1_7_no_generation_reuse_across_runtimes_or_after_terminal(tmp_path: Path) -> None:
+def test_no_generation_reuse_across_runtimes_or_after_terminal(tmp_path: Path) -> None:
     layout, _storage, locks, reg = _init(tmp_path)
     actor = _cli_actor()
 
@@ -930,7 +930,7 @@ def test_p1_7_no_generation_reuse_across_runtimes_or_after_terminal(tmp_path: Pa
     locks.assert_stack_empty()
 
 
-def test_p2_10_preheld_lock_assertions(tmp_path: Path) -> None:
+def test_preheld_lock_assertions(tmp_path: Path) -> None:
     layout, _storage, locks, reg = _init(tmp_path)
     actor = _cli_actor()
 

@@ -149,7 +149,7 @@ def test_entry_agent_has_no_hardcoded_package_name() -> None:
     assert "qexp_v2" not in source
 
 
-def test_p0_c8_p6_fresh_python_I_entry_agent_main_isolation_and_ready(persistent_dir: Path) -> None:
+def test_fresh_python_I_entry_agent_main_isolation_and_ready(persistent_dir: Path) -> None:
     paths, ident_rec = _init_machine_runtime(persistent_dir / "runtime", loop_interval_s=0.1)
     _register_binding(paths, ident_rec.runtime_id, persistent_dir / "shared_proj")
     script = """

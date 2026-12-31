@@ -284,7 +284,7 @@ class TestSt01PhantomWin:
 
 
 class TestSt02VisibilityBeforeDurability:
-    def test_st02_after_link_eio_and_successor_ensure_durable(self, tmp_path: Path) -> None:
+    def test_after_link_eio_and_successor_ensure_durable(self, tmp_path: Path) -> None:
         cell, _ = _make_cell(tmp_path)
         _advance_to(cell, 20)
 
@@ -338,7 +338,7 @@ class TestSt02VisibilityBeforeDurability:
         assert isinstance(ind_ver, CellReadIndeterminate)
         assert ind_ver.reason == "dir_fsync_failed"
 
-    def test_st02_link_unknown_error_never_unlinks_target(self, tmp_path: Path) -> None:
+    def test_link_unknown_error_never_unlinks_target(self, tmp_path: Path) -> None:
         cell, _ = _make_cell(tmp_path)
         _advance_to(cell, 1)
         real_link = os.link
@@ -362,7 +362,7 @@ class TestSt02VisibilityBeforeDurability:
         assert _version_path(cell.cell_dir, 2).exists()
 
     @pytest.mark.parametrize("api", ["read_latest", "read_version"])
-    def test_st02_single_estale_on_dir_fsync_fails_closed_without_retry(self, tmp_path: Path, api: str) -> None:
+    def test_single_estale_on_dir_fsync_fails_closed_without_retry(self, tmp_path: Path, api: str) -> None:
         cell, _ = _make_cell(tmp_path)
         _advance_to(cell, 2)
 
@@ -389,7 +389,7 @@ class TestSt02VisibilityBeforeDurability:
         assert isinstance(res, CellReadIndeterminate)
         assert res.reason == "dir_fsync_failed"
 
-    def test_st02_foreign_and_recreated_base_snapshot_rejected_pre_link(self, tmp_path: Path) -> None:
+    def test_foreign_and_recreated_base_snapshot_rejected_pre_link(self, tmp_path: Path) -> None:
         cell_a = VersionedCasCell(
             cell_dir=tmp_path / "cell_a",
             staging=StagingArea(root=tmp_path / ".tmp", runtime_id="rt-a", build_gen="gen-1"),
@@ -458,7 +458,7 @@ class TestSt02VisibilityBeforeDurability:
         )
         assert stale_outcome == Lost(winner_rev=2, winner_tx_id="txB-2", winner_commit_nonce="nonceB-2")
 
-    def test_st02_direct_win_requires_matching_prev_digest(self, tmp_path: Path) -> None:
+    def test_direct_win_requires_matching_prev_digest(self, tmp_path: Path) -> None:
         cell, _ = _make_cell(tmp_path)
         _advance_to(cell, 1)
 
@@ -494,7 +494,7 @@ class TestSt02VisibilityBeforeDurability:
         assert isinstance(outcome, Lost)
 
     @pytest.mark.parametrize("use_base_snapshot", [False, True])
-    def test_st02_predecessor_replaced_during_publish_rejects_direct_win_and_preserves_head(
+    def test_predecessor_replaced_during_publish_rejects_direct_win_and_preserves_head(
         self,
         tmp_path: Path,
         use_base_snapshot: bool,
@@ -559,7 +559,7 @@ class TestSt02VisibilityBeforeDurability:
         latest = cell_a.read_latest(ensure_durable=True)
         assert latest == CellReadIndeterminate("prev_digest_mismatch")
 
-    def test_st02_predecessor_removed_during_publish_preserves_head_and_estale_preserves(self, tmp_path: Path) -> None:
+    def test_predecessor_removed_during_publish_preserves_head_and_estale_preserves(self, tmp_path: Path) -> None:
         # Removed predecessor (ENOENT) -> return Unknown(verify_unknown) and preserve v2.
         cell_rm, _ = _make_cell(tmp_path / "removed")
         _advance_to(cell_rm, 1, tx_prefix="txA", nonce_prefix="nonceA")
@@ -616,7 +616,7 @@ class TestSt02VisibilityBeforeDurability:
         )
         assert _version_path(cell_estale.cell_dir, 2).exists()
 
-    def test_st02_successor_rejected_while_v2_preserved_on_recreated_v1(self, tmp_path: Path) -> None:
+    def test_successor_rejected_while_v2_preserved_on_recreated_v1(self, tmp_path: Path) -> None:
         cell_a, _ = _make_cell(tmp_path, runtime_id="rt-a")
         cell_b = VersionedCasCell(
             cell_dir=cell_a.cell_dir,
@@ -692,7 +692,7 @@ class TestSt02VisibilityBeforeDurability:
         assert _version_path(cell_a.cell_dir, 2).exists()
         assert cell_a.read_latest(ensure_durable=True) == CellReadIndeterminate("prev_digest_mismatch")
 
-    def test_st02_locked_recheck_blocks_v3_after_base_corrupted_and_phantom_cleanup_refuses_head(
+    def test_locked_recheck_blocks_v3_after_base_corrupted_and_phantom_cleanup_refuses_head(
         self,
         tmp_path: Path,
     ) -> None:
@@ -746,7 +746,7 @@ class TestSt02VisibilityBeforeDurability:
         assert cleaned is False
         assert _version_path(cell_head.cell_dir, 2).exists()
 
-    def test_st02_two_process_v3_rejected_when_v1_replaced_after_v2_link(self, tmp_path: Path) -> None:
+    def test_two_process_v3_rejected_when_v1_replaced_after_v2_link(self, tmp_path: Path) -> None:
         src_root = Path(__file__).resolve().parents[4] / "src"
         cell_a, _ = _make_cell(tmp_path / "main", runtime_id="rt-a")
         cell_c = VersionedCasCell(
@@ -900,7 +900,7 @@ class TestSt02VisibilityBeforeDurability:
         assert _version_path(cell_a.cell_dir, 2).exists()
         assert _version_path(cell_a.cell_dir, 3).exists()
 
-    def test_st02_two_process_v4_retains_v3_when_v1_replaced_after_v3_link(self, tmp_path: Path) -> None:
+    def test_two_process_v4_retains_v3_when_v1_replaced_after_v3_link(self, tmp_path: Path) -> None:
         src_root = Path(__file__).resolve().parents[4] / "src"
         cell_a, _ = _make_cell(tmp_path / "main", runtime_id="rt-a")
         cell_c = VersionedCasCell(
@@ -1010,7 +1010,7 @@ class TestSt02VisibilityBeforeDurability:
         assert final_latest.snapshot.tx_id == "d"
 
     @pytest.mark.parametrize("replace_timing", ["before_link_wrapper", "after_link"])
-    def test_st02_two_chain_v2_swap_between_checks_never_returns_won(
+    def test_two_chain_v2_swap_between_checks_never_returns_won(
         self,
         tmp_path: Path,
         replace_timing: str,
@@ -1091,7 +1091,7 @@ class TestSt02VisibilityBeforeDurability:
         assert outcome == Unknown("predecessor_chain_invalid:prev_digest_mismatch", stage="verify_unknown")
         assert v3_path.exists()
 
-    def test_st02_lock_key_enforces_exclusive_lock_and_ancestor_compaction_boundary(self, tmp_path: Path) -> None:
+    def test_lock_key_enforces_exclusive_lock_and_ancestor_compaction_boundary(self, tmp_path: Path) -> None:
         # lock_key must be held exclusively on the current thread during cas_publish.
         lock_key = LockKey("shared", 50, tmp_path / "locked" / "cell.lock")
         locked_cell, _ = _make_cell(tmp_path / "locked", lock_key=lock_key)
@@ -1167,7 +1167,7 @@ class TestSt02VisibilityBeforeDurability:
 
 
 class TestSt03DrcRetransmit:
-    def test_st03_drc_eexist_matches_nonce_completes_dir_fsync_and_wins(self, tmp_path: Path) -> None:
+    def test_drc_eexist_matches_nonce_completes_dir_fsync_and_wins(self, tmp_path: Path) -> None:
         cell, _ = _make_cell(tmp_path)
         _advance_to(cell, 20)
 
@@ -1220,7 +1220,7 @@ class TestSt03DrcRetransmit:
         assert ind_outcome.stage == "post_link"
         assert _version_path(cell.cell_dir, 22).exists()
 
-    def test_st03_eexist_by_other_writer_returns_lost(self, tmp_path: Path) -> None:
+    def test_eexist_by_other_writer_returns_lost(self, tmp_path: Path) -> None:
         cell, _ = _make_cell(tmp_path)
         _advance_to(cell, 20)
         base_res = cell.read_version(20)
@@ -1250,7 +1250,7 @@ class TestSt03DrcRetransmit:
 
 
 class TestSt04HeadAdvancedAndVerifier:
-    def test_st04_true_win_with_head_already_advanced(self, tmp_path: Path) -> None:
+    def test_true_win_with_head_already_advanced(self, tmp_path: Path) -> None:
         cell, _ = _make_cell(tmp_path)
         _advance_to(cell, 20)
 
@@ -1280,7 +1280,7 @@ class TestSt04HeadAdvancedAndVerifier:
         assert outcome.proof.commit_nonce == "nonce-21-a"
         assert outcome.proof.head_advanced is True
 
-    def test_st04_verifier_indeterminate_returns_unknown_and_keeps_v21(self, tmp_path: Path) -> None:
+    def test_verifier_indeterminate_returns_unknown_and_keeps_v21(self, tmp_path: Path) -> None:
         cell, _ = _make_cell(tmp_path)
         _advance_to(cell, 20)
 
@@ -1311,7 +1311,7 @@ class TestSt04HeadAdvancedAndVerifier:
         assert _version_path(cell.cell_dir, 21).exists()
         assert _version_path(cell.cell_dir, 22).exists()
 
-    def test_st04_verify_hash_chain_membership_errors_on_compacted_history(self, tmp_path: Path) -> None:
+    def test_verify_hash_chain_membership_errors_on_compacted_history(self, tmp_path: Path) -> None:
         cell, _ = _make_cell(tmp_path, no_compact_depth=2)
         _advance_to(cell, 23)
         assert cell.verify_hash_chain_membership(23, 21, "nonce-21") is True
@@ -1324,7 +1324,7 @@ class TestSt04HeadAdvancedAndVerifier:
 
 
 class TestSt05ConcurrentReadAndCorruption:
-    def test_st05_read_latest_retries_on_enoent_and_estale_to_converge(self, tmp_path: Path) -> None:
+    def test_read_latest_retries_on_enoent_and_estale_to_converge(self, tmp_path: Path) -> None:
         cell, _ = _make_cell(tmp_path, no_compact_depth=2)
         _advance_to(cell, 130)
 
@@ -1360,7 +1360,7 @@ class TestSt05ConcurrentReadAndCorruption:
         assert res_estale.reason == "estale_or_vanished_head"
 
     @pytest.mark.parametrize("corruption_kind", ["truncated", "tampered_payload", "symlink", "zero_rev"])
-    def test_st05_corrupt_head_never_falls_back_to_prev(self, tmp_path: Path, corruption_kind: str) -> None:
+    def test_corrupt_head_never_falls_back_to_prev(self, tmp_path: Path, corruption_kind: str) -> None:
         cell, _ = _make_cell(tmp_path)
         _advance_to(cell, 132)
         head_path = _version_path(cell.cell_dir, 132)
@@ -1381,7 +1381,7 @@ class TestSt05ConcurrentReadAndCorruption:
         res = cell.read_latest()
         assert isinstance(res, CellReadIndeterminate)
 
-    def test_st05_read_latest_never_regresses_to_older_head_after_v2_disappears(self, tmp_path: Path) -> None:
+    def test_read_latest_never_regresses_to_older_head_after_v2_disappears(self, tmp_path: Path) -> None:
         for ensure_durable in (False, True):
             case_dir = tmp_path / f"durable_{ensure_durable}"
             cell, _ = _make_cell(case_dir)
@@ -1417,7 +1417,7 @@ class TestSt05ConcurrentReadAndCorruption:
             "wrong_incarnation_head",
         ],
     )
-    def test_st05_durable_reads_enforce_shared_predecessor_continuity(
+    def test_durable_reads_enforce_shared_predecessor_continuity(
         self,
         tmp_path: Path,
         api: str,
@@ -1467,7 +1467,7 @@ class TestSt05ConcurrentReadAndCorruption:
         assert isinstance(res, CellReadIndeterminate)
         assert res.reason == expected_reason
 
-    def test_st05_ignores_non_version_sibling_entries_and_deep_freezes_payload(self, tmp_path: Path) -> None:
+    def test_ignores_non_version_sibling_entries_and_deep_freezes_payload(self, tmp_path: Path) -> None:
         cell, _ = _make_cell(tmp_path)
         _advance_to(cell, 2)
         items = [{"nested": [1, 2]}]
@@ -1504,7 +1504,7 @@ class TestSt05ConcurrentReadAndCorruption:
 
 
 class TestSt06ThresholdsStagingEnvelopeAndGuards:
-    def test_st06_no_compact_depth_128_performs_zero_unlinks(self, tmp_path: Path) -> None:
+    def test_no_compact_depth_128_performs_zero_unlinks(self, tmp_path: Path) -> None:
         cell, _ = _make_cell(tmp_path)
         _advance_to(cell, 128)
         result = cell.compact(max_unlink=200)
@@ -1523,7 +1523,7 @@ class TestSt06ThresholdsStagingEnvelopeAndGuards:
         assert _version_path(cell.cell_dir, 128).exists()
         assert _version_path(cell.cell_dir, 129).exists()
 
-    def test_st06_staging_isolation_and_sweep_budget(self, tmp_path: Path) -> None:
+    def test_staging_isolation_and_sweep_budget(self, tmp_path: Path) -> None:
         cell, staging = _make_cell(tmp_path, runtime_id="rt-active", build_gen="gen-active")
         _advance_to(cell, 2)
         assert not any(p.name.endswith(".tmp") for p in cell.cell_dir.iterdir())
@@ -1548,7 +1548,7 @@ class TestSt06ThresholdsStagingEnvelopeAndGuards:
         assert staging.sweep_closed_generation("rt-old", "gen-empty", max_unlink=10) == 1
         assert not empty_gen_dir.exists()
 
-    def test_st06_exdev_raises_storage_configuration_error(self, tmp_path: Path) -> None:
+    def test_exdev_raises_storage_configuration_error(self, tmp_path: Path) -> None:
         cell, _ = _make_cell(tmp_path)
 
         def fail_exdev(*args: Any, **kwargs: Any) -> None:
@@ -1565,7 +1565,7 @@ class TestSt06ThresholdsStagingEnvelopeAndGuards:
                     causal_chain_verifier=lambda _head, _tx, _nonce: False,
                 )
 
-    def test_st06_exact_disk_envelope_schema_uses_cell_incarnation(self, tmp_path: Path) -> None:
+    def test_exact_disk_envelope_schema_uses_cell_incarnation(self, tmp_path: Path) -> None:
         cell, _ = _make_cell(tmp_path)
         _advance_to(cell, 2)
 
@@ -1596,7 +1596,7 @@ class TestSt06ThresholdsStagingEnvelopeAndGuards:
         assert meta2["cell_incarnation"] == meta1["cell_incarnation"]
         assert meta2["prev_digest"] == sha256_bytes(raw_v1)
 
-    def test_st06_guards_and_size_errors_propagate(self, tmp_path: Path) -> None:
+    def test_guards_and_size_errors_propagate(self, tmp_path: Path) -> None:
         cell, staging = _make_cell(tmp_path, max_bytes=320)
         assert isinstance(cell.read_latest(), CellReadEmpty)
 
@@ -1652,7 +1652,7 @@ class TestSt06ThresholdsStagingEnvelopeAndGuards:
             cell.compact()
         assert not isinstance(exc_info.value, CellDurabilityError)
 
-    def test_st06_compact_refuses_corrupt_and_nonregular_without_unlinking(self, tmp_path: Path) -> None:
+    def test_compact_refuses_corrupt_and_nonregular_without_unlinking(self, tmp_path: Path) -> None:
         # Case 1: indeterminate head -> StorageError (never CellDurabilityError), 0 unlinks.
         cell1, _ = _make_cell(tmp_path / "c1", no_compact_depth=2)
         _advance_to(cell1, 5)

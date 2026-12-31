@@ -565,7 +565,7 @@ def _release_holder(proc: subprocess.Popen[str]) -> None:
             stream.close()
 
 
-def test_c1_c2_routine_cleanup_and_sliced_crash_replay(tmp_path: Path) -> None:
+def test_routine_cleanup_and_sliced_crash_replay(tmp_path: Path) -> None:
     assert MAX_CLEANUP_FILES_PER_SLICE == 8
     storage = DurableStore()
     locks = _RecordingLockHierarchy()
@@ -681,7 +681,7 @@ def test_c1_c2_routine_cleanup_and_sliced_crash_replay(tmp_path: Path) -> None:
     assert_lock_stack_empty()
 
 
-def test_c3_c4_obligation_ack_before_retire_and_replay_digest(tmp_path: Path) -> None:
+def test_obligation_ack_before_retire_and_replay_digest(tmp_path: Path) -> None:
     storage = DurableStore()
     locks = LockHierarchy()
     ev_dir = _populate_full_evidence(tmp_path, locks, storage)
@@ -824,7 +824,7 @@ def test_c3_c4_obligation_ack_before_retire_and_replay_digest(tmp_path: Path) ->
     assert_lock_stack_empty()
 
 
-def test_c5_absence_attestation_and_fail_closed_blockers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_absence_attestation_and_fail_closed_blockers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     storage = DurableStore()
     locks = LockHierarchy()
 

@@ -236,7 +236,7 @@ def test_algebra_enum_surfaces() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_t3_capability_truth_table_120_cells() -> None:
+def test_capability_truth_table_120_cells() -> None:
     assert len(_ALL_15_CAPABILITY_BITS) == 15
     assert len(EXPECTED_TRUTH_TABLE) == 8
     assert len(EXPECTED_TRUTH_TABLE) * len(_ALL_15_CAPABILITY_BITS) == 120
@@ -273,7 +273,7 @@ def test_t3_capability_truth_table_120_cells() -> None:
     assert checked_cells == 120
 
 
-def test_t3_exact_counts_and_cli_drain_distinction() -> None:
+def test_exact_counts_and_cli_drain_distinction() -> None:
     assert PRINCIPAL_CAPABILITY_CEILINGS[PrincipalKind.LIVE_AGENT].value.bit_count() == 10
     assert PRINCIPAL_CAPABILITY_CEILINGS[PrincipalKind.CLI].value.bit_count() == 6
     assert PRINCIPAL_CAPABILITY_CEILINGS[PrincipalKind.CLI_DRAIN].value.bit_count() == 3
@@ -324,7 +324,7 @@ def test_t3_exact_counts_and_cli_drain_distinction() -> None:
             assert (runner_bit in PRINCIPAL_CAPABILITY_CEILINGS[kind]) is expected
 
 
-def test_t3_effective_capabilities_rejects_invalid_delegation() -> None:
+def test_effective_capabilities_rejects_invalid_delegation() -> None:
     with pytest.raises(ValidationError) as exc_missing:
         effective_capabilities(PrincipalKind.WORKER)
     assert exc_missing.value.code == "worker_requires_delegator"
@@ -348,7 +348,7 @@ def test_t3_effective_capabilities_rejects_invalid_delegation() -> None:
         effective_capabilities("cli")  # type: ignore[arg-type]
 
 
-def test_t3_verified_actor_invariants_and_require() -> None:
+def test_verified_actor_invariants_and_require() -> None:
     # LIVE_AGENT with CLAIM_AND_RENEW requires runtime_id, executor_epoch, registration_generation
     live_actor = VerifiedActor.for_principal(
         PrincipalKind.LIVE_AGENT,
@@ -480,7 +480,7 @@ def test_t3_verified_actor_invariants_and_require() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_t6_outcome_envelope_invariants() -> None:
+def test_outcome_envelope_invariants() -> None:
     ok_with_receipt = OutcomeEnvelope(
         authority_status=AuthorityStatus.CURRENT,
         effect_status=EffectStatus.COMMITTED,
@@ -562,7 +562,7 @@ def test_t6_outcome_envelope_invariants() -> None:
         )
 
 
-def test_t6_version_vector_immutability_dominates_and_diff_keys() -> None:
+def test_version_vector_immutability_dominates_and_diff_keys() -> None:
     inc_a = Incarnation("inc-a")
     inc_b = Incarnation("inc-b")
     inc_c = Incarnation("inc-c")
@@ -615,7 +615,7 @@ def test_t6_version_vector_immutability_dominates_and_diff_keys() -> None:
         VersionVector({"scope.a": (inc_a,)})  # type: ignore[dict-item]
 
 
-def test_t6_apply_guarded_transition() -> None:
+def test_apply_guarded_transition() -> None:
     edges: dict[str, frozenset[str]] = {
         "idle": frozenset({"running"}),
         "running": frozenset({"done"}),
@@ -678,7 +678,7 @@ def test_t6_apply_guarded_transition() -> None:
         TransitionResult(accepted=1, previous="a", current="b", new_revision=Revision(1))  # type: ignore[arg-type]
 
 
-def test_t6_monotonic_completion_guard() -> None:
+def test_monotonic_completion_guard() -> None:
     # Instance mismatch takes priority over epoch and sequence
     assert (
         MonotonicCompletionGuard.evaluate(
@@ -741,7 +741,7 @@ def test_t6_monotonic_completion_guard() -> None:
     )
 
 
-def test_t6_should_clear_scope_fence_intent_exhaustive_4x4() -> None:
+def test_should_clear_scope_fence_intent_exhaustive_4x4() -> None:
     allowed = {
         (EffectStatus.COMMITTED, ProjectionStatus.PUBLISHED),
         (EffectStatus.PROVEN_NO_EFFECT, ProjectionStatus.NOT_PUBLISHED),

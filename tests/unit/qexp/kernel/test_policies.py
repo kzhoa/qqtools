@@ -250,7 +250,7 @@ def test_compute_usable_gpus_and_provisional_offer_dedup() -> None:
         (True, False, True, False),
     ],
 )
-def test_evaluate_gather_policy_g17_unresolved_fail_closed(
+def test_evaluate_gather_policy_unresolved_fail_closed(
     authority_known: bool,
     is_stale: bool,
     capacity_known: bool,
@@ -1264,7 +1264,7 @@ EXPECTED_KERNEL_EXPORTS: frozenset[str] = frozenset(
 )
 
 
-def test_t1_kernel_nine_file_facade_and_purity() -> None:
+def test_kernel_nine_file_facade_and_purity() -> None:
     kernel_dir = Path(kernel.__file__).resolve().parent
     py_files = sorted(p.name for p in kernel_dir.glob("*.py"))
     assert py_files == sorted(["__init__.py", *(f"{m}.py" for m in _KERNEL_MODULES)])

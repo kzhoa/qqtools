@@ -907,7 +907,7 @@ def test_cues_stale_unsupervised_version_mismatch_and_idle_job() -> None:
     assert len(next_lines) <= 2
 
 
-def test_r1_fixes_real_producer_dtos_and_edge_cases() -> None:
+def test_fixes_real_producer_dtos_and_edge_cases() -> None:
     from qqtools.plugins.qexp.app.queries.models import HintAction, ProjectStatusView, TaskReadinessView
     from qqtools.plugins.qexp.machine.gpu_policy import GpuDiscovery, GpuPolicyView
     from qqtools.plugins.qexp.machine.responsibilities import CpuLanePolicy
@@ -1253,7 +1253,7 @@ def test_r1_fixes_real_producer_dtos_and_edge_cases() -> None:
     assert f"Task ID: {_LONG_TASK_ID}" in card_out.splitlines()
 
 
-def test_r2_polish_render_context_history_filters_version_hint_and_registry() -> None:
+def test_render_context_history_filters_version_hint_and_registry() -> None:
     from qqtools.plugins.qexp.app.cli.output import CliOutput, render
     from qqtools.plugins.qexp.app.queries.models import HintAction
 

@@ -495,7 +495,7 @@ def test_primary_before_borrow_and_witness_mint_or_refuse(tmp_path: Path) -> Non
     assert env.engine.compute_relative_position(t_borrow.task_id) is None
 
 
-def test_gather_set_subtraction_and_g13_idle_probe(tmp_path: Path) -> None:
+def test_gather_set_subtraction_and_idle_probe(tmp_path: Path) -> None:
     env = _Env(tmp_path)
     env.put_group(_G_PRIM, {_M1.value: project.GroupWorkerEntry("active", "primary", 4, 0)})
     env.put_group(_G_PRIM2, {_M1.value: project.GroupWorkerEntry("active", "primary", None, 0)})

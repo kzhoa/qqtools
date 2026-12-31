@@ -217,7 +217,7 @@ def _bootstrap_with_task(
     return root, durable, store, sink, result.task_ids[0], prepared.operation_id
 
 
-def test_initialize_project_rejects_symlink_root_aa03(tmp_path: Path) -> None:
+def test_initialize_project_rejects_symlink_root(tmp_path: Path) -> None:
     real_dir = tmp_path / "real-shared"
     real_dir.mkdir()
     link_dir = tmp_path / "link-shared"

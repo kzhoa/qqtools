@@ -792,7 +792,7 @@ def test_immutable_task_identity_fields_rejected_on_prepare_and_publish(tmp_path
         assert pub_exc.value.code == "immutable_task_field"
 
 
-def test_r2_chained_unpublished_candidate_and_orphan_provenance(tmp_path: Path) -> None:
+def test_chained_unpublished_candidate_and_orphan_provenance(tmp_path: Path) -> None:
     layout, storage, _locks, _blobs, tx, store = _setup(tmp_path)
     task_id = _task_id(11)
     base = _base_task(task_id)
@@ -843,7 +843,7 @@ def test_r2_chained_unpublished_candidate_and_orphan_provenance(tmp_path: Path) 
     assert verifier(rev, decisions[0].tx_id.value, decisions[0].commit_nonce) is True
 
 
-def test_r2_decision_table_transition_validation_and_idempotent_replay(tmp_path: Path) -> None:
+def test_decision_table_transition_validation_and_idempotent_replay(tmp_path: Path) -> None:
     from dataclasses import replace
 
     from qqtools.plugins.qexp.project.task_cell import PageChainRoot, TxDecisionTable
@@ -1007,7 +1007,7 @@ def test_r2_decision_table_transition_validation_and_idempotent_replay(tmp_path:
     assert after is not None and after.rev == Revision(rev)
 
 
-def test_r3_near_future_same_incarnation_orphan_blocked_by_cold_index(tmp_path: Path) -> None:
+def test_near_future_same_incarnation_orphan_blocked_by_cold_index(tmp_path: Path) -> None:
     layout, storage, _locks, _blobs, tx, store = _setup(tmp_path)
     task_id = _task_id(13)
     base = _base_task(task_id)
@@ -1049,7 +1049,7 @@ def test_r3_near_future_same_incarnation_orphan_blocked_by_cold_index(tmp_path: 
     assert verifier(rev, decisions[0].tx_id.value, decisions[0].commit_nonce) is True
 
 
-def test_r3_cold_decision_budget_includes_cell_incarnation_overhead() -> None:
+def test_cold_decision_budget_includes_cell_incarnation_overhead() -> None:
     from qqtools.plugins.qexp.storage import canonical_json_bytes
 
     # Choose padding so bare cold JSON fits <= 4096 B, while adding 64-char cell_incarnation exceeds 4096 B.
@@ -1081,7 +1081,7 @@ def test_r3_cold_decision_budget_includes_cell_incarnation_overhead() -> None:
         )
 
 
-def test_r3_typed_publish_result_preserves_committed_and_sealed_rejected_on_replay(tmp_path: Path) -> None:
+def test_typed_publish_result_preserves_committed_and_sealed_rejected_on_replay(tmp_path: Path) -> None:
     _layout, _storage, _locks, _blobs, tx, store = _setup(tmp_path)
     task_id = _task_id(14)
     base = _base_task(task_id)
@@ -1162,7 +1162,7 @@ def test_r3_typed_publish_result_preserves_committed_and_sealed_rejected_on_repl
     assert after is not None and after.rev == Revision(rev)
 
 
-def test_r4_cold_index_append_only_continuity_blocks_replacement_and_omitted_prev(tmp_path: Path) -> None:
+def test_cold_index_append_only_continuity_blocks_replacement_and_omitted_prev(tmp_path: Path) -> None:
     from dataclasses import replace
 
     from qqtools.plugins.qexp.project.task_cell import PageChainRoot, TxDecisionTable
@@ -1326,7 +1326,7 @@ def test_r4_cold_index_append_only_continuity_blocks_replacement_and_omitted_pre
     assert store.lookup_tx_decision(task_id, decisions[0].tx_id, ensure_durable=True) == decisions[0]
 
 
-def test_r4_missing_indexed_cold_file_still_blocks_hot_shadowing(tmp_path: Path) -> None:
+def test_missing_indexed_cold_file_still_blocks_hot_shadowing(tmp_path: Path) -> None:
     from dataclasses import replace
 
     from qqtools.plugins.qexp.project.task_cell import TxDecisionTable

@@ -341,7 +341,7 @@ def test_probe_round_schedule_matches_production_spec() -> None:
             run_single_host_qualification_sim(Path("/tmp"), rounds=bad_rounds)  # type: ignore[arg-type]
 
 
-def test_st08_single_host_sim_all_probes_pass_never_certifies(tmp_path: Path) -> None:
+def test_single_host_sim_all_probes_pass_never_certifies(tmp_path: Path) -> None:
     hooks = _RecordingNoopHooks()
     report = run_single_host_qualification_sim(tmp_path, rounds=8, fault_hooks=hooks)
 
@@ -367,7 +367,7 @@ def test_st08_single_host_sim_all_probes_pass_never_certifies(tmp_path: Path) ->
         (_NonExclusiveLinkHooks, "atomic_link_excl"),
     ],
 )
-def test_st08_weak_mount_fault_injections_disqualify(
+def test_weak_mount_fault_injections_disqualify(
     tmp_path: Path,
     hooks_factory: type[_RecordingNoopHooks],
     expected_failed_check: str,
@@ -394,7 +394,7 @@ def test_st08_weak_mount_fault_injections_disqualify(
         (_NonExclusiveLinkHooks, "atomic_link_excl"),
     ],
 )
-def test_st08_distinct_host_fault_injections_deny_both_endpoints(
+def test_distinct_host_fault_injections_deny_both_endpoints(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     hooks_factory: type[_RecordingNoopHooks],
@@ -419,7 +419,7 @@ def test_st08_distinct_host_fault_injections_deny_both_endpoints(
     assert not (tmp_path / ".tmp").exists()
 
 
-def test_st08_distinct_host_probe5_stale_read_disqualifies(
+def test_distinct_host_probe5_stale_read_disqualifies(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -460,7 +460,7 @@ def test_st08_distinct_host_probe5_stale_read_disqualifies(
     assert not (tmp_path / ".tmp").exists()
 
 
-def test_st08_distinct_host_probe4_single_enoent_fails_without_retry(
+def test_distinct_host_probe4_single_enoent_fails_without_retry(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -511,7 +511,7 @@ def test_st08_distinct_host_probe4_single_enoent_fails_without_retry(
     assert not (tmp_path / ".tmp").exists()
 
 
-def test_st08_cleanup_nofollow_rejects_symlinks_and_preserves_tmp_siblings(tmp_path: Path) -> None:
+def test_cleanup_nofollow_rejects_symlinks_and_preserves_tmp_siblings(tmp_path: Path) -> None:
     # (a) Symlink at .tmp is rejected on startup and never followed by _remove_tree_nofollow.
     root_sym_tmp = tmp_path / "root_sym_tmp"
     root_sym_tmp.mkdir()
@@ -584,7 +584,7 @@ def test_st08_cleanup_nofollow_rejects_symlinks_and_preserves_tmp_siblings(tmp_p
     assert external_sentinel.read_text(encoding="utf-8") == "do-not-delete"
 
 
-def test_st08_rejects_preexisting_run_dir_without_deleting_contents(
+def test_rejects_preexisting_run_dir_without_deleting_contents(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -645,7 +645,7 @@ def test_st08_rejects_preexisting_run_dir_without_deleting_contents(
     assert sentinel_c.read_text(encoding="utf-8") == "keep-sim"
 
 
-def test_st08_delayed_beta_final_ack_handoff_succeeds(
+def test_delayed_beta_final_ack_handoff_succeeds(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -679,7 +679,7 @@ def test_st08_delayed_beta_final_ack_handoff_succeeds(
     assert not (tmp_path / ".tmp").exists()
 
 
-def test_st08_probe3_waits_while_alpha_holds_lock(
+def test_probe3_waits_while_alpha_holds_lock(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -728,7 +728,7 @@ def test_st08_probe3_waits_while_alpha_holds_lock(
         "0" * 32,
     ],
 )
-def test_st08_rejects_invalid_peer_host_id(
+def test_rejects_invalid_peer_host_id(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     bad_host: str,
@@ -775,7 +775,7 @@ def test_cloned_image_distinct_boot_clocks_do_not_overlap(tmp_path: Path, monkey
         assert report.class_a_qualified, report.failure_reasons
 
 
-def test_st08_two_endpoint_short_run_and_same_host_denied(
+def test_two_endpoint_short_run_and_same_host_denied(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -820,7 +820,7 @@ def test_st08_two_endpoint_short_run_and_same_host_denied(
     assert not (root_same / ".tmp").exists()
 
 
-def test_st08_real_two_process_local_posix_run_denies_same_host_certification(tmp_path: Path) -> None:
+def test_real_two_process_local_posix_run_denies_same_host_certification(tmp_path: Path) -> None:
     child_code = (
         "import json, sys; from pathlib import Path; "
         f"sys.path.insert(0, {str(SRC_ROOT)!r}); "
@@ -866,7 +866,7 @@ def test_st08_real_two_process_local_posix_run_denies_same_host_certification(tm
     assert not (tmp_path / ".tmp").exists()
 
 
-def test_st08_cross_client_distinct_st_dev_succeeds(
+def test_cross_client_distinct_st_dev_succeeds(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -945,7 +945,7 @@ def test_st08_cross_client_distinct_st_dev_succeeds(
     assert not (root_pos / ".tmp").exists()
 
 
-def test_st08_check3_beta_only_abort_multi_round_converges_without_timeout(
+def test_check3_beta_only_abort_multi_round_converges_without_timeout(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1023,7 +1023,7 @@ def test_st08_check3_beta_only_abort_multi_round_converges_without_timeout(
     assert not (tmp_path / ".tmp").exists()
 
 
-def test_st08_final_ack_beta_survives_alpha_cleanup_after_link(
+def test_final_ack_beta_survives_alpha_cleanup_after_link(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1075,7 +1075,7 @@ def test_st08_final_ack_beta_survives_alpha_cleanup_after_link(
     assert not (tmp_path / ".tmp").exists()
 
 
-def test_st08_check1_pre_ready_abort_with_peer_unlink_error_converges(
+def test_check1_pre_ready_abort_with_peer_unlink_error_converges(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1152,7 +1152,7 @@ def test_st08_check1_pre_ready_abort_with_peer_unlink_error_converges(
     assert not (tmp_path / ".tmp").exists()
 
 
-def test_st08_strict_json_and_record_size_errors_classified_and_converge(
+def test_strict_json_and_record_size_errors_classified_and_converge(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1262,7 +1262,7 @@ def test_st08_strict_json_and_record_size_errors_classified_and_converge(
         run_two_endpoint_probe_side("beta", root_owner, "badown", rounds=1, barrier_timeout_seconds=0.5)
 
 
-def test_st08_alpha_final_ack_propagates_dir_fsync_estale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_alpha_final_ack_propagates_dir_fsync_estale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Alpha owns cleanup and must propagate genuine ESTALE during ack.alpha directory fsync."""
     import errno as errno_mod
     import stat as stat_mod

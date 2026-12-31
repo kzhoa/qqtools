@@ -1719,7 +1719,7 @@ def test_small_work_budget_validation_and_monotonic_progress(tmp_path: Path) -> 
     assert h.tasks.read_task(t2, ensure_durable=True).phase == "cancelled"  # type: ignore[union-attr]
 
 
-def test_advance_group_cancel_step_budget_cold_intervals_and_ab01_guard(tmp_path: Path) -> None:
+def test_advance_group_cancel_step_budget_cold_intervals_and_guard(tmp_path: Path) -> None:
     h = _Harness(tmp_path)
     t_queued, t_starting, t_running = h.submit_group(["q1", "s1", "r1"], idem_key="idem-adv-1", offset_s=0)
     launch_id = LaunchId("f" * 32)
@@ -2023,7 +2023,7 @@ def test_worker_removal_revalidates_claim_identity_before_cancel(
     assert t_after.control.terminate_running is False
 
 
-def test_worker_removal_wait_drain_complete_and_ab01_guards(tmp_path: Path) -> None:
+def test_worker_removal_wait_drain_complete_and_guards(tmp_path: Path) -> None:
     h = _Harness(tmp_path)
     (t_active,) = h.submit_group(
         ["w1"],
@@ -2328,7 +2328,7 @@ def test_advance_group_cancel_lazy_multipage_submission_reads(tmp_path: Path, mo
     assert h.tasks.read_task(tids[-1], ensure_durable=True).phase == "cancelled"  # type: ignore[union-attr]
 
 
-def test_r3_p1_1_cold_interval_progress_with_ops_2_and_tight_bytes_limit(
+def test_cold_interval_progress_with_ops_2_and_tight_bytes_limit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """R3 P1 #1: Cold-interval cancel & worker removal complete monotonically at ops_limit=2 and tight bytes_limit."""
@@ -2472,7 +2472,7 @@ def test_r3_p1_1_cold_interval_progress_with_ops_2_and_tight_bytes_limit(
     assert h_wr.groups.read_group(_GROUP, ensure_durable=True).worker_set[_MACHINE_B.value].state == "removing"  # type: ignore[union-attr]
 
 
-def test_r3_p1_4_concurrent_begin_worker_removal_replay_never_redrains_readded_worker(tmp_path: Path) -> None:
+def test_concurrent_begin_worker_removal_replay_never_redrains_readded_worker(tmp_path: Path) -> None:
     """R3 P1 #4: Delayed same-ID begin_worker_removal replay MUST NOT re-drain a newly re-added active worker."""
     h = _Harness(tmp_path)
     h.submit_group(
@@ -2543,7 +2543,7 @@ def test_r3_p1_4_concurrent_begin_worker_removal_replay_never_redrains_readded_w
     assert w.removal_obligation_id is None
 
 
-def test_r3_p2_5_stat_eio_fails_closed_unreserved_byte_excess_and_budgeted_retries(
+def test_stat_eio_fails_closed_unreserved_byte_excess_and_budgeted_retries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """R3 P2 #5: EIO fails closed; excess bytes charged explicitly; retries stop cleanly on budget exhaustion."""
@@ -2634,7 +2634,7 @@ def test_r3_p2_5_stat_eio_fails_closed_unreserved_byte_excess_and_budgeted_retri
     assert h.tasks.read_task(t1, ensure_durable=True).phase == "queued"  # type: ignore[union-attr]
 
 
-def test_r3_p2_6_cursor_binding_rejects_forged_stale_and_mismatched_cursors(tmp_path: Path) -> None:
+def test_cursor_binding_rejects_forged_stale_and_mismatched_cursors(tmp_path: Path) -> None:
     """R3 P2 #6: Reject forged initial cursors, stale cursors, and mismatched obligation/group/generation bindings."""
     h = _Harness(tmp_path)
     t1, t2 = h.submit_group(["cb-1", "cb-2"], idem_key="idem-r3-p2-6", offset_s=0)
@@ -2741,7 +2741,7 @@ def test_r3_p2_6_cursor_binding_rejects_forged_stale_and_mismatched_cursors(tmp_
     assert grp is not None and len(grp.cancellation_barriers) == 1
 
 
-def test_r4_p1_2_cross_group_and_cross_kind_obligation_id_collisions(tmp_path: Path) -> None:
+def test_cross_group_and_cross_kind_obligation_id_collisions(tmp_path: Path) -> None:
     """R4 P1 #2: Project-wide atomic intent claim blocks cross-group and cross-kind obligation_id collisions."""
     h = _Harness(tmp_path)
     grp_b = GroupName("group-beta")
@@ -2857,7 +2857,7 @@ def test_r4_p1_2_cross_group_and_cross_kind_obligation_id_collisions(tmp_path: P
     assert len(h.groups.read_group(_GROUP, ensure_durable=True).cancellation_barriers) == 1  # type: ignore[union-attr]
 
 
-def test_r4_p1_3_persisted_cursor_identity_and_locked_task_membership(tmp_path: Path) -> None:
+def test_persisted_cursor_identity_and_locked_task_membership(tmp_path: Path) -> None:
     """R4 P1 #3 + R5 P1 #2: Complete bindings, HMAC authenticity, strict bounds, and locked task membership."""
     from qqtools.plugins.qexp.project import _group_control_types as gc_types_mod
     from qqtools.plugins.qexp.project.obligations import CommitObligationStepRequest
@@ -3045,7 +3045,7 @@ def test_r4_p1_3_persisted_cursor_identity_and_locked_task_membership(tmp_path: 
     assert h.tasks.read_task(t_foreign, ensure_durable=True).phase == "queued"  # type: ignore[union-attr]
 
 
-def test_r4_p2_4_accumulated_task_read_bytes_on_cancel_and_claim_change_reread(
+def test_accumulated_task_read_bytes_on_cancel_and_claim_change_reread(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """R4 P2 #4: bytes_consumed accumulates (+=) ALL task-head reads instead of max()."""
@@ -3139,7 +3139,7 @@ def test_r4_p2_4_accumulated_task_read_bytes_on_cancel_and_claim_change_reread(
     assert b_w.snapshot().bytes_consumed >= sum(task_read_bytes_w)
 
 
-def test_r4_p2_5_begin_worker_removal_reconciles_committed_pending_before_lookup(tmp_path: Path) -> None:
+def test_begin_worker_removal_reconciles_committed_pending_before_lookup(tmp_path: Path) -> None:
     """R4 P2 #5: begin_worker_removal reconciles COMMITTED pending_submission BEFORE checking worker membership."""
     h = _Harness(tmp_path)
     h.submit_group(
@@ -3188,9 +3188,7 @@ def test_r4_p2_5_begin_worker_removal_reconciles_committed_pending_before_lookup
     assert started.obligation_id == grp_after.worker_set[_MACHINE_B.value].removal_obligation_id
 
 
-def test_r5_p2_3_4_single_file_bytes_limit_worker_removal_and_cas_retry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_single_file_bytes_limit_worker_removal_and_cas_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """R5 P2 #3/#4: Single-file bytes_limit completes worker removal, claim_changed, and CAS retry without overrun."""
     from qqtools.plugins.qexp.project import _group_control_scan as gc_scan_mod
     from qqtools.plugins.qexp.storage import Lost
@@ -3383,7 +3381,7 @@ def test_r5_p2_3_4_single_file_bytes_limit_worker_removal_and_cas_retry(
     assert h_cr.tasks.read_task(tcr, ensure_durable=True).phase == "cancelled"  # type: ignore[union-attr]
 
 
-def test_r6_p1_revision_bound_tx_id_after_competing_task_revision_advance(
+def test_revision_bound_tx_id_after_competing_task_revision_advance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """R6 P1: Competing task revision advance leaving a pending ScopeFence intent must NOT cause scope_tx_intent_conflict."""
@@ -3441,9 +3439,7 @@ def test_r6_p1_revision_bound_tx_id_after_competing_task_revision_advance(
     assert h.tasks.read_task(t1, ensure_durable=True).phase == "cancelled"  # type: ignore[union-attr]
 
 
-def test_r6_p2_1_locked_byte_revalidation_aborts_before_mutation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_locked_byte_revalidation_aborts_before_mutation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """R6 P2 #1: Task growth between pre-read and TASK(50, EX) aborts BEFORE mutation with ZERO InvariantViolationError."""
     from qqtools.plugins.qexp.project import _group_control_scan as gc_scan_mod
 
@@ -3536,7 +3532,7 @@ def test_r6_p2_1_locked_byte_revalidation_aborts_before_mutation(
     assert not (h.layout.task_dir(t1) / "v0000000003.json").exists()
 
 
-def test_r7_p2_1_unlocked_planning_and_claim_change_reread_growth_guards(
+def test_unlocked_planning_and_claim_change_reread_growth_guards(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """R7 P2 #1: Growth during unlocked planning read or claim_changed reread yields cleanly (no InvariantViolationError)."""
@@ -3725,7 +3721,7 @@ def test_r7_p2_1_unlocked_planning_and_claim_change_reread_growth_guards(
     assert h2.groups.read_group(_GROUP, ensure_durable=True).worker_set[_MACHINE_B.value].state == "draining"  # type: ignore[union-attr]
 
 
-def test_r6_p2_2_missing_obligation_intent_fails_closed_on_empty_cursor(tmp_path: Path) -> None:
+def test_missing_obligation_intent_fails_closed_on_empty_cursor(tmp_path: Path) -> None:
     """R6 P2 #2: Missing obligations/intents/<obl_id>.json fails closed immediately even on empty cursor."""
     from qqtools.plugins.qexp.kernel import FailClosedError
 
@@ -4196,7 +4192,7 @@ def test_same_group_interleaved_group_cancel_and_worker_removal(tmp_path: Path) 
 
 
 @pytest.mark.parametrize("overflow_intent", [False, True])
-def test_a6_single_call_retry_after_scan_refuses_removing_and_catches_stranded_task(
+def test_single_call_retry_after_scan_refuses_removing_and_catches_stranded_task(
     tmp_path: Path, overflow_intent: bool
 ) -> None:
     """A-6: real production retry_task crash replay (hot or overflow pending intent) aborts removing and rescans."""
@@ -4404,7 +4400,7 @@ def test_a6_single_call_retry_after_scan_refuses_removing_and_catches_stranded_t
     assert grp_final.worker_set[_MACHINE_A.value].state == "removing"
 
 
-def test_a6_cross_page_retry_and_gpu_limit_change_trigger_rescan(tmp_path: Path) -> None:
+def test_cross_page_retry_and_gpu_limit_change_trigger_rescan(tmp_path: Path) -> None:
     """A-6: reducing gpu_limit_gpus after scanning a 2-GPU task t1 invalidates baseline and forces rescan."""
     h = _Harness(tmp_path)
     t1, t2 = h.submit_group(
@@ -4503,7 +4499,7 @@ def test_a6_cross_page_retry_and_gpu_limit_change_trigger_rescan(tmp_path: Path)
     assert step3.payload_updates.get("blocking_task_ids") == (t1.value,)
 
 
-def test_a6_earliest_active_wrap_preserves_scan_baseline_and_catches_retried_task(tmp_path: Path) -> None:
+def test_earliest_active_wrap_preserves_scan_baseline_and_catches_retried_task(tmp_path: Path) -> None:
     """A-6: wrapping to earliest_active MUST preserve scan_baseline so an earlier retried task is not missed."""
     from qqtools.plugins.qexp.kernel import TxSubjectKind
     from qqtools.plugins.qexp.project.scope_fence import ScopeTouch
@@ -4614,7 +4610,7 @@ def test_a6_earliest_active_wrap_preserves_scan_baseline_and_catches_retried_tas
     assert pass3.payload_updates.get("blocking_task_ids") == (t_a.value,)
 
 
-def test_a6_legacy_signed_cursor_without_baseline_verifies_and_restarts(tmp_path: Path) -> None:
+def test_legacy_signed_cursor_without_baseline_verifies_and_restarts(tmp_path: Path) -> None:
     """A-6: pre-change raw HMAC-signed cursors omitting 'scan_baseline' verify cleanly for both families."""
     import hashlib
     import hmac

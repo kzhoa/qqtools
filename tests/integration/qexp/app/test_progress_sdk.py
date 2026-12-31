@@ -128,7 +128,7 @@ assert "torch" not in sys.modules
     assert samples[0].payload["overall"]["label"] == "outer"
 
 
-def test_p2_never_recreates_deleted_parent_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_never_recreates_deleted_parent_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _, progress = _load_candidate_modules()
     parent = tmp_path / "evidence" / "attempt-1"
     parent.mkdir(parents=True)

@@ -1102,7 +1102,7 @@ def _seed_queued_task(store: ProjectStore, seed: int, *, rank: int, requested_gp
     return res.task
 
 
-def test_r1_finding_1_unpinned_cleanup_ack_never_reports_committed_on_budget_exhausted(work_dir: Path) -> None:
+def test_unpinned_cleanup_ack_never_reports_committed_on_budget_exhausted(work_dir: Path) -> None:
     rt = work_dir / "rt"
     shared = work_dir / "shared"
     store, task = _init_project(rt, shared, seed_running_task=True, enabled=True)
@@ -1172,7 +1172,7 @@ def test_r1_finding_1_unpinned_cleanup_ack_never_reports_committed_on_budget_exh
     assert res.payload.progress_scope is ProgressScope.NONE
 
 
-def test_r1_finding_2_post_commit_writes_fenced_by_epoch_flip(
+def test_post_commit_writes_fenced_by_epoch_flip(
     work_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -1228,7 +1228,7 @@ def test_r1_finding_2_post_commit_writes_fenced_by_epoch_flip(
     assert b"tx-r1-001" not in (after_hint or b"")
 
 
-def test_r1_finding_4_candidates_pagination_uses_next_continuation(work_dir: Path) -> None:
+def test_candidates_pagination_uses_next_continuation(work_dir: Path) -> None:
     from qqtools.plugins.qexp.project import TaskUpsertedEvent, ready_owner_scope_key
     from qqtools.plugins.qexp.projections import ProjectionSinkImpl
     from qqtools.plugins.qexp.projections.ready.index import ReadyIndex
@@ -1331,7 +1331,7 @@ def test_r1_finding_4_candidates_pagination_uses_next_continuation(work_dir: Pat
     assert res2.payload.candidate_task_ids == (t3.task_id,)
 
 
-def test_r1_finding_5_claim_and_launch_expected_rev_and_claim_digest_roundtrip(work_dir: Path) -> None:
+def test_claim_and_launch_expected_rev_and_claim_digest_roundtrip(work_dir: Path) -> None:
     rt = work_dir / "rt"
     shared = work_dir / "shared"
     store, _ = _init_project(rt, shared, seed_running_task=False, enabled=True)
@@ -1415,7 +1415,7 @@ def test_r1_finding_5_claim_and_launch_expected_rev_and_claim_digest_roundtrip(w
     assert stale_auth.payload.decision is TxDecisionStatus.SEALED_REJECTED
 
 
-def test_r1_findings_6_7_8_cold_release_proof_dispatch_fencing_and_renewed_lease(work_dir: Path) -> None:
+def test_cold_release_proof_dispatch_fencing_and_renewed_lease(work_dir: Path) -> None:
     from dataclasses import replace
 
     from qqtools.plugins.qexp.agent.dispatch import DispatchCoordinator, _ClaimRef
@@ -1635,7 +1635,7 @@ def test_r1_findings_6_7_8_cold_release_proof_dispatch_fencing_and_renewed_lease
     assert t_entries["shared_proof_ref"] and len(t_entries["shared_proof_digest"]) == 64
 
 
-def test_r1_finding_9_malformed_registry_cases_fenced(work_dir: Path) -> None:
+def test_malformed_registry_cases_fenced(work_dir: Path) -> None:
     rt = work_dir / "rt"
     shared = work_dir / "shared"
     shared.mkdir(parents=True)
@@ -1707,7 +1707,7 @@ def test_r1_finding_9_malformed_registry_cases_fenced(work_dir: Path) -> None:
         guard.resolve_binding(bk)
 
 
-def test_r1_finding_10_renew_expected_revision_uses_value(work_dir: Path) -> None:
+def test_renew_expected_revision_uses_value(work_dir: Path) -> None:
     rt = work_dir / "rt"
     shared = work_dir / "shared"
     _init_project(rt, shared, seed_running_task=False, enabled=True)
@@ -1731,7 +1731,7 @@ def test_r1_finding_10_renew_expected_revision_uses_value(work_dir: Path) -> Non
 # ---------------------------------------------------------------------------
 
 
-def test_r2_finding_1_claim_replay_rejects_mismatched_acquisition_and_reconstructs_from_decision(
+def test_claim_replay_rejects_mismatched_acquisition_and_reconstructs_from_decision(
     work_dir: Path,
 ) -> None:
     from dataclasses import replace
@@ -1839,7 +1839,7 @@ def test_r2_finding_1_claim_replay_rejects_mismatched_acquisition_and_reconstruc
     assert replayed.payload.fencing_token == orig_token
 
 
-def test_r2_finding_2_historical_terminal_observable_from_decision(work_dir: Path) -> None:
+def test_historical_terminal_observable_from_decision(work_dir: Path) -> None:
     from dataclasses import replace
 
     from qqtools.plugins.qexp.project import CommitHistoricalTerminalRequest
@@ -1911,7 +1911,7 @@ def test_r2_finding_2_historical_terminal_observable_from_decision(work_dir: Pat
     assert len(entries["shared_proof_digest"]) == 64
 
 
-def test_r2_finding_5_partial_obligation_precondition_never_overwritten(work_dir: Path) -> None:
+def test_partial_obligation_precondition_never_overwritten(work_dir: Path) -> None:
     rt = work_dir / "rt"
     shared = work_dir / "shared"
     store, task = _init_project(rt, shared, seed_running_task=True, enabled=True)
@@ -1970,7 +1970,7 @@ def test_r2_finding_5_partial_obligation_precondition_never_overwritten(work_dir
     assert after.payload["acknowledgements"] == {}
 
 
-def test_r2_finding_6_durable_ack_replay_ignores_refreshed_completed_at(work_dir: Path) -> None:
+def test_durable_ack_replay_ignores_refreshed_completed_at(work_dir: Path) -> None:
     rt = work_dir / "rt"
     shared = work_dir / "shared"
     store, task = _init_project(rt, shared, seed_running_task=True, enabled=True)
@@ -2039,7 +2039,7 @@ def test_r2_finding_6_durable_ack_replay_ignores_refreshed_completed_at(work_dir
 # ---------------------------------------------------------------------------
 
 
-def test_r3_finding_1_cancelled_supersede_prefers_historical_terminal_over_last_archive_ref(work_dir: Path) -> None:
+def test_cancelled_supersede_prefers_historical_terminal_over_last_archive_ref(work_dir: Path) -> None:
     from dataclasses import replace
 
     from qqtools.plugins.qexp.project import CommitHistoricalTerminalRequest
@@ -2128,7 +2128,7 @@ def test_r3_finding_1_cancelled_supersede_prefers_historical_terminal_over_last_
     assert entries["shared_proof_digest"] == sha256_bytes(final_bytes)
 
 
-def test_r3_finding_2_durable_ack_replay_succeeds_after_obligation_terminal(work_dir: Path) -> None:
+def test_durable_ack_replay_succeeds_after_obligation_terminal(work_dir: Path) -> None:
     from qqtools.plugins.qexp.project.obligations import CommitObligationStepRequest
 
     rt = work_dir / "rt"
@@ -2224,7 +2224,7 @@ def test_r3_finding_2_durable_ack_replay_succeeds_after_obligation_terminal(work
     assert stale.effect_status is EffectStatus.PROVEN_NO_EFFECT
 
 
-def test_r4_corrupt_cold_decision_index_fails_closed(work_dir: Path) -> None:
+def test_corrupt_cold_decision_index_fails_closed(work_dir: Path) -> None:
     from qqtools.plugins.qexp.kernel import FailClosedError
     from qqtools.plugins.qexp.project.task_cell import TaskArchiveRef, TxDecisionRecord
 

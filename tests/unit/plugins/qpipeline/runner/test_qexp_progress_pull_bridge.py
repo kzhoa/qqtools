@@ -38,7 +38,7 @@ def _run_eval_runner_and_capture(stage: Stage | None = None) -> list[str]:
     return messages
 
 
-def test_a2_27_qpipeline_validation_progress_visible_to_pull() -> None:
+def test_qpipeline_validation_progress_visible_to_pull() -> None:
     messages: list[str] = []
     logger = SimpleNamespace(info=messages.append, warning=messages.append)
     tracker = ProgressTracker(logger=logger, print_freq=2, render_type="plain", rank=0)
@@ -88,7 +88,7 @@ def test_a2_27_qpipeline_validation_progress_visible_to_pull() -> None:
     assert parsed["progress"]["activity"]["total"] == 5
 
 
-def test_r2_34_part_a_eval_runner_emits_explicit_stage_for_pull_log() -> None:
+def test_eval_runner_emits_explicit_stage_for_pull_log() -> None:
     test_msgs = _run_eval_runner_and_capture()
     test_log = "\n".join(f"[2026-12-24T05:00:00Z] {m}" for m in test_msgs)
     parsed_test = parse_progress_from_log_text(

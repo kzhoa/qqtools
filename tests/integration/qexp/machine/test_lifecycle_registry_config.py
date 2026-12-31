@@ -422,7 +422,7 @@ def test_lifecycle_nonblocking_yields_busy(monkeypatch: pytest.MonkeyPatch, tmp_
 # ---------------------------------------------------------------------------
 
 
-def test_registry_st09_rejects_symlinks_and_uncanonical_shared_roots(
+def test_registry_rejects_symlinks_and_uncanonical_shared_roots(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:

@@ -742,7 +742,7 @@ def test_pre_phase2_reserve_short_page_mid_phase2_deadline_and_truncation_probe_
                 assert pg1.coverage.state is CoverageState.VERIFIED and pg1.stop_reason == "exhausted"
 
 
-def test_b_p1_1_corrupt_integer_view_tag_returns_corrupt_and_zero_leaked_budget(
+def test_corrupt_integer_view_tag_returns_corrupt_and_zero_leaked_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """B-P1-1: Valid-digest manifest with non-str key bound returns CORRUPT (no TypeError) with 0 leaked reservations."""
@@ -821,9 +821,7 @@ def test_b_p1_1_corrupt_integer_view_tag_returns_corrupt_and_zero_leaked_budget(
     assert snap2.bytes_reserved == 0
 
 
-def test_b_p1_2_truncation_probe_skips_t1_residual_rejected_candidate(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_truncation_probe_skips_t1_residual_rejected_candidate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """B-P1-2: Truncation probe (remaining == 0) on Path T1 skips residual-rejected rows and returns VERIFIED/exhausted."""
     _layout, _store, proj, obs, _verifier, qstore = _setup(tmp_path)
     # Pick two task IDs on distinct shards ordered t_cpu < t_gpu with identical name.
@@ -880,7 +878,7 @@ def test_b_p1_2_truncation_probe_skips_t1_residual_rejected_candidate(
     assert pg2.omitted_count == 0
 
 
-def test_b_p1_3_list_tasks_paused_true_includes_cancelled_paused_task(tmp_path: Path) -> None:
+def test_list_tasks_paused_true_includes_cancelled_paused_task(tmp_path: Path) -> None:
     """B-P1-3: list_tasks(paused=True) without phase filter must include terminal cancelled tasks that retained paused=True."""
     from qqtools.plugins.qexp.project.submission import SubmissionItemInput
 
@@ -927,7 +925,7 @@ def test_b_p1_3_list_tasks_paused_true_includes_cancelled_paused_task(tmp_path: 
     assert [r.task_id for r in cancelled_paused.items] == [tid.value]
 
 
-def test_b_p1_5_lookup_prefix_includes_max_codepoint_plus_suffix(tmp_path: Path) -> None:
+def test_lookup_prefix_includes_max_codepoint_plus_suffix(tmp_path: Path) -> None:
     """B-P1-5: lookup_prefix('prefix') must include 'prefix\\U0010ffffsuffix' across shards and stop before 'prefiy'."""
     _layout, _store, proj, obs, _verifier, qstore = _setup(tmp_path)
     t1 = _tid(9501)
@@ -955,7 +953,7 @@ def test_b_p1_5_lookup_prefix_includes_max_codepoint_plus_suffix(tmp_path: Path)
     assert {m.task_id for m in res.matches} == {t1.value, t2.value}
 
 
-def test_b_p1_6_lookahead_uses_compact_rows_only_hydrating_emitted_rows(
+def test_lookahead_uses_compact_rows_only_hydrating_emitted_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """B-P1-6: With 2 matches on distinct shards and page_size=1, T2, T3, and H perform strictly 1 primary View '0' read."""

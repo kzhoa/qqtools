@@ -788,7 +788,7 @@ def test_synthetic_sdk_stdlib_and_mkdir_fixtures(tmp_path: Path) -> None:
     assert "sub/bad.py" in vn and "sdk forbidden call (mkdir)" in vn
 
 
-def test_synthetic_r1_tightened_boundaries_caught(tmp_path: Path) -> None:
+def test_synthetic_tightened_boundaries_caught(tmp_path: Path) -> None:
     # app/formatting.py must reject non-stdlib imports.
     pkg_fmt = _write_files(tmp_path / "fmt_ext", {"app/formatting.py": "import yaml\n"})
     assert any(

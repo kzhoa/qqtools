@@ -1521,7 +1521,7 @@ def _p2_control_and_accum_worker(rank, directory):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux CPU/Gloo integration")
-def test_two_rank_p2_control_agreement_and_accum_grad(tmp_path):
+def test_two_rank_control_agreement_and_accum_grad(tmp_path):
     processes = mp.spawn(_p2_control_and_accum_worker, args=(str(tmp_path),), nprocs=2, join=False)
     deadline = time.monotonic() + 120
     try:
