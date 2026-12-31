@@ -346,7 +346,7 @@ def _distributed_boundary(rank, directory):
                     assert all((root / f"{scenario}-finalized-{r}").exists() for r in range(2))
                     return super().save(*args, **kwargs)
 
-            manager = ObservedManager(str(save_dir), rank=rank)
+            manager = ObservedManager(str(save_dir), rank=rank, distributed=True)
             CheckpointPlugin(
                 manager, model, task, agent.state, CheckpointPolicy(7, None, True, False), optimizer=optimizer
             ).register(hooks)
@@ -498,3 +498,56 @@ def test_partial_epoch_completion_preserves_cursor(base_args, tmp_path):
     assert payload["state"]["batch_idx_in_epoch"] == 3
     _, resumed, _, _, _ = run_training(base_args, tmp_path / "resumed", restore=checkpoint)
     assert resumed.updates[0] == (0, 3, 4)
+
+
+def test_non_terminal_loop_directive_end_epoch_breaks_and_restarts_next_epoch():
+    from qqtools.plugins.qpipeline.runner.agent import RunningAgent
+    from qqtools.plugins.qpipeline.runner.contracts import EventListenerBindings
+    from qqtools.plugins.qpipeline.runner.hooks import LoopDirective, RunnerHooks
+    from qqtools.plugins.qpipeline.runner.runner_utils.types import RunConfig
+
+    class RecordingSampler(torch.utils.data.SequentialSampler):
+        def __init__(self, data_source):
+            super().__init__(data_source)
+            self.epochs: list[int] = []
+
+        def set_epoch(self, epoch: int) -> None:
+            self.epochs.append(epoch)
+
+    task = ResumeTask(batches=4)
+    sampler = RecordingSampler(task.train_loader.dataset)
+    task.train_loader = torch.utils.data.DataLoader(task.train_loader.dataset, batch_size=1, sampler=sampler)
+    model = torch.nn.Linear(1, 1)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+
+    listeners = EventListenerBindings()
+    listeners.bind("epoch_start", task.on_epoch_start)
+    listeners.bind("train_boundary", task.on_train_batch_end)
+    listeners.bind("epoch_end", task.on_epoch_end)
+    listeners.freeze()
+
+    hooks = RunnerHooks()
+    hooks.set_optimizer_step_end_hook(
+        lambda context: LoopDirective(end_epoch=(context.epoch == 0 and context.global_step == 2)),
+        provider_id="test.rollover",
+    )
+    hooks.freeze()
+
+    agent = RunningAgent(
+        model,
+        task,
+        torch.nn.MSELoss(),
+        optimizer,
+        config=RunConfig(run_mode="epoch", max_epochs=2, eval_interval=99, device="cpu"),
+        event_listeners=listeners,
+        hooks=hooks,
+    )
+    agent.run()
+
+    assert agent.state.epoch == 2
+    assert agent.state.global_step == 6
+    assert sampler.epochs == [0, 1]
+    assert task.starts == [(0, 0), (1, 2)]
+    assert task.finalized == [0, 1]
+    # Epoch 0 consumed batches 0, 1; epoch 1 restarted fresh iterator from batch 0..3.
+    assert task.updates == [(0, 0, 1), (0, 1, 2), (1, 0, 3), (1, 1, 4), (1, 2, 5), (1, 3, 6)]

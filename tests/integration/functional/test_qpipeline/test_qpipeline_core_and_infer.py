@@ -101,7 +101,14 @@ def test_prepare_training_session_restores_before_binding_runtime(tmp_path):
     assert events == ["read", "preflight", "restore"]
     manager.read_checkpoint.assert_called_once_with(path, map_location="cpu")
     manager.preflight_training_state.assert_called_once_with(
-        payload, model=model, ema_model=None, phased=False, checkpoint_path=path
+        payload,
+        model=model,
+        ema_model=None,
+        phased=False,
+        checkpoint_path=path,
+        best_model_tracker=tracker,
+        early_stopper=stopper,
+        resume_mode="resume",
     )
     manager.restore_training_state.assert_called_once_with(
         payload,
@@ -271,6 +278,47 @@ def test_infer_runner_restores_model_training_mode_on_eval_transition_exception(
     assert model.training is True
     assert dropout.training is True
     assert child.training is True
+
+
+def test_evaluate_runner_and_agent_restore_model_training_mode_on_eval_transition_exception(base_args, tiny_task):
+    from qqtools.plugins.qpipeline.runner.agent import RunningAgent
+    from qqtools.plugins.qpipeline.runner.runner_utils.types import RunConfig
+
+    class FailingEvalChild(torch.nn.Module):
+        def train(self, mode: bool = True):
+            if not mode:
+                raise RuntimeError("eval transition boom")
+            return super().train(mode)
+
+    for runner_kind in ("evaluate_runner", "agent"):
+        dropout = torch.nn.Dropout()
+        child = FailingEvalChild()
+        model = torch.nn.Sequential(dropout, child)
+        model.train(True)
+
+        with pytest.raises(RuntimeError, match="eval transition boom"):
+            if runner_kind == "evaluate_runner":
+                evaluate_runner(
+                    model=model,
+                    task=tiny_task,
+                    dataloader=tiny_task.test_loader,
+                    args=base_args,
+                    stage=Stage.TEST,
+                )
+            else:
+                agent = RunningAgent(
+                    model=model,
+                    task=tiny_task,
+                    loss_fn=None,
+                    optimizer=None,
+                    config=RunConfig(device=torch.device("cpu")),
+                    device=torch.device("cpu"),
+                )
+                agent._evaluate_loader(model, tiny_task.val_loader, stage=Stage.VAL)
+
+        assert model.training is True, runner_kind
+        assert dropout.training is True, runner_kind
+        assert child.training is True, runner_kind
 
 
 def test_optional_methods_exist_on_qtaskbase_and_regist_middleware_runs(base_args, tiny_task, tiny_model):
@@ -701,7 +749,7 @@ def test_eval_emits_progress_tick_for_val_and_test_stages(tiny_task, tiny_model,
 
 @pytest.mark.parametrize(
     ("ema_params", "expected_auto_offload"),
-    [({}, True), ({"auto_offload": False}, False)],
+    [({}, False), ({"auto_offload": False}, False), ({"auto_offload": True}, True)],
 )
 def test_qpipeline_fit_forwards_accum_grad_and_ema_auto_offload(
     monkeypatch, base_args, ema_params, expected_auto_offload

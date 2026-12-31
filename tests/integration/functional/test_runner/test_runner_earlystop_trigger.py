@@ -12,8 +12,39 @@ import torch.nn as nn
 import torch.optim as optim
 
 from qqtools.plugins.qpipeline.runner.runner import train_runner
+from qqtools.plugins.qpipeline.runner.runner_utils.best_model import BestModelTracker
+from qqtools.plugins.qpipeline.runner.runner_utils.ckp_manager import CheckpointManager
+from qqtools.plugins.qpipeline.runner.runner_utils.earlystop import EarlyStopper
+from qqtools.plugins.qpipeline.runner.runner_utils.types import RunningState
 
 from .conftest import SimpleModel, SimpleTask
+
+
+@pytest.mark.parametrize("key", ["best_model_state_dict", "earlystop_state_dict"])
+def test_null_tracker_rejected_before_model_restore(tmp_path, key):
+    model = nn.Linear(1, 1, bias=False)
+    path = tmp_path / "null_tracker.pt"
+    torch.save(
+        {
+            "model_state_dict": {"weight": torch.ones_like(model.weight)},
+            "optimizer_state_dict": None,
+            "scheduler_state_dict": None,
+            key: None,
+        },
+        path,
+    )
+    with torch.no_grad():
+        model.weight.fill_(99)
+    with pytest.raises(ValueError, match=f"'{key}' must be a mapping"):
+        CheckpointManager(str(tmp_path)).load(
+            str(path),
+            torch.device("cpu"),
+            model,
+            SimpleTask(),
+            best_model_tracker=BestModelTracker(),
+            early_stopper=EarlyStopper(),
+        )
+    assert model.weight.item() == 99
 
 
 class DummyTask(SimpleTask):
@@ -343,45 +374,320 @@ class TestEarlyStopTrigger:
             )
 
     def test_earlystop_resume_count(self):
-        """Test early stopping counter after simulated resume (patience计数是否正确)。"""
+        """Test early stopping counter continuity across a real checkpoint resume."""
+        from pathlib import Path
+
+        from qqtools.plugins.qpipeline.types import Stage
+
+        class StageAwareSequenceTask(SimpleTask):
+            def __init__(self, val_seq):
+                super().__init__(num_samples=50, num_features=10)
+                self._val_seq = list(val_seq)
+                self._val_calls = 0
+
+            def post_metrics_to_value(self, result, *, stage: Stage):
+                if stage is Stage.VAL:
+                    idx = min(self._val_calls, len(self._val_seq) - 1)
+                    self._val_calls += 1
+                    return self._val_seq[idx]
+                return 0.5
+
+            def state_dict(self):
+                return {"val_calls": self._val_calls}
+
+            def load_state_dict(self, d):
+                self._val_calls = int(d["val_calls"])
+
+        # Epochs 0..3 val scores: 1.0 (best), 0.9 (best), 0.9 (counter=1), 0.9 (counter=2 -> stop at epoch 3 -> final_epoch=4)
         val_metric_seq = [1.0, 0.9, 0.9, 0.9, 0.9]
-        tmpdir = self.tmpdir.name
-        args = self._make_args()
-        args.runner.early_stop = {
+        root = Path(self.tmpdir.name)
+
+        # Uninterrupted reference run
+        ref_args = self._make_args()
+        ref_args.runner.early_stop = {"target": "val_metric", "patience": 2, "mode": "min", "min_delta": 0.0}
+        ref_model = SimpleModel(input_dim=10)
+        ref_result = train_runner(
+            model=ref_model,
+            task=StageAwareSequenceTask(val_metric_seq),
+            loss_fn=nn.MSELoss(),
+            optimizer=optim.Adam(ref_model.parameters(), lr=0.001),
+            args=ref_args,
+            max_epochs=6,
+            eval_interval=1,
+            save_dir=str(root / "ref"),
+        )
+        assert ref_result["early_stopped"] is True
+        assert ref_result["final_epoch"] == 4
+
+        # Interrupted run stops at epoch 3 (after epoch 2 -> counter=1 saved in regular checkpoint epoch2_step*.pt)
+        part1_dir = root / "part1"
+        args1 = self._make_args()
+        args1.runner.checkpoint = {
             "target": "val_metric",
-            "patience": 2,
             "mode": "min",
             "min_delta": 0.0,
+            "regular_latest_only": False,
         }
-        model = SimpleModel(input_dim=10)
-        loss_fn = nn.MSELoss()
-        optimizer = optim.Adam(model.parameters(), lr=0.001)
-        # 第一次训练，模拟中断
-        task = DummyTask(val_metric_seq)
-        train_runner(
-            model=model,
-            task=task,
-            loss_fn=loss_fn,
-            optimizer=optimizer,
-            args=args,
+        args1.runner.early_stop = {"target": "val_metric", "patience": 2, "mode": "min", "min_delta": 0.0}
+        model1 = SimpleModel(input_dim=10)
+        result1 = train_runner(
+            model=model1,
+            task=StageAwareSequenceTask(val_metric_seq),
+            loss_fn=nn.MSELoss(),
+            optimizer=optim.Adam(model1.parameters(), lr=0.001),
+            args=args1,
             max_epochs=3,
             eval_interval=1,
-            save_dir=tmpdir,
+            save_interval=1,
+            save_dir=str(part1_dir),
         )
-        # 第二次训练，继续patience计数
-        task2 = DummyTask(val_metric_seq)
+        assert result1["early_stopped"] is False
+        assert result1["final_epoch"] == 3
+
+        regular_ckps = sorted(part1_dir.glob("epoch2_step*.pt"))
+        assert len(regular_ckps) == 1
+        saved = torch.load(regular_ckps[0], map_location="cpu", weights_only=True)
+        assert saved["earlystop_state_dict"]["counters"] == {"val_metric": 1}
+
+        # Resumed run from actual checkpoint with fresh model, optimizer, and task triggers stop on next epoch
+        args2 = self._make_args()
+        args2.ckp_file = str(regular_ckps[0])
+        args2.runner.checkpoint = {
+            "target": "val_metric",
+            "mode": "min",
+            "min_delta": 0.0,
+            "regular_latest_only": False,
+        }
+        args2.runner.early_stop = {"target": "val_metric", "patience": 2, "mode": "min", "min_delta": 0.0}
+        model2 = SimpleModel(input_dim=10)
         result2 = train_runner(
-            model=model,
-            task=task2,
-            loss_fn=loss_fn,
-            optimizer=optimizer,
-            args=args,
-            max_epochs=5,
+            model=model2,
+            task=StageAwareSequenceTask(val_metric_seq),
+            loss_fn=nn.MSELoss(),
+            optimizer=optim.Adam(model2.parameters(), lr=0.001),
+            args=args2,
+            max_epochs=6,
             eval_interval=1,
-            save_dir=tmpdir,
+            save_interval=1,
+            save_dir=str(part1_dir),
         )
         assert result2["early_stopped"] is True
-        assert result2["final_epoch"] <= 5
+        assert result2["final_epoch"] == ref_result["final_epoch"] == 4
+
+        # Mismatched checkpoint target/mode/min_delta on resume fails fast before mutating state
+        for bad_ckp_cfg in (
+            {"target": "test_metric", "mode": "min", "min_delta": 0.0},
+            {"target": "val_metric", "mode": "max", "min_delta": 0.0},
+            {"target": "val_metric", "mode": "min", "min_delta": 0.1},
+        ):
+            bad_args = self._make_args()
+            bad_args.ckp_file = str(regular_ckps[0])
+            bad_args.runner.checkpoint = bad_ckp_cfg
+            bad_args.runner.early_stop = {"target": "val_metric", "patience": 2, "mode": "min", "min_delta": 0.0}
+            bad_model = SimpleModel(input_dim=10)
+            with pytest.raises(ValueError, match="best-model policy mismatch on resume"):
+                train_runner(
+                    model=bad_model,
+                    task=StageAwareSequenceTask(val_metric_seq),
+                    loss_fn=nn.MSELoss(),
+                    optimizer=optim.Adam(bad_model.parameters(), lr=0.001),
+                    args=bad_args,
+                    max_epochs=6,
+                    eval_interval=1,
+                    save_dir=str(part1_dir),
+                )
+
+        # Mismatched early-stop target on resume fails fast instead of crashing with KeyError later
+        bad_es_args = self._make_args()
+        bad_es_args.ckp_file = str(regular_ckps[0])
+        bad_es_args.runner.checkpoint = {"target": "val_metric", "mode": "min", "min_delta": 0.0}
+        bad_es_args.runner.early_stop = {"target": "test_metric", "patience": 2, "mode": "min", "min_delta": 0.0}
+        bad_es_model = SimpleModel(input_dim=10)
+        with pytest.raises(ValueError, match="early-stop target mismatch on resume"):
+            train_runner(
+                model=bad_es_model,
+                task=StageAwareSequenceTask(val_metric_seq),
+                loss_fn=nn.MSELoss(),
+                optimizer=optim.Adam(bad_es_model.parameters(), lr=0.001),
+                args=bad_es_args,
+                max_epochs=6,
+                eval_interval=1,
+                save_dir=str(part1_dir),
+            )
+
+        # Contradictory state vs best_model_state_dict fails fast in preflight
+        contradict_path = root / "contradict.pt"
+        contradict_payload = torch.load(regular_ckps[0], map_location="cpu", weights_only=True)
+        contradict_payload["state"]["best_monitored_metric"] = 999.0
+        torch.save(contradict_payload, contradict_path)
+        contra_args = self._make_args()
+        contra_args.ckp_file = str(contradict_path)
+        contra_args.runner.checkpoint = {"target": "val_metric", "mode": "min", "min_delta": 0.0}
+        contra_args.runner.early_stop = {"target": "val_metric", "patience": 2, "mode": "min", "min_delta": 0.0}
+        contra_model = SimpleModel(input_dim=10)
+        with pytest.raises(ValueError, match="contradict best_model_state_dict"):
+            train_runner(
+                model=contra_model,
+                task=StageAwareSequenceTask(val_metric_seq),
+                loss_fn=nn.MSELoss(),
+                optimizer=optim.Adam(contra_model.parameters(), lr=0.001),
+                args=contra_args,
+                max_epochs=6,
+                eval_interval=1,
+                save_dir=str(root / "contra_out"),
+            )
+
+        # Fork allows changing checkpoint and early-stop targets cleanly
+        fork_args = self._make_args()
+        fork_args.ckp_file = str(regular_ckps[0])
+        fork_args.runner.resume_mode = "fork"
+        fork_args.runner.checkpoint = {"target": "test_metric", "mode": "max", "min_delta": 0.0}
+        fork_args.runner.early_stop = {"target": "test_metric", "patience": 5, "mode": "max", "min_delta": 0.0}
+        fork_model = SimpleModel(input_dim=10)
+        fork_result = train_runner(
+            model=fork_model,
+            task=StageAwareSequenceTask(val_metric_seq),
+            loss_fn=nn.MSELoss(),
+            optimizer=optim.Adam(fork_model.parameters(), lr=0.001),
+            args=fork_args,
+            max_epochs=4,
+            eval_interval=1,
+            save_dir=str(root / "fork_child"),
+        )
+        assert fork_result["best_monitored_key"] == "test_metric"
+        assert fork_result["early_stopped"] is False
+
+        # Absent best_model_state_dict on resume projects authoritative fresh tracker onto state so re-save is resumable.
+        no_tracker_path = root / "no_tracker.pt"
+        no_tracker_payload = torch.load(regular_ckps[0], map_location="cpu", weights_only=True)
+        no_tracker_payload.pop("best_model_state_dict", None)
+        no_tracker_payload["state"]["best_monitored_metric"] = 0.3
+        no_tracker_payload["state"]["best_monitored_key"] = "val_metric"
+        no_tracker_payload["state"]["best_model_metrics_snapshot"] = {"val_metric": 0.3}
+        no_tracker_payload["state"]["best_ckp_file"] = "best_epoch3_step12.pt"
+        torch.save(no_tracker_payload, no_tracker_path)
+
+        nt_mgr = CheckpointManager(str(root / "nt_out"))
+        nt_model = SimpleModel(input_dim=10)
+        nt_opt = optim.Adam(nt_model.parameters(), lr=0.001)
+        nt_state = RunningState()
+        nt_tracker = BestModelTracker(target="val_metric", mode="min", min_delta=0.0)
+        nt_mgr.load(
+            str(no_tracker_path),
+            torch.device("cpu"),
+            nt_model,
+            StageAwareSequenceTask(val_metric_seq),
+            optimizer=nt_opt,
+            state=nt_state,
+            best_model_tracker=nt_tracker,
+        )
+        assert nt_state.best_monitored_metric is None
+        assert nt_state.best_monitored_key is None
+        assert nt_state.best_model_metrics_snapshot == {}
+        assert nt_state.best_ckp_file is None
+        resaved = nt_mgr.save(
+            nt_state, nt_model, StageAwareSequenceTask(val_metric_seq), optimizer=nt_opt, best_model_tracker=nt_tracker
+        )
+        previous_file = nt_mgr.save_dir / "best_epoch3_step12.pt"
+        previous_file.write_bytes(b"unowned checkpoint")
+        nt_mgr.save(nt_state, nt_model, StageAwareSequenceTask(val_metric_seq), is_best=True)
+        assert previous_file.read_bytes() == b"unowned checkpoint"
+        resaved_model = SimpleModel(input_dim=10)
+        nt_mgr.load(
+            resaved,
+            torch.device("cpu"),
+            resaved_model,
+            StageAwareSequenceTask(val_metric_seq),
+            optimizer=optim.Adam(resaved_model.parameters(), lr=0.001),
+            state=RunningState(),
+            best_model_tracker=BestModelTracker(target="val_metric", mode="min", min_delta=0.0),
+        )
+
+        # Incomplete best_model_state_dict fails in preflight BEFORE mutating model weights.
+        incomplete_path = root / "incomplete_best.pt"
+        incomplete_payload = torch.load(regular_ckps[0], map_location="cpu", weights_only=True)
+        incomplete_payload["best_model_state_dict"].pop("best_step")
+        torch.save(incomplete_payload, incomplete_path)
+        untouched_model = SimpleModel(input_dim=10)
+        before_weights = {k: v.clone() for k, v in untouched_model.state_dict().items()}
+        with pytest.raises(ValueError, match="missing required key"):
+            nt_mgr.load(
+                str(incomplete_path),
+                torch.device("cpu"),
+                untouched_model,
+                StageAwareSequenceTask(val_metric_seq),
+                optimizer=optim.Adam(untouched_model.parameters(), lr=0.001),
+                state=RunningState(),
+                best_model_tracker=BestModelTracker(target="val_metric", mode="min", min_delta=0.0),
+            )
+        for k, v in untouched_model.state_dict().items():
+            torch.testing.assert_close(v, before_weights[k], rtol=0, atol=0)
+
+        # Contradictory null key, fresh-tracker nonzero step, and bool-for-int all fail in preflight.
+        for label, mutate in (
+            ("null_key", lambda p: p["state"].__setitem__("best_monitored_key", None)),
+            (
+                "fresh_nonzero_step",
+                lambda p: (
+                    p["best_model_state_dict"].update({"best_metric": None, "best_epoch": 0, "best_step": 0}),
+                    p["state"].update(
+                        {"best_monitored_metric": None, "best_monitored_key": None, "best_epoch": 0, "best_step": 5}
+                    ),
+                ),
+            ),
+            ("bool_step", lambda p: p["state"].__setitem__("best_step", True)),
+        ):
+            bad_p = torch.load(regular_ckps[0], map_location="cpu", weights_only=True)
+            mutate(bad_p)
+            bad_file = root / f"bad_{label}.pt"
+            torch.save(bad_p, bad_file)
+            bad_m = SimpleModel(input_dim=10)
+            with pytest.raises(ValueError, match="contradict best_model_state_dict"):
+                nt_mgr.load(
+                    str(bad_file),
+                    torch.device("cpu"),
+                    bad_m,
+                    StageAwareSequenceTask(val_metric_seq),
+                    optimizer=optim.Adam(bad_m.parameters(), lr=0.001),
+                    state=RunningState(),
+                    best_model_tracker=BestModelTracker(target="val_metric", mode="min", min_delta=0.0),
+                )
+
+        # Matching saved NaN best_metric resumes cleanly; NaN vs finite is rejected.
+        nan_p = torch.load(regular_ckps[0], map_location="cpu", weights_only=True)
+        nan_p["best_model_state_dict"]["best_metric"] = float("nan")
+        nan_p["state"]["best_monitored_metric"] = float("nan")
+        nan_file = root / "nan_match.pt"
+        torch.save(nan_p, nan_file)
+        nan_tracker = BestModelTracker(target="val_metric", mode="min", min_delta=0.0)
+        nan_state = RunningState()
+        nan_m = SimpleModel(input_dim=10)
+        nt_mgr.load(
+            str(nan_file),
+            torch.device("cpu"),
+            nan_m,
+            StageAwareSequenceTask(val_metric_seq),
+            optimizer=optim.Adam(nan_m.parameters(), lr=0.001),
+            state=nan_state,
+            best_model_tracker=nan_tracker,
+        )
+        assert nan_tracker.best_metric != nan_tracker.best_metric  # NaN preserved
+        assert nan_state.best_monitored_metric != nan_state.best_monitored_metric
+
+        nan_p["state"]["best_monitored_metric"] = 0.5
+        nan_mismatch_file = root / "nan_mismatch.pt"
+        torch.save(nan_p, nan_mismatch_file)
+        nan_bad_m = SimpleModel(input_dim=10)
+        with pytest.raises(ValueError, match="contradict best_model_state_dict"):
+            nt_mgr.load(
+                str(nan_mismatch_file),
+                torch.device("cpu"),
+                nan_bad_m,
+                StageAwareSequenceTask(val_metric_seq),
+                optimizer=optim.Adam(nan_bad_m.parameters(), lr=0.001),
+                state=RunningState(),
+                best_model_tracker=BestModelTracker(target="val_metric", mode="min", min_delta=0.0),
+            )
 
 
 if __name__ == "__main__":

@@ -10,10 +10,11 @@ from qqtools import qdist
 
 
 class DDPMeanReducedLoss(torch.nn.Module):
-    def __init__(self, loss_fn, reduction: str = "mean") -> None:
+    def __init__(self, loss_fn, reduction: str = "mean", *, local_mean: bool = False) -> None:
         super().__init__()
         self.loss_fn = loss_fn
         self.reduction = reduction
+        self.local_mean = bool(local_mean)
         assert reduction in ["mean", "sum"]
 
     def forward(
@@ -44,6 +45,10 @@ class DDPMeanReducedLoss(torch.nn.Module):
                 # qq: if it's (bz,nA), there would be a mistake
                 assert input.dim() <= 2
                 num_samples = input.shape[0]
+            if self.local_mean:
+                if num_samples == 0:
+                    return loss * 0.0
+                return loss / num_samples
             num_samples = qdist.all_reduce(num_samples, device=input.device, reduceOp="sum")
             # Multiply by world size since gradients are averaged
             # across DDP replicas
@@ -225,4 +230,31 @@ def prepare_loss(args):
     else:
         raise TypeError(f"Unknown loss type: {type(loss)}")
 
+    return loss_fn
+
+
+def bind_accumulation_loss(loss_fn, *, distributed: bool, accum_grad: Optional[int]):
+    """Bind framework-known DDP mean-reduced losses to rank-local means when accum_grad > 1."""
+    if loss_fn is None or not distributed or accum_grad in (None, 1):
+        return loss_fn
+    if isinstance(loss_fn, DDPMeanReducedLoss):
+        if loss_fn.local_mean:
+            return loss_fn
+        return DDPMeanReducedLoss(loss_fn.loss_fn, reduction=loss_fn.reduction, local_mean=True)
+    if isinstance(loss_fn, ComboLoss):
+        rebound = {
+            key: bind_accumulation_loss(sub_loss, distributed=distributed, accum_grad=accum_grad)
+            for key, sub_loss in loss_fn.loss_fns.items()
+        }
+        if all(rebound[key] is loss_fn.loss_fns[key] for key in rebound):
+            return loss_fn
+        return ComboLoss(rebound, dict(loss_fn.loss_weights))
+    if isinstance(loss_fn, dict):
+        rebound = {
+            key: bind_accumulation_loss(sub_loss, distributed=distributed, accum_grad=accum_grad)
+            for key, sub_loss in loss_fn.items()
+        }
+        if all(rebound[key] is loss_fn[key] for key in rebound):
+            return loss_fn
+        return rebound
     return loss_fn

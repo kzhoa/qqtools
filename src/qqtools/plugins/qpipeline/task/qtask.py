@@ -112,6 +112,12 @@ class qTaskBase(ABC):
         an explicit keyword parameter ``ctx: BatchContext`` (e.g.
         ``def batch_loss(self, out, batch_data, loss_fn, *, ctx):``).
 
+        Under ``accum_grad > 1``, ``'loss'`` must represent ``(local_mean_loss, local_effective_count)``
+        (a bare tensor defaults to ``count=1.0``). Framework-constructed ``DDPMeanReducedLoss``
+        wrappers are bound to rank-local means when ``accum_grad > 1`` so DDP windows normalize
+        once by the global window sample count; multi-head losses with distinct denominators
+        remain task-managed.
+
         Returns:
             dict: ``{ 'loss': (loss_value, sample_count) }``
         """

@@ -138,6 +138,7 @@ def setup_agent_with_ema(request):
 
 def test_ema_update_and_evaluation(setup_agent_with_ema):
     agent, model, ema_model, device = setup_agent_with_ema
+    assert agent._ema_offload_ctx._auto_offload_enabled is False
 
     # Store initial model and EMA model parameters
     initial_model_params = {n: p.clone() for n, p in model.named_parameters()}
@@ -202,14 +203,25 @@ def test_direct_ema_evaluation_preserves_standard_metric_keys(setup_agent_with_e
     assert aggregated_results.target_value("ema_val_metric") is not None
 
 
-def test_enabled_auto_offload_always_offloads_for_ema_evaluation():
-    agent, model, _, _ = _build_agent_for_offload_tests(auto_offload=True)
+def test_enabled_auto_offload_uses_ema_values_without_moving_the_model():
+    agent, model, ema, _ = _build_agent_for_offload_tests(auto_offload=True)
+    model.linear.eval()
+    with torch.no_grad():
+        model.linear.weight.add_(1)
+    original = model.linear.weight.detach().clone()
+    seen = []
 
-    with patch.object(model, "cpu", wraps=model.cpu) as cpu_spy:
-        agent.evaluate(use_ema=True)
+    def capture(module, inputs, output):
+        seen.append(module.weight.detach().clone())
 
-    cpu_spy.assert_called_once()
-    assert agent._ema_offload_ctx._auto_offload_enabled is True
+    with model.linear.register_forward_hook(capture), patch.object(model, "_apply", wraps=model._apply) as convert:
+        actual = agent.evaluate(use_ema=True)
+    assert seen and all(torch.equal(weight, ema.module.linear.weight) for weight in seen)
+    assert model.training and not model.linear.training
+    assert torch.equal(model.linear.weight, original)
+    convert.assert_not_called()
+    reference = agent.evaluate(model=SimpleModel(), use_ema=True)
+    assert actual.to_dict() == reference.to_dict()
 
 
 def test_disabled_auto_offload_never_offloads():

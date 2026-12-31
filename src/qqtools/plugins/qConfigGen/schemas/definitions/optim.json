@@ -233,8 +233,8 @@
                 },
                 "auto_offload": {
                     "type": "boolean",
-                    "default": true,
-                    "description": "Offload the main model during EMA evaluation"
+                    "default": false,
+                    "description": "Back up training values to CPU and evaluate EMA in place on a single device or under DDP."
                 },
                 "accum_dtype": {
                     "type": ["string", "null"],

@@ -56,7 +56,7 @@ def test_qpipeline_init_for_train_default_decay_allows_multiple_updates(base_arg
     ("optim_section", "has_ema_model", "expected_auto_offload"),
     [
         ({"ema_params": {"auto_offload": False}}, True, False),
-        (None, False, True),
+        (None, False, False),
     ],
 )
 def test_qpipeline_fit_works_when_init_for_train_bypassed(

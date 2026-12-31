@@ -47,7 +47,7 @@ OPTIMIZER_DEFAULTS = {
 EMA_DEFAULTS = {
     "ema": False,
     "ema_decay": 0.99,
-    "auto_offload": True,
+    "auto_offload": False,
 }
 
 
@@ -250,7 +250,7 @@ def prompt_ema_params():
         default_val = EMA_DEFAULTS["auto_offload"]
         default_text = "yes" if default_val else "no"
         value = (
-            prompt(f"  Automatically offload the main model for EMA evaluation? (yes/no, default: {default_text}): ")
+            prompt(f"  Back up weights to CPU and evaluate EMA in place? (yes/no, default: {default_text}): ")
             .strip()
             .lower()
         )

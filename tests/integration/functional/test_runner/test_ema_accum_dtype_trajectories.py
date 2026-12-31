@@ -78,6 +78,7 @@ def _run(
     *,
     max_steps: int,
     save_interval: int = 2,
+    auto_offload: bool = False,
     optimizer=None,
     scheduler=None,
     task: TinyTask | None = None,
@@ -94,7 +95,8 @@ def _run(
         save_dir=str(save_dir),
         max_steps=max_steps,
         run_mode="step",
-        eval_interval=99,
+        eval_interval=1 if auto_offload else 99,
+        auto_offload=auto_offload,
         save_interval=save_interval,
         ema_model=ema_model,
         log_granularity=None,
@@ -118,7 +120,8 @@ def _phase_checkpoint(save_dir: Path, step: int) -> Path:
     return matches[0]
 
 
-def test_standard_resume_fp64_trajectory_exact_equality(tmp_path):
+@pytest.mark.parametrize("auto_offload", [False, True])
+def test_standard_resume_fp64_trajectory_exact_equality(tmp_path, auto_offload):
     ema_cfg = {"ema": True, "ema_decay": 0.999, "accum_dtype": "float64"}
 
     ref_model = _make_model()
@@ -135,7 +138,9 @@ def test_standard_resume_fp64_trajectory_exact_equality(tmp_path):
         res_ema,
         max_steps=6,
         save_interval=6,
+        auto_offload=auto_offload,
     )
+    torch.testing.assert_close(res_model.state_dict(), ref_model.state_dict(), rtol=0, atol=0)
 
     assert all(t.dtype == torch.float64 for t in res_ema._precision.accum.values())
     assert int(res_ema.n_averaged.item()) == 6
@@ -693,7 +698,9 @@ def test_cuda_restore_moves_model_extra_state_to_cuda_and_keeps_ema_on_cpu(tmp_p
     )
     with ctx(dst_model, use_ema=True) as active:
         ema_out = active(x)
-        expected_ema_out = active.module.linear(x) * torch.tensor([3.5], device="cuda")
+        assert active is dst_model
+        shadow = dst_ema.module.linear
+        expected_ema_out = nn.functional.linear(x, shadow.weight.cuda(), shadow.bias.cuda()) * 3.5
         torch.testing.assert_close(ema_out, expected_ema_out, rtol=0, atol=0)
         assert all(t.device.type == "cpu" and t.dtype == torch.float64 for t in dst_ema._precision.accum.values())
     assert all(p.device.type == "cpu" for p in dst_ema.module.parameters())

@@ -27,7 +27,7 @@ from ...entry_utils.scheduler import (
 from ...qlogger import qLogger
 from ...task.qtask import qTaskBase
 from ...types import OptimPhaseInfo
-from ..contracts import TaskValidationContext
+from ..contracts import TaskValidationContext, normalize_comparable
 from .epoch_suffix import compute_steps_per_epoch, is_epoch_suffix, standardize_epoch_suffixes
 from .types import RunConfig, RunMode, RunningState
 
@@ -82,6 +82,22 @@ def _validate_scheduler_optimizer_binding(scheduler: Any, optimizer: torch.optim
             _validate_scheduler_optimizer_binding(child, optimizer, f"{label}._schedulers[{idx}]")
 
 
+def _freeze_primitive_state(value: Any) -> Any:
+    if isinstance(value, bool) or value is None or isinstance(value, (int, str)):
+        return value
+    if isinstance(value, float):
+        return normalize_comparable(value)
+    if isinstance(value, Mapping):
+        return tuple(
+            (str(key), _freeze_primitive_state(item))
+            for key, item in sorted(value.items(), key=lambda kv: str(kv[0]))
+            if not callable(item)
+        )
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_primitive_state(item) for item in value if not callable(item))
+    return type(value).__name__
+
+
 def build_standard_restore_scheduler_descriptor(scheduler: qWarmupScheduler | None) -> tuple[Any, ...]:
     return (
         scheduler is not None,
@@ -93,7 +109,11 @@ def build_standard_restore_scheduler_descriptor(scheduler: qWarmupScheduler | No
         if scheduler is None or scheduler.main_scheduler is None
         else getattr(scheduler.main_scheduler, "last_epoch", None),
         None if scheduler is None else scheduler.step_on,
-        None if scheduler is None else tuple(float(lr) for lr in scheduler.get_lr()),
+        None if scheduler is None else float(scheduler.warmup_factor),
+        None
+        if scheduler is None or scheduler.main_scheduler is None
+        else _freeze_primitive_state(scheduler.main_scheduler.state_dict()),
+        None if scheduler is None else tuple(normalize_comparable(float(lr)) for lr in scheduler.get_lr()),
     )
 
 
@@ -253,6 +273,7 @@ class OptimSetup:
         resume_mode: str = "resume",
         early_stop_enabled: bool = True,
         ema_model: qEMA | None = None,
+        auto_offload: bool = False,
     ) -> tuple[Any, ...]:
         self.restore_requested = restore_path is not None
         self.restore_effective = self.restore_requested
@@ -273,7 +294,7 @@ class OptimSetup:
         phased = self.phased
         length = (
             len(task.train_loader)
-            if phased or uses_epoch_suffix or inferred_steps or self._legacy_warmup is not None
+            if config.distributed or phased or uses_epoch_suffix or inferred_steps or self._legacy_warmup is not None
             else None
         )
         accumulation = config.accum_grad or 1
@@ -315,7 +336,7 @@ class OptimSetup:
             save_interval,
             config.completion_eval,
             completion_save,
-            (config.use_ema, effective_accum_dtype_name),
+            (config.use_ema, effective_accum_dtype_name, config.use_ema and auto_offload),
             early_stop_enabled,
             self.plan.plan_digest if self.plan else None,
             self.groups.param_group_names_hash if self.groups else None,
@@ -323,19 +344,20 @@ class OptimSetup:
         )
 
     def build_standard(self, model: nn.Module, logger: qLogger) -> tuple[torch.optim.Optimizer, qWarmupScheduler]:
+        effective_args = self.resolved_args if self.resolved_args is not None else self.args
         optimizer = self.optimizer
         if optimizer is None:
-            optimizer = prepare_optimizer(self.args, model, logger=logger)
+            optimizer = prepare_optimizer(effective_args, model, logger=logger)
         scheduler = self.scheduler
         if _is_legacy_null_scheduler(scheduler):
             scheduler = None
         elif isinstance(scheduler, qWarmupScheduler):
             return optimizer, scheduler
         elif scheduler is None:
-            scheduler_name = _field(_field(self.args, "optim"), "scheduler")
+            scheduler_name = _field(_field(effective_args, "optim"), "scheduler")
             if not is_disabled_scheduler_name(scheduler_name):
                 return optimizer, prepare_scheduler(
-                    self.args,
+                    effective_args,
                     optimizer,
                     batches_per_epoch=self._legacy_warmup[0] if self._legacy_warmup is not None else 0,
                 )
@@ -377,6 +399,14 @@ def verify_ddp_startup_agreement(
     _verify_agreement("startup_descriptor", descriptor, distributed)
 
 
+def verify_ddp_standard_scheduler_agreement(
+    scheduler_descriptor: tuple[Any, ...],
+    scheduler_target: str,
+    distributed: bool,
+) -> None:
+    _verify_agreement("standard_scheduler", (scheduler_descriptor, scheduler_target), distributed)
+
+
 def verify_ddp_standard_restore_agreement(
     resume_mode,
     state,
@@ -390,7 +420,7 @@ def verify_ddp_standard_restore_agreement(
         state.epoch,
         state.global_step,
         state.batch_idx_in_epoch,
-        best_model_state,
+        normalize_comparable(best_model_state),
         scheduler_descriptor,
         optimizer_param_group_names_hash,
     )
@@ -422,7 +452,7 @@ def verify_ddp_restore_agreement(
         controller.current_lr(),
         groups.param_group_names_hash,
     )
-    _verify_agreement("restore_descriptor", (descriptor, best_model_state), distributed)
+    _verify_agreement("restore_descriptor", (descriptor, normalize_comparable(best_model_state)), distributed)
 
 
 def validate_optim_runtime_step(runtime: OptimUpdates | None, *, state: RunningState) -> None:
@@ -443,14 +473,18 @@ def build_validation_scheduler_step(
     runtime: StandardOptimRuntime | OptimPhaseController,
     scheduler_target: str,
     logger: qLogger,
-) -> Callable[[TaskValidationContext], None] | None:
+) -> Callable[[TaskValidationContext], tuple[Any, ...]] | None:
     if isinstance(runtime, OptimPhaseController):
         return None
     effective_scheduler = runtime.scheduler
     if effective_scheduler is None or effective_scheduler.step_on != SCHEDULER_STEP_ON_VALID_END:
         return None
 
-    def _step_validation_scheduler(context: TaskValidationContext) -> None:
+    def _step_validation_scheduler(context: TaskValidationContext) -> tuple[Any, ...]:
+        can_step = (
+            effective_scheduler.current_step >= effective_scheduler.warmup_steps
+            and effective_scheduler.main_scheduler is not None
+        )
         if effective_scheduler.is_plateau:
             metric = context.evaluation.target_value(scheduler_target)
             if metric is None:
@@ -460,10 +494,11 @@ def build_validation_scheduler_step(
                     context.epoch,
                     context.global_step,
                 )
-                return
+                return ("skip",)
             effective_scheduler.step_main(metrics=metric)
-            return
+            return ("plateau", scheduler_target, float(metric)) if can_step else ("skip",)
         effective_scheduler.step_main()
+        return ("step",) if can_step else ("skip",)
 
     return _step_validation_scheduler
 

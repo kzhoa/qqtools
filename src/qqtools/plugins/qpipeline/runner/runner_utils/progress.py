@@ -522,7 +522,7 @@ class PlainProgress:
         pass
 
     def on_eval_start(self, context: EvaluationStartedFact):
-        self.current_stage = context.stage.value
+        self.current_stage = context.evaluation_stage or "eval"
 
     def on_eval_end(self, context: EvaluationCommittedFact):
         self.current_stage = "train"
@@ -609,19 +609,11 @@ class ProgressTracker:
 
     def on_eval_start(self, context: EvaluationStartedFact):
         """Callback before evaluation starts."""
-        if hasattr(self.strategy, "on_eval_start"):
-            try:
-                self.strategy.on_eval_start(context)
-            except Exception:
-                pass
+        self.strategy.on_eval_start(context)
 
     def on_eval_end(self, context: EvaluationCommittedFact):
         """Callback after evaluation ends."""
-        if hasattr(self.strategy, "on_eval_end"):
-            try:
-                self.strategy.on_eval_end(context)
-            except Exception:
-                pass
+        self.strategy.on_eval_end(context)
 
     def on_run_end(self):
         """Callback at the end of the entire run."""

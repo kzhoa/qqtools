@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Mapping, Optional, Union
 
 from ..contracts import EvaluationCommittedFact, TrainBoundaryCommittedFact
 from .common import _is_periodic_trigger
-from .types import RunConfig
+from .types import RunConfig, RunMode
 
 
 class MetricsJsonlLogger:
@@ -75,7 +75,8 @@ class MetricsJsonlObserver:
     def on_train_boundary(self, context: TrainBoundaryCommittedFact) -> None:
         if "eval" in self.log_granularity:
             is_epoch_end = context.batch_index == context.total_batches - 1
-            if _is_periodic_trigger(
+            is_eval_boundary = is_epoch_end if self.config.run_mode == RunMode.EPOCH else context.did_optimizer_step
+            if is_eval_boundary and _is_periodic_trigger(
                 run_mode=self.config.run_mode,
                 interval=self.config.eval_interval,
                 global_step=context.global_step,

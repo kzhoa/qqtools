@@ -89,13 +89,14 @@ class ParentModule(nn.Module):
 
 
 def test_resolve_ema_params_valid_inputs():
-    assert resolve_ema_params(None) == ResolvedEmaParams(False, 0.99, True, None)
-    assert resolve_ema_params(None, default_auto_offload=False) == ResolvedEmaParams(False, 0.99, False, None)
-    assert resolve_ema_params({"ema": True}) == ResolvedEmaParams(True, 0.99, True, None)
+    assert resolve_ema_params(None) == ResolvedEmaParams(False, 0.99, False, None)
+    assert resolve_ema_params(None, default_auto_offload=True) == ResolvedEmaParams(False, 0.99, True, None)
+    assert resolve_ema_params({"ema": True}) == ResolvedEmaParams(True, 0.99, False, None)
+    assert resolve_ema_params({"auto_offload": True}).auto_offload is True
     assert resolve_ema_params(qDict({"ema": True, "ema_decay": 0.999, "accum_dtype": "float64"})) == ResolvedEmaParams(
-        True, 0.999, True, torch.float64
+        True, 0.999, False, torch.float64
     )
-    cfg = EmaParamsConfig(ema=True, ema_decay=0.95, auto_offload=False, accum_dtype="float32")
+    cfg = EmaParamsConfig(ema=True, ema_decay=0.95, accum_dtype="float32")
     assert resolve_ema_params(cfg) == ResolvedEmaParams(True, 0.95, False, torch.float32)
     assert resolve_ema_params({"accum_dtype": None}) == resolve_ema_params({})
 

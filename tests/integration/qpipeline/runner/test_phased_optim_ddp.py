@@ -18,6 +18,7 @@ from torch.nn.parallel import DistributedDataParallel
 import qqtools as qt
 from qqtools.plugins.qpipeline import BatchContext
 from qqtools.plugins.qpipeline.entry_utils.phased_optim import OptimPhaseController
+from qqtools.plugins.qpipeline.entry_utils.qema import qEMA
 from qqtools.plugins.qpipeline.runner.agent import RunningAgent
 from qqtools.plugins.qpipeline.runner.contracts import BoundaryDispatchError
 from qqtools.plugins.qpipeline.runner.runner import train_runner
@@ -76,6 +77,19 @@ def _run(root, args, model, task, **options):
     )
 
 
+_SAVE_COLLECTIVES = ["all_gather_object", "broadcast_object_list", "all_gather_object"]
+_FOUR_STEP_SUFFIX = ["all_reduce"] * 6 + ["all_gather_object"] + _SAVE_COLLECTIVES
+_FOUR_STEP_TRACE = _SAVE_COLLECTIVES + _FOUR_STEP_SUFFIX
+
+
+def _assert_startup_descriptor(descriptor, *, expected_mode: str) -> None:
+    assert descriptor[0] == expected_mode
+    assert descriptor[-2] is None
+    runner_controls = descriptor[-1]
+    assert isinstance(runner_controls, dict)
+    assert set(runner_controls) == {"print_freq", "ddp_eval_dedup", "task_cache", "best", "early_stop"}
+
+
 def _check_failures(rank, root, model):
     for case in (
         "mode",
@@ -84,6 +98,13 @@ def _check_failures(rank, root, model):
         "scheduler_suffix",
         "phase_suffix",
         "profiler",
+        "print_freq",
+        "ddp_eval_dedup",
+        "ema_offload",
+        "standard_length",
+        "task_cache",
+        "best_policy",
+        "early_stop_policy",
         "standard_progress",
         "observation",
         "agent",
@@ -104,12 +125,14 @@ def _check_failures(rank, root, model):
         phased = case not in (
             "scheduler_suffix",
             "runner_suffix",
+            "standard_length",
+            "ema_offload",
             "standard_progress",
             "standard_one_missing",
             "standard_missing",
         ) and not (case == "mode" and rank == 0)
         args = _args(rank, phased)
-        task = _Task(50 if case == "length" and rank else 32)
+        task = _Task(50 if case in ("length", "standard_length") and rank else 32)
         options = {"max_steps": 4}
         local_model = model
         error, match = RuntimeError, "startup_descriptor"
@@ -127,6 +150,18 @@ def _check_failures(rank, root, model):
             args.optim.phases.first.steps = 3 if rank else "1epoch"
         if case == "profiler" and rank:
             options["use_profiler"] = True
+        if case == "ema_offload":
+            options.update(ema_model=qEMA(unwrap_logical_model(model)), auto_offload=bool(rank))
+        if case == "print_freq" and rank:
+            options["print_freq"] = 2
+        if case == "ddp_eval_dedup" and rank:
+            args.runner.ddp_eval_dedup = False
+        if case == "task_cache" and rank:
+            task._opt_impl.add("batch_cache")
+        if case == "best_policy" and rank:
+            args.runner.checkpoint.mode = "max"
+        if case == "early_stop_policy" and rank:
+            args.runner.early_stop = qt.qDict({"enabled": True, "patience": 3, "target": "val_metric"})
         if case == "standard_progress":
             args.ckp_file = str(root / "standard" / ("epoch1_step4.pt" if rank else "epoch0_step2.pt"))
             match = "standard_restore"
@@ -274,15 +309,47 @@ def _trajectory(rank, root, phased, restore=None, phases=None):
         result = _run(root, args, model, task, max_steps=4)
     assert result["final_step"] == 4
     assert len(descriptors) == (2 if phased else 1)
-    assert descriptors[0][0] == ("phased" if phased else "standard")
-    assert len(descriptors[0]) == 19
-    assert descriptors[0][-1] is None
+    _assert_startup_descriptor(descriptors[0], expected_mode="phased" if phased else "standard")
     if phased:
         assert len(descriptors[1]) == 11
         assert descriptors[1][0] == ("resume" if restore else "fresh")
         if restore:
             assert descriptors[1][3:7] == (0, 2, 2, 1)
     return model, task.steps, calls
+
+
+def _check_standard_suffix_restore_retry(rank, root):
+    seed_dir = root / "suffix_seed"
+    torch.manual_seed(123)
+    seed_model = DistributedDataParallel(nn.Linear(6, 1))
+    seed_args = _args(rank, phased=False)
+    seed_args.optim.scheduler = "cosine"
+    seed_args.optim.scheduler_params = qt.qDict({"T_max": "1epoch"})
+    assert _run(seed_dir, seed_args, seed_model, _Task(32), max_steps=2, save_interval=2)["final_step"] == 2
+    valid_ckp = seed_dir / "epoch0_step2.pt"
+    corrupt_ckp = root / "suffix_corrupt.pt"
+    if rank == 0:
+        payload = torch.load(valid_ckp, map_location="cpu", weights_only=True)
+        payload.pop("scheduler_state_dict")
+        torch.save(payload, corrupt_ckp)
+    dist.barrier()
+
+    retry_args = _args(rank, phased=False, restore=valid_ckp)
+    retry_args.optim.scheduler = "cosine"
+    retry_args.optim.scheduler_params = qt.qDict({"T_max": "1epoch"})
+    if rank == 1:
+        retry_args.ckp_file = str(corrupt_ckp)
+
+    with pytest.raises(BoundaryDispatchError, match="training checkpoint restore failed on rank 1"):
+        _run(root / "suffix_retry_fail", retry_args, DistributedDataParallel(nn.Linear(6, 1)), _Task(32), max_steps=4)
+    assert retry_args.optim.scheduler_params["T_max"] == "1epoch"
+
+    retry_args.ckp_file = str(valid_ckp)
+    result = _run(
+        root / "suffix_retry_ok", retry_args, DistributedDataParallel(nn.Linear(6, 1)), _Task(32), max_steps=4
+    )
+    assert result["final_step"] == 4
+    assert retry_args.optim.scheduler_params["T_max"] == 3
 
 
 def _worker(rank, directory):
@@ -293,9 +360,7 @@ def _worker(rank, directory):
     try:
         _, _, standard = _trajectory(rank, root / "standard", False)
         model, steps, phased = _trajectory(rank, root, True)
-        save = ["all_gather_object", "broadcast_object_list", "all_gather_object"]
-        suffix = ["all_reduce"] * 6 + ["all_gather_object"] + ["all_reduce"] * 3 + save
-        assert standard == ["all_reduce"] * 6 + save + suffix
+        assert standard == _FOUR_STEP_TRACE
         assert phased == standard
         assert unwrap_logical_model(torch.compile(model, backend="eager")) is model.module
         assert (
@@ -303,7 +368,7 @@ def _worker(rank, directory):
         )
         boundary = root / "epoch0_step2.pt"
         resumed, tail, resumed_calls = _trajectory(rank, root / "resumed", True, boundary)
-        assert resumed_calls == suffix
+        assert resumed_calls == _FOUR_STEP_SUFFIX
         assert tail == steps[2:] and len(tail) == 2
         torch.testing.assert_close(resumed.state_dict(), model.state_dict(), rtol=0, atol=0)
         if rank == 0:
@@ -317,6 +382,8 @@ def _worker(rank, directory):
             assert final["optim_phase_state"] == restored["optim_phase_state"]
             metric = read(boundary)
             metric["best_model_state_dict"]["best_metric"] = 0.125
+            metric["state"]["best_monitored_metric"] = 0.125
+            metric["state"]["best_monitored_key"] = metric["best_model_state_dict"]["target"]
             torch.save(metric, root / "metric.pt")
             parent = read(boundary)
             parent["optim_phase_state"]["plan"]["phases"][1]["end_lr"] = 0.001
@@ -325,6 +392,7 @@ def _worker(rank, directory):
         _check_failures(rank, root, model)
         _check_profiler_failure(rank, root, model)
         _check_save_failure(rank, root / "failed", model)
+        _check_standard_suffix_restore_retry(rank, root)
     finally:
         dist.destroy_process_group()
 
@@ -354,9 +422,7 @@ def _curve_and_expr_worker(rank, directory):
     )
     try:
         _, _, standard = _trajectory(rank, root / "standard", False)
-        save = ["all_gather_object", "broadcast_object_list", "all_gather_object"]
-        suffix = ["all_reduce"] * 6 + ["all_gather_object"] + ["all_reduce"] * 3 + save
-        assert standard == ["all_reduce"] * 6 + save + suffix
+        assert standard == _FOUR_STEP_TRACE
 
         for label, phases in [
             (
@@ -382,7 +448,7 @@ def _curve_and_expr_worker(rank, directory):
             assert gathered[0] == gathered[1]
             boundary = run_dir / "epoch0_step2.pt"
             resumed, tail, resumed_calls = _trajectory(rank, root / f"{label}_resumed", True, boundary, phases=phases)
-            assert resumed_calls == suffix
+            assert resumed_calls == _FOUR_STEP_SUFFIX
             assert tail == steps[2:] and len(tail) == 2
             torch.testing.assert_close(resumed.state_dict(), model.state_dict(), rtol=0, atol=0)
 
@@ -623,9 +689,7 @@ def _ctx_ddp_worker(rank, directory):
             result = _run(root / "ctx_ok", args, model, task, max_steps=4)
         assert result["final_step"] == 4
         assert task.phases == [(0, "warmup"), (1, "warmup"), (2, "decay"), (3, "decay")]
-        save = ["all_gather_object", "broadcast_object_list", "all_gather_object"]
-        suffix = ["all_reduce"] * 6 + ["all_gather_object"] + ["all_reduce"] * 3 + save
-        assert calls == ["all_reduce"] * 6 + save + suffix
+        assert calls == _FOUR_STEP_TRACE
 
         def _renamed_args():
             cfg = _args(rank, True)
@@ -641,7 +705,7 @@ def _ctx_ddp_worker(rank, directory):
             )
             return cfg
 
-        # 2. Non-opt-in tasks keep name-agnostic startup agreement and exact 19-element base descriptor.
+        # 2. Non-opt-in tasks keep name-agnostic startup agreement (no phase-name tuple attached).
         captured_descriptors = []
         original_all_gather_object = dist.all_gather_object
 
@@ -657,7 +721,7 @@ def _ctx_ddp_worker(rank, directory):
                 _run(root / "plain_rename_ok", _renamed_args(), plain_model, _Task(32), max_steps=4)["final_step"] == 4
             )
         assert len(captured_descriptors) == 1
-        assert len(captured_descriptors[0]) == 19
+        _assert_startup_descriptor(captured_descriptors[0], expected_mode="phased")
 
         # 3. Opt-in tasks reject mismatched phase names across ranks even when plan_digest matches.
         with pytest.raises(RuntimeError, match="startup_descriptor mismatch"):
@@ -1025,6 +1089,390 @@ def test_two_rank_eval_cleanup_ddp_behaviors(tmp_path):
     try:
         while not processes.join(timeout=1):
             assert time.monotonic() < deadline, "Two-rank eval cleanup DDP test exceeded its deadline"
+    finally:
+        for process in processes.processes:
+            if process.is_alive():
+                process.kill()
+            process.join(timeout=5)
+
+
+def _p2_control_and_accum_worker(rank, directory):
+    from qqtools.plugins.qpipeline.entry_utils.loss import ComboLoss, DDPMeanReducedLoss, bind_accumulation_loss
+    from qqtools.plugins.qpipeline.runner.contracts import TaskValidationContext
+    from qqtools.plugins.qpipeline.runner.hooks import LoopDirective, RunnerHooks
+    from qqtools.plugins.qpipeline.runner.runner_utils.best_model import BestModelTracker
+    from qqtools.plugins.qpipeline.runner.runner_utils.ckp_manager import (
+        CheckpointManager,
+        CheckpointPlugin,
+        CheckpointPolicy,
+    )
+    from qqtools.plugins.qpipeline.runner.runner_utils.earlystop import EarlyStopController, EarlyStopper
+    from qqtools.plugins.qpipeline.runner.runner_utils.evaluation import (
+        EvaluationResult,
+        LoaderEvaluation,
+        ModelEvaluation,
+        StageEvaluation,
+    )
+    from qqtools.plugins.qpipeline.runner.runner_utils.types import RunConfig, RunMode
+    from qqtools.plugins.qpipeline.task.qtask import qTaskBase
+    from qqtools.plugins.qpipeline.types import Stage
+
+    root = Path(directory)
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{root / 'rendezvous_p2'}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=40),
+    )
+    try:
+        # 1. Validation control divergence caught in pre-control settlement BEFORE CheckpointPlugin._save().
+        class DivergentScoreTask(_Task):
+            def post_metrics_to_value(self, result, *, stage: Stage):
+                if stage is Stage.VAL:
+                    return 0.2 if rank == 0 else 0.9
+                return 0.5
+
+        div_model = DistributedDataParallel(nn.Linear(6, 1))
+        div_task = DivergentScoreTask(16)
+        div_hooks = RunnerHooks()
+        div_save_called = []
+
+        class SpyManager(CheckpointManager):
+            def save(self, *a, **kw):
+                div_save_called.append(rank)
+                return super().save(*a, **kw)
+
+        div_mgr = SpyManager(str(root / "div_val"), rank=rank, distributed=True)
+        div_tracker = BestModelTracker(target="val_metric", mode="min")
+        div_opt = torch.optim.SGD(div_model.parameters(), lr=0.01)
+        div_agent = RunningAgent(
+            model=div_model,
+            task=div_task,
+            loss_fn=nn.MSELoss(),
+            optimizer=div_opt,
+            config=RunConfig(
+                run_mode=RunMode.STEP, max_steps=1, eval_interval=1, distributed=True, rank=rank, device="cpu"
+            ),
+            device=torch.device("cpu"),
+            best_model_tracker=div_tracker,
+            hooks=div_hooks,
+        )
+        CheckpointPlugin(
+            div_mgr,
+            div_model,
+            div_task,
+            div_agent.state,
+            CheckpointPolicy(99, None, False, False),
+            optimizer=div_opt,
+            best_model_tracker=div_tracker,
+        ).register(div_hooks)
+        div_hooks.freeze()
+        with pytest.raises(BoundaryDispatchError, match="validation listener/scheduler dispatch diverged across ranks"):
+            div_agent.run()
+        assert div_save_called == []
+
+        # 2. EarlyStopController divergence raises synchronized RuntimeError.
+        es_stopper = EarlyStopper(
+            patiences={"val_metric": 2}, mode={"val_metric": "min"}, min_delta={"val_metric": 0.0}
+        )
+        if rank == 1:
+            es_stopper.counters["val_metric"] = 1
+            es_stopper.extremums["val_metric"] = 0.1
+        es_ctrl = EarlyStopController(es_stopper, target="val_metric")
+        es_ctx = TaskValidationContext(
+            epoch=0,
+            global_step=1,
+            evaluation=EvaluationResult(
+                models=(
+                    ModelEvaluation(
+                        variant="standard",
+                        stages=(
+                            StageEvaluation(
+                                stage=Stage.VAL,
+                                loaders=(LoaderEvaluation(name=None, metrics={"mse": 0.5}),),
+                                score=0.5,
+                            ),
+                        ),
+                    ),
+                )
+            ),
+            is_best=False,
+            previous_best=None,
+            lr=0.01,
+        )
+        with pytest.raises(RuntimeError, match="early-stop control diverged across ranks"):
+            es_ctrl.decide(es_ctx, distributed=True)
+
+        # 3. CheckpointManager(distributed=False) inside initialized process group executes 0 collectives.
+        local_model = nn.Linear(6, 1)
+        local_task = _Task(16)
+        local_calls = []
+        with _trace_collectives(local_calls):
+            local_path = CheckpointManager(str(root / f"local_r{rank}"), rank=0, distributed=False).save(
+                div_agent.state, local_model, local_task, optimizer=torch.optim.SGD(local_model.parameters(), lr=0.01)
+            )
+        assert Path(local_path).is_file()
+        assert local_calls == []
+
+        # 4. Fresh standard scheduler mismatch caught at setup agreement (warmup and schedule params).
+        sched_args = _args(rank, phased=False)
+        sched_args.optim.scheduler = "cosine"
+        sched_args.optim.scheduler_params = qt.qDict({"T_max": 10})
+        sched_args.optim.warmup_params = qt.qDict({"warmup_steps": 1 if rank == 0 else 2})
+        with pytest.raises(RuntimeError, match="standard_scheduler mismatch"):
+            _run(root / "sched_mismatch", sched_args, DistributedDataParallel(nn.Linear(6, 1)), _Task(32), max_steps=4)
+
+        tmax_args = _args(rank, phased=False)
+        tmax_args.optim.scheduler = "cosine"
+        tmax_args.optim.scheduler_params = qt.qDict({"T_max": 10 if rank == 0 else 20, "step_on": "valid_end"})
+        with pytest.raises(RuntimeError, match="standard_scheduler mismatch"):
+            _run(root / "tmax_mismatch", tmax_args, DistributedDataParallel(nn.Linear(6, 1)), _Task(32), max_steps=4)
+
+        # 5. Non-terminal LoopDirective(end_epoch=True): matching rollover succeeds, divergent fails synchronously.
+        class RolloverSampler(torch.utils.data.SequentialSampler):
+            def __init__(self, data_source):
+                super().__init__(data_source)
+                self.epochs = []
+
+            def set_epoch(self, epoch: int) -> None:
+                self.epochs.append(epoch)
+
+        def _make_four_batch_task():
+            t = _Task(16)
+            ds = torch.utils.data.TensorDataset(torch.ones(4, 6), torch.zeros(4, 1))
+            s = RolloverSampler(ds)
+            t.train_loader = torch.utils.data.DataLoader(ds, batch_size=1, sampler=s)
+            return t, s
+
+        roll_task, roll_sampler = _make_four_batch_task()
+        roll_hooks = RunnerHooks()
+        roll_hooks.set_optimizer_step_end_hook(
+            lambda ctx: LoopDirective(end_epoch=(ctx.epoch == 0 and ctx.global_step == 2)),
+            provider_id="test.ddp_rollover",
+        )
+        roll_hooks.freeze()
+        roll_model = DistributedDataParallel(nn.Linear(6, 1))
+        roll_agent = RunningAgent(
+            model=roll_model,
+            task=roll_task,
+            loss_fn=nn.MSELoss(),
+            optimizer=torch.optim.SGD(roll_model.parameters(), lr=0.01),
+            config=RunConfig(
+                run_mode=RunMode.EPOCH, max_epochs=2, eval_interval=99, distributed=True, rank=rank, device="cpu"
+            ),
+            device=torch.device("cpu"),
+            hooks=roll_hooks,
+        )
+        roll_agent.run()
+        assert roll_agent.state.epoch == 2
+        assert roll_agent.state.global_step == 6
+        assert roll_sampler.epochs == [0, 1]
+
+        div_roll_task, _ = _make_four_batch_task()
+        div_roll_hooks = RunnerHooks()
+        div_roll_hooks.set_optimizer_step_end_hook(
+            lambda ctx: LoopDirective(end_epoch=(rank == 0 and ctx.global_step == 2)),
+            provider_id="test.ddp_rollover_div",
+        )
+        div_roll_hooks.freeze()
+        div_roll_model = DistributedDataParallel(nn.Linear(6, 1))
+        div_roll_agent = RunningAgent(
+            model=div_roll_model,
+            task=div_roll_task,
+            loss_fn=nn.MSELoss(),
+            optimizer=torch.optim.SGD(div_roll_model.parameters(), lr=0.01),
+            config=RunConfig(
+                run_mode=RunMode.EPOCH, max_epochs=2, eval_interval=99, distributed=True, rank=rank, device="cpu"
+            ),
+            device=torch.device("cpu"),
+            hooks=div_roll_hooks,
+        )
+        with pytest.raises(BoundaryDispatchError, match="optimizer_step_end hook dispatch diverged across ranks"):
+            div_roll_agent.run()
+
+        # 6. P2-D: DDP accum_grad > 1 exact gradient math against single-process global-sample reference.
+        class VariableBatchTask(qTaskBase):
+            def __init__(self, batches):
+                super().__init__()
+                self.train_loader = batches
+                self.val_loader = None
+                self.test_loader = None
+
+            def batch_forward(self, model, batch_data):
+                x, _ = batch_data
+                return {"pred": model(x)}
+
+            def batch_metric(self, out, batch_data):
+                return {}
+
+            def batch_loss(self, out, batch_data, loss_fn):
+                x, y = batch_data
+                return {"loss": (loss_fn(out["pred"], y), x.shape[0])}
+
+            def post_metrics_to_value(self, result, *, stage: Stage):
+                return 0.0
+
+        raw_ddp_loss = DDPMeanReducedLoss(nn.MSELoss(reduction="sum"))
+        bound_combo = bind_accumulation_loss(ComboLoss({"a": raw_ddp_loss}, {"a": 1.0}), distributed=True, accum_grad=2)
+        assert bound_combo.loss_fns["a"].local_mean is True
+        assert raw_ddp_loss.local_mean is False
+        bound_dict = bind_accumulation_loss({"a": raw_ddp_loss}, distributed=True, accum_grad=2)
+        assert bound_dict["a"].local_mean is True
+
+        scenarios = [
+            ("unequal_windows", [1, 2], [3, 4], 2),
+            ("equal_sum_skewed", [1, 3], [3, 1], 2),
+            ("tail_flush", [2, 1, 3, 2], [1, 4, 2, 1], 3),
+        ]
+        for sc_idx, (sc_name, r0_counts, r1_counts, accum_grad) in enumerate(scenarios):
+            gen = torch.Generator().manual_seed(1000 + sc_idx)
+            r0_batches = [(torch.randn(n, 4, generator=gen), torch.randn(n, 1, generator=gen)) for n in r0_counts]
+            r1_batches = [(torch.randn(n, 4, generator=gen), torch.randn(n, 1, generator=gen)) for n in r1_counts]
+            local_batches = r0_batches if rank == 0 else r1_batches
+
+            torch.manual_seed(500 + sc_idx)
+            ref_model = nn.Linear(4, 1)
+            ref_opt = torch.optim.SGD(ref_model.parameters(), lr=0.1)
+            for start in range(0, len(r0_counts), accum_grad):
+                xs = [b[0] for b in r0_batches[start : start + accum_grad]] + [
+                    b[0] for b in r1_batches[start : start + accum_grad]
+                ]
+                ys = [b[1] for b in r0_batches[start : start + accum_grad]] + [
+                    b[1] for b in r1_batches[start : start + accum_grad]
+                ]
+                ref_opt.zero_grad()
+                nn.MSELoss(reduction="mean")(ref_model(torch.cat(xs, dim=0)), torch.cat(ys, dim=0)).backward()
+                ref_opt.step()
+
+            for loss_label, loss_obj in (
+                ("plain_mse", nn.MSELoss(reduction="mean")),
+                ("ddp_mean_reduced", DDPMeanReducedLoss(nn.MSELoss(reduction="sum"))),
+            ):
+                torch.manual_seed(500 + sc_idx)
+                ddp_model = DistributedDataParallel(nn.Linear(4, 1))
+                ddp_opt = torch.optim.SGD(ddp_model.parameters(), lr=0.1)
+                ddp_agent = RunningAgent(
+                    model=ddp_model,
+                    task=VariableBatchTask(local_batches),
+                    loss_fn=loss_obj,
+                    optimizer=ddp_opt,
+                    config=RunConfig(
+                        run_mode=RunMode.EPOCH,
+                        max_epochs=1,
+                        eval_interval=99,
+                        accum_grad=accum_grad,
+                        distributed=True,
+                        rank=rank,
+                        device="cpu",
+                    ),
+                    device=torch.device("cpu"),
+                )
+                ddp_agent.run()
+                for ref_p, ddp_p in zip(ref_model.parameters(), ddp_model.module.parameters()):
+                    torch.testing.assert_close(ddp_p, ref_p, rtol=1e-5, atol=1e-6, msg=f"{sc_name}:{loss_label}")
+
+        # 7. Zero local count on rank 0 (positive global count) succeeds; zero global count raises on both ranks.
+        gen_z = torch.Generator().manual_seed(9001)
+        r1_only = [(torch.randn(2, 4, generator=gen_z), torch.randn(2, 1, generator=gen_z))] * 2
+        r0_zero = [(torch.zeros(0, 4), torch.zeros(0, 1))] * 2
+        torch.manual_seed(700)
+        z_ref = nn.Linear(4, 1)
+        z_ref_opt = torch.optim.SGD(z_ref.parameters(), lr=0.1)
+        z_ref_opt.zero_grad()
+        nn.MSELoss(reduction="mean")(
+            z_ref(torch.cat([b[0] for b in r1_only], dim=0)),
+            torch.cat([b[1] for b in r1_only], dim=0),
+        ).backward()
+        z_ref_opt.step()
+
+        torch.manual_seed(700)
+        z_ddp = DistributedDataParallel(nn.Linear(4, 1))
+        z_agent = RunningAgent(
+            model=z_ddp,
+            task=VariableBatchTask(r0_zero if rank == 0 else r1_only),
+            loss_fn=DDPMeanReducedLoss(nn.MSELoss(reduction="sum")),
+            optimizer=torch.optim.SGD(z_ddp.parameters(), lr=0.1),
+            config=RunConfig(
+                run_mode=RunMode.EPOCH,
+                max_epochs=1,
+                eval_interval=99,
+                accum_grad=2,
+                distributed=True,
+                rank=rank,
+                device="cpu",
+            ),
+            device=torch.device("cpu"),
+        )
+        z_agent.run()
+        for ref_p, ddp_p in zip(z_ref.parameters(), z_ddp.module.parameters()):
+            torch.testing.assert_close(ddp_p, ref_p, rtol=1e-5, atol=1e-6)
+
+        torch.manual_seed(701)
+        zg_ddp = DistributedDataParallel(nn.Linear(4, 1))
+        zg_agent = RunningAgent(
+            model=zg_ddp,
+            task=VariableBatchTask(r0_zero),
+            loss_fn=DDPMeanReducedLoss(nn.MSELoss(reduction="sum")),
+            optimizer=torch.optim.SGD(zg_ddp.parameters(), lr=0.1),
+            config=RunConfig(
+                run_mode=RunMode.EPOCH,
+                max_epochs=1,
+                eval_interval=99,
+                accum_grad=2,
+                distributed=True,
+                rank=rank,
+                device="cpu",
+            ),
+            device=torch.device("cpu"),
+        )
+        with pytest.raises(ValueError, match="positive sample count|finite non-negative sample count"):
+            zg_agent.run()
+
+        # 8. Negative, NaN, and +Inf local counts are rejected synchronously even if other rank has positive count.
+        class CustomCountTask(VariableBatchTask):
+            def __init__(self, batches, bad_count):
+                super().__init__(batches)
+                self._bad_count = bad_count
+
+            def batch_loss(self, out, batch_data, loss_fn):
+                x, y = batch_data
+                return {"loss": (loss_fn(out["pred"], y), self._bad_count if rank == 0 else x.shape[0])}
+
+        for bad_count in (-1.0, float("nan"), float("inf")):
+            torch.manual_seed(702)
+            bad_ddp = DistributedDataParallel(nn.Linear(4, 1))
+            before_w = bad_ddp.module.weight.detach().clone()
+            bad_agent = RunningAgent(
+                model=bad_ddp,
+                task=CustomCountTask(r1_only, bad_count),
+                loss_fn=nn.MSELoss(reduction="mean"),
+                optimizer=torch.optim.SGD(bad_ddp.parameters(), lr=0.1),
+                config=RunConfig(
+                    run_mode=RunMode.EPOCH,
+                    max_epochs=1,
+                    eval_interval=99,
+                    accum_grad=2,
+                    distributed=True,
+                    rank=rank,
+                    device="cpu",
+                ),
+                device=torch.device("cpu"),
+            )
+            with pytest.raises(ValueError, match="finite non-negative sample count"):
+                bad_agent.run()
+            torch.testing.assert_close(bad_ddp.module.weight.detach(), before_w, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux CPU/Gloo integration")
+def test_two_rank_p2_control_agreement_and_accum_grad(tmp_path):
+    processes = mp.spawn(_p2_control_and_accum_worker, args=(str(tmp_path),), nprocs=2, join=False)
+    deadline = time.monotonic() + 120
+    try:
+        while not processes.join(timeout=1):
+            assert time.monotonic() < deadline, "Two-rank P2 control/accum DDP test exceeded its deadline"
     finally:
         for process in processes.processes:
             if process.is_alive():

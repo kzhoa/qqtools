@@ -9,6 +9,8 @@ Design Philosophy:
 import gc
 import math
 import time
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from typing import Any, Callable, Dict, Literal, Mapping, Optional, Tuple
 
 import torch
@@ -19,6 +21,7 @@ from torch.utils.data import DataLoader
 
 import qqtools as qt
 
+from ..entry_utils.loss import bind_accumulation_loss
 from ..entry_utils.qema import qEMA
 from ..entry_utils.scheduler import qWarmupScheduler
 from ..qlogger import ConsoleLogger, qLogger
@@ -97,7 +100,7 @@ class RunningAgent:
         config: RunConfig = None,
         device: torch.device = None,
         ema_model: Optional[qEMA] = None,
-        auto_offload: bool = True,
+        auto_offload: bool = False,
         logger: Optional[qLogger] = None,
         state: Optional[RunningState] = None,
         avg_bank: Optional[AvgBank] = None,
@@ -186,11 +189,16 @@ class RunningAgent:
         config_accum_grad = self.config.accum_grad
         self.accum_grad = 1 if config_accum_grad in (None, 1) else int(config_accum_grad)
         self.has_accum_grad = self.accum_grad > 1
+        self.loss_fn = bind_accumulation_loss(
+            self.loss_fn,
+            distributed=self.config.distributed,
+            accum_grad=self.accum_grad,
+        )
         self._apply_train_step_impl = (
             self._apply_train_step_accum if self.has_accum_grad else self._apply_train_step_plain
         )
         self._current_accum_loss_count = 0.0
-        self._latest_train_loss: Optional[float] = None
+        self._has_invalid_accum_count = False
 
         self._should_reset_avg_after_warmup = self.scheduler is not None and bool(
             getattr(self.scheduler, "warming_up", False)
@@ -266,7 +274,8 @@ class RunningAgent:
                 result=raw_epoch_metrics,
                 stage=Stage.TRAIN,
             )
-        self.state.update_current_metrics(epoch_results)
+        if "train_metric" in epoch_results:
+            self.state.update_current_metrics({"train_metric": epoch_results["train_metric"]})
         self.state.refresh_epoch_result_metric_sources()
         completed_epoch = self.state.epoch
         task_metrics = freeze_scalar_metrics(epoch_results)
@@ -284,7 +293,7 @@ class RunningAgent:
         return freeze_scalar_metrics(
             {
                 **epoch_results,
-                "train_loss": self._latest_train_loss,
+                "train_loss": self.state.current_train_loss,
                 "val_metric": self.state.current_val_metric,
                 "test_metric": self.state.current_test_metric,
                 "val_metric_source": self.state.epoch_result_val_metric_source,
@@ -400,11 +409,42 @@ class RunningAgent:
                 stages.append(stage_result)
         return ModelEvaluation(variant=model_variant, stages=tuple(stages))
 
+    @contextmanager
+    def _evaluation_model(self, model: nn.Module, use_ema: bool) -> Iterator[nn.Module]:
+        ctx = self._ema_offload_ctx
+        if not self.config.distributed or not ctx.uses_swap(model, use_ema):
+            with ctx(model, use_ema) as active:
+                yield active
+            return
+
+        # Keep the model local. Only report success or failure to the other ranks.
+        with ExitStack() as stack:
+            active = model
+
+            def install() -> None:
+                nonlocal active
+                active = stack.enter_context(ctx(model, use_ema))
+
+            dispatch_protected_boundary(
+                install, distributed=True, requires_settlement=True, boundary_name="EMA installation"
+            )
+            yield active
+            # On entry or loader failure the stack unwinds locally. Only a normal
+            # return can safely coordinate restoration with the other ranks.
+            try:
+                dispatch_protected_boundary(
+                    stack.close, distributed=True, requires_settlement=True, boundary_name="EMA restoration"
+                )
+            except BaseException:
+                ctx.invalidate()
+                raise
+
     def evaluate(self, model: nn.Module = None, use_ema: bool = False) -> EvaluationResult:
-        base_model = model or self.model
+        self._ema_offload_ctx.check_ready()
+        base_model = self.model if model is None else model
         val_loaders, test_loaders = self._resolve_evaluation_loaders()
         val_loaders, test_loaders = self._prepare_evaluation_loader_snapshot(val_loaders, test_loaders)
-        with self._ema_offload_ctx(model=base_model, use_ema=use_ema) as eval_model:
+        with self._evaluation_model(model=base_model, use_ema=use_ema) as eval_model:
             model_result = self._evaluate_model(
                 eval_model,
                 val_loaders,
@@ -418,15 +458,16 @@ class RunningAgent:
         val_loaders: Optional[list[tuple[Optional[str], DataLoader]]] = None,
         test_loaders: Optional[list[tuple[Optional[str], DataLoader]]] = None,
     ) -> EvaluationResult:
+        self._ema_offload_ctx.check_ready()
         if val_loaders is None or test_loaders is None:
             val_loaders, test_loaders = self._resolve_evaluation_loaders()
             val_loaders, test_loaders = self._prepare_evaluation_loader_snapshot(val_loaders, test_loaders)
 
-        with self._ema_offload_ctx(model=self.model, use_ema=False) as eval_model:
+        with self._evaluation_model(model=self.model, use_ema=False) as eval_model:
             standard_result = self._evaluate_model(eval_model, val_loaders, test_loaders, "standard")
         model_results = [standard_result]
         if self.ema_model is not None:
-            with self._ema_offload_ctx(model=self.model, use_ema=True) as eval_model:
+            with self._evaluation_model(model=self.model, use_ema=True) as eval_model:
                 ema_result = self._evaluate_model(eval_model, val_loaders, test_loaders, "ema")
             model_results.append(ema_result)
         return EvaluationResult(models=tuple(model_results))
@@ -440,7 +481,8 @@ class RunningAgent:
         loader_name: Optional[str] = None,
     ) -> EvaluationResult:
         stage = validate_eval_stage(stage)
-        base_model = model or self.model
+        self._ema_offload_ctx.check_ready()
+        base_model = self.model if model is None else model
         prepared_loader = prepare_eval_loader_for_ddp(
             data_loader,
             enabled=self.config.ddp_eval_dedup,
@@ -450,7 +492,7 @@ class RunningAgent:
             node_aligned_output_keys=self._node_aligned_output_keys(),
         )
 
-        with self._ema_offload_ctx(model=base_model, use_ema=use_ema) as eval_model:
+        with self._evaluation_model(model=base_model, use_ema=use_ema) as eval_model:
             stage_result = self._evaluate_loader_group(
                 eval_model,
                 [(loader_name, prepared_loader)],
@@ -472,7 +514,6 @@ class RunningAgent:
     ) -> Dict[str, Any]:
         stage = validate_eval_stage(stage)
         was_training = model.training
-        model.eval()
         total_batches = len(data_loader) if total_batches is None else total_batches
 
         eval_avg_bank = AvgBank()
@@ -484,11 +525,12 @@ class RunningAgent:
 
         has_progress_tick = self.observers.has("progress_tick")
         has_table_update = self.observers.has("table_update")
+        has_eval_batch_committed = self.observers.has("evaluation_batch_committed")
         raw_print_freq = getattr(self.config, "print_freq", 10)
         print_freq = raw_print_freq if isinstance(raw_print_freq, int) and raw_print_freq > 0 else 10
-        should_calc_avg = has_progress_tick or has_table_update
 
         try:
+            model.eval()
             with torch.no_grad():
                 for batch_idx, batch_data in enumerate(data_loader):
                     batch_data, control = unwrap_eval_batch(batch_data)
@@ -506,7 +548,7 @@ class RunningAgent:
                         if eval_tensor_bank:
                             eval_tensor_bank.add(self.task.batch_cache(out, batch_data))
 
-                    if self.observers.has("evaluation_batch_committed"):
+                    if has_eval_batch_committed:
                         self.observers.dispatch(
                             "evaluation_batch_committed",
                             EvaluationBatchCommittedFact(
@@ -518,13 +560,6 @@ class RunningAgent:
                             ),
                         )
 
-                    scalar_batch_metrics = _get_scalar_metrics(raw_batch_metrics)
-                    avg_metrics = (
-                        eval_runtime.gather_avg_bank(eval_avg_bank, self.config.distributed, self.device)
-                        if should_calc_avg
-                        else None
-                    )
-
                     completed_batch = batch_idx + 1
                     is_eval_update_tick = (
                         has_table_update
@@ -532,6 +567,12 @@ class RunningAgent:
                         and (completed_batch % print_freq == 0 or completed_batch == total_batches)
                     )
                     if has_progress_tick or is_eval_update_tick:
+                        scalar_batch_metrics = _get_scalar_metrics(raw_batch_metrics)
+                        avg_metrics = (
+                            eval_runtime.gather_avg_bank(eval_avg_bank, self.config.distributed, self.device)
+                            if is_eval_update_tick
+                            else None
+                        )
                         tick_fact = ProgressTickFact(
                             stage=stage,
                             epoch=self.state.epoch,
@@ -539,7 +580,7 @@ class RunningAgent:
                             batch_index=batch_idx,
                             total_batches=total_batches,
                             batch_metrics=freeze_scalar_metrics(scalar_batch_metrics),
-                            average_metrics=freeze_scalar_metrics(avg_metrics or {}),
+                            average_metrics=(freeze_scalar_metrics(avg_metrics) if avg_metrics is not None else None),
                             lr=None,
                         )
                         if has_progress_tick:
@@ -590,10 +631,7 @@ class RunningAgent:
             return False, previous_best
 
         # It's a new best model, update the state
-        self.state.best_epoch = self.state.epoch
-        self.state.best_step = self.state.global_step
-        self.state.best_monitored_key = target_key
-        self.state.best_monitored_metric = monitored_metric
+        self.state.project_best(tracker)
         self.state.best_model_metrics_snapshot = evaluation.to_dict()
         return True, previous_best
 
@@ -616,27 +654,37 @@ class RunningAgent:
         state_metrics: Dict[str, Any] = {}
         if training is not None:
             state_metrics["train_metric"] = training.score
-            state_metrics.update({f"train_{name}": value for name, value in training.metrics.items()})
         for target, key in (("val_metric", "val_metric"), ("test_metric", "test_metric")):
             value = evaluation.target_value(target)
             if value is not None:
                 state_metrics[key] = value
         self.state.update_current_metrics(state_metrics, is_evaluation_boundary=True)
 
-        is_best, previous_best = self._update_best_model_state(evaluation)
-        context = TaskValidationContext(
-            epoch=self.state.epoch,
-            global_step=self.state.global_step,
-            evaluation=evaluation,
-            is_best=is_best,
-            previous_best=previous_best,
-            lr=self._get_current_lr(),
-        )
+        is_best = False
+        previous_best = None
+        context: Optional[TaskValidationContext] = None
 
-        def _run_pre_control_phase() -> None:
+        def _run_pre_control_phase() -> tuple[Any, ...]:
+            nonlocal is_best, previous_best, context
+            is_best, previous_best = self._update_best_model_state(evaluation)
+            context = TaskValidationContext(
+                epoch=self.state.epoch,
+                global_step=self.state.global_step,
+                evaluation=evaluation,
+                is_best=is_best,
+                previous_best=previous_best,
+                lr=self._get_current_lr(),
+            )
             self.event_listeners.dispatch("validation", context)
-            if self._validation_scheduler_step is not None:
-                self._validation_scheduler_step(context)
+            scheduler_action = (
+                self._validation_scheduler_step(context) if self._validation_scheduler_step is not None else None
+            )
+            tracker = self.best_model_tracker
+            target_key = getattr(tracker, "target", None) if tracker is not None else None
+            current_val = evaluation.target_value(target_key) if target_key else None
+            current_scalar = qt.ensure_scala(current_val) if current_val is not None else None
+            best_metric = getattr(tracker, "best_metric", None) if tracker is not None else None
+            return (target_key, current_scalar, is_best, best_metric, scheduler_action)
 
         requires_settlement = (
             self.early_stop_controller is not None or self.hooks.has_collective_capable_validation_hook
@@ -647,6 +695,7 @@ class RunningAgent:
             requires_settlement=requires_settlement,
             boundary_name="validation listener/scheduler dispatch",
         )
+        assert context is not None
         decision = EarlyStopDecision()
         if self.early_stop_controller is not None:
             decision = self.early_stop_controller.decide(context, distributed=self.config.distributed)
@@ -657,6 +706,7 @@ class RunningAgent:
                 evaluation=evaluation,
                 is_best=is_best,
                 previous_best=previous_best,
+                latest_train_loss=self.state.current_train_loss,
             )
         )
         self.observers.dispatch(
@@ -680,21 +730,17 @@ class RunningAgent:
     ) -> Optional[BoundaryStop]:
         """Finalize one processed training boundary in temporal order."""
         periodic_boundary = is_epoch_end if self.config.run_mode == RunMode.EPOCH else did_optimizer_step
-        periodic_eval = False
-        if periodic_boundary:
-            periodic_eval = self._check_run_period(self.config.eval_interval, is_epoch_end)
+        periodic_eval = self._check_run_period(self.config.eval_interval, is_epoch_end) if periodic_boundary else False
 
         reached_max_steps = self.config.max_steps is not None and self.state.global_step >= self.config.max_steps
         reaches_max_epochs = (
             is_epoch_end and self.config.max_epochs is not None and self.state.epoch + 1 >= self.config.max_epochs
         )
         hard_limit_reached = reached_max_steps or reaches_max_epochs
+        should_eval = periodic_eval or (hard_limit_reached and self.config.completion_eval)
 
-        completion_eval_requested = hard_limit_reached and self.config.completion_eval and not periodic_eval
-        has_selected_action = periodic_eval or completion_eval_requested
-
-        if has_selected_action:
-            has_nan_failure = self._latest_train_loss is not None and math.isnan(self._latest_train_loss)
+        if should_eval:
+            has_nan_failure = self.state.current_train_loss is not None and math.isnan(self.state.current_train_loss)
             if self.config.distributed:
                 local_nan = torch.tensor([int(has_nan_failure)], dtype=torch.int64, device=self.device)
                 gathered_nan = [torch.empty_like(local_nan) for _ in range(dist.get_world_size())]
@@ -703,42 +749,28 @@ class RunningAgent:
                 has_nan_failure = bool(nan_source_ranks)
             else:
                 nan_source_ranks = [0] if has_nan_failure else []
-        else:
-            has_nan_failure = False
-            nan_source_ranks = []
-        if has_nan_failure:
-            action_names = []
-            if periodic_eval or completion_eval_requested:
-                action_names.append("evaluation")
-            boundary_text = " and ".join(action_names) or "completion boundary"
-            self.logger.error(
-                f"NaN detected before {boundary_text} on ranks={nan_source_ranks} "
-                f"at epoch={self.state.epoch}, step={self.state.global_step}."
-            )
-            raise NaNDetectedError("NaN detected before periodic evaluation/checkpoint boundary.")
+            if has_nan_failure:
+                self.logger.error(
+                    f"NaN detected before evaluation on ranks={nan_source_ranks} "
+                    f"at epoch={self.state.epoch}, step={self.state.global_step}."
+                )
+                raise NaNDetectedError("NaN detected before periodic evaluation/checkpoint boundary.")
 
-        if periodic_boundary:
-            if is_epoch_end:
-                self.state.mark_epoch_end_eval_trigger(eval_triggered=periodic_eval)
+        if is_epoch_end:
+            self.state.mark_epoch_end_eval_trigger(eval_triggered=should_eval)
+
+        if should_eval:
             if periodic_eval:
                 self.logger.debug(
                     f"eval trigger: run_mode={self.config.run_mode}, global_step={self.state.global_step}, epoch={self.state.epoch}, is_epoch_end={is_epoch_end}"
                     f"\n eval_interval={self.config.eval_interval}"
                 )
-            periodic_decision = self._run_evaluation_and_update() if periodic_eval else EarlyStopDecision()
+            eval_decision = self._run_evaluation_and_update()
         else:
-            periodic_decision = EarlyStopDecision()
+            eval_decision = EarlyStopDecision()
 
-        periodic_early_stop = periodic_decision.should_stop
+        periodic_early_stop = eval_decision.should_stop
         terminal_candidate = hard_limit_reached or periodic_early_stop
-        completion_eval_requested = terminal_candidate and self.config.completion_eval and not periodic_eval
-
-        if completion_eval_requested:
-            if is_epoch_end:
-                self.state.mark_epoch_end_eval_trigger(eval_triggered=True)
-            completion_decision = self._run_evaluation_and_update()
-            periodic_decision = completion_decision if completion_decision.should_stop else periodic_decision
-            periodic_early_stop = periodic_decision.should_stop
 
         boundary_context = RunnerBoundaryContext(
             epoch=self.state.epoch,
@@ -747,7 +779,7 @@ class RunningAgent:
             did_optimizer_step=did_optimizer_step,
             is_epoch_end=is_epoch_end,
             terminal_candidate=terminal_candidate,
-            latest_train_loss=self._latest_train_loss,
+            latest_train_loss=self.state.current_train_loss,
         )
         epoch_metrics = None
         if is_epoch_end:
@@ -782,8 +814,8 @@ class RunningAgent:
             return "run_limit"
 
         if periodic_early_stop:
-            source = periodic_decision.source or "early_stop"
-            message = periodic_decision.message or "Early stopping triggered."
+            source = eval_decision.source or "early_stop"
+            message = eval_decision.message or "Early stopping triggered."
             self.logger.debug("[%s] %s", source, message)
             self.observers.dispatch_terminal(
                 StopCommittedFact(
@@ -870,6 +902,18 @@ class RunningAgent:
         batch_metrics["loss"] = float(loss_tensor.item())
         return did_optimizer_step
 
+    def _accum_grad_divisor(self) -> tuple[float, bool]:
+        count = float(self._current_accum_loss_count)
+        if not self.config.distributed:
+            return count, self._has_invalid_accum_count
+        packed = torch.tensor(
+            [count, float(self._has_invalid_accum_count)],
+            device=self.device,
+            dtype=torch.float64,
+        )
+        dist.all_reduce(packed, op=dist.ReduceOp.SUM)
+        return float(packed[0].item()) / dist.get_world_size(), bool(packed[1].item() > 0.0)
+
     def _apply_train_step_accum(
         self,
         loss_tensor: torch.Tensor,
@@ -881,27 +925,39 @@ class RunningAgent:
         if self._is_accum_window_start():
             self._zero_grad()
             self._current_accum_loss_count = 0.0
+            self._has_invalid_accum_count = False
 
-        self._current_accum_loss_count += loss_count
-        scaled_loss = loss_tensor * loss_count
+        if not math.isfinite(loss_count) or loss_count < 0:
+            self._has_invalid_accum_count = True
+            effective_count = 0.0
+        else:
+            effective_count = loss_count
+
+        self._current_accum_loss_count += effective_count
+        scaled_loss = loss_tensor * effective_count
         scaled_loss.backward()
 
         if self._should_step_optimizer(total_batches):
-            if self._current_accum_loss_count <= 0:
+            divisor, has_invalid_count = self._accum_grad_divisor()
+            if has_invalid_count or not math.isfinite(divisor) or divisor <= 0:
+                self._current_accum_loss_count = 0.0
+                self._has_invalid_accum_count = False
                 raise ValueError(
-                    "task.batch_loss['loss'] must provide a positive sample count during training "
+                    "task.batch_loss['loss'] must provide a finite non-negative sample count with a positive "
+                    "accumulation window total during training "
                     f"(epoch={self.state.epoch + 1}, batch_idx={self.state.batch_idx_in_epoch})."
                 )
 
             for param in self.model.parameters():
                 if param.grad is not None:
-                    param.grad.div_(self._current_accum_loss_count)
+                    param.grad.div_(divisor)
 
             if self.config.clip_grad is not None:
                 clip_grad_norm_(self.model.parameters(), self.config.clip_grad)
 
             self._optimizer_step()
             self._current_accum_loss_count = 0.0
+            self._has_invalid_accum_count = False
             did_optimizer_step = self._finalize_optimizer_step()
 
         batch_metrics["loss"] = float(loss_tensor.item())
@@ -959,8 +1015,7 @@ class RunningAgent:
             losses = self.task.batch_loss(out, batch_data, self.loss_fn)
         loss_tensor, loss_count = self._extract_training_loss(losses)
         did_optimizer_step = self._apply_train_step_impl(loss_tensor, loss_count, batch_metrics, total_batches)
-        self._latest_train_loss = batch_metrics["loss"]
-        self.state.current_train_loss = self._latest_train_loss
+        self.state.current_train_loss = batch_metrics["loss"]
 
         if not emit_events:
             return batch_metrics, did_optimizer_step
@@ -969,8 +1024,9 @@ class RunningAgent:
         state.total_train_time += batch_time
         batch_metrics["batch_time"] = batch_time
 
-        self.train_avg_bank.update_from_dict(raw_batch_metrics)
-        self.interval_avg_bank.update_from_dict(raw_batch_metrics)
+        non_reserved_raw_metrics = {k: v for k, v in raw_batch_metrics.items() if k not in ("loss", "batch_time")}
+        self.train_avg_bank.update_from_dict(non_reserved_raw_metrics)
+        self.interval_avg_bank.update_from_dict(non_reserved_raw_metrics)
         if "loss" in batch_metrics:
             self.train_avg_bank.add("loss", batch_metrics["loss"], 1.0)
             self.interval_avg_bank.add("loss", batch_metrics["loss"], 1.0)
@@ -979,66 +1035,68 @@ class RunningAgent:
 
         current_lr = self._get_current_lr()
 
-        is_update_tick = state.batch_idx_in_epoch % self.config.print_freq == 0
-        is_update_tick = is_update_tick or state.batch_idx_in_epoch == total_batches
-
-        task_context = TaskTrainBoundaryContext(
-            epoch=self.state.epoch,
-            global_step=self.state.global_step,
-            batch_index=batch_idx,
-            total_batches=total_batches,
-            did_optimizer_step=did_optimizer_step,
-            lr=current_lr,
-            batch_metrics=freeze_scalar_metrics(batch_metrics),
+        has_task_train_boundary = self.event_listeners.has("train_boundary")
+        has_obs_train_boundary = self.observers.has("train_boundary")
+        has_progress_tick = self.observers.has("progress_tick")
+        is_update_tick = (
+            state.batch_idx_in_epoch % self.config.print_freq == 0 or state.batch_idx_in_epoch == total_batches
         )
-        self.event_listeners.dispatch("train_boundary", task_context)
+        is_table_due = is_update_tick and self.observers.has("table_update")
 
-        self.observers.dispatch(
-            "train_boundary",
-            TrainBoundaryCommittedFact(
+        frozen_batch_metrics = (
+            freeze_scalar_metrics(batch_metrics)
+            if (has_task_train_boundary or has_obs_train_boundary or has_progress_tick or is_table_due)
+            else None
+        )
+
+        if has_task_train_boundary:
+            self.event_listeners.dispatch(
+                "train_boundary",
+                TaskTrainBoundaryContext(
+                    epoch=self.state.epoch,
+                    global_step=self.state.global_step,
+                    batch_index=batch_idx,
+                    total_batches=total_batches,
+                    did_optimizer_step=did_optimizer_step,
+                    lr=current_lr,
+                    batch_metrics=frozen_batch_metrics,
+                ),
+            )
+
+        if has_obs_train_boundary:
+            self.observers.dispatch(
+                "train_boundary",
+                TrainBoundaryCommittedFact(
+                    epoch=self.state.epoch,
+                    global_step=self.state.global_step,
+                    batch_index=batch_idx,
+                    total_batches=total_batches,
+                    did_optimizer_step=did_optimizer_step,
+                    batch_metrics=frozen_batch_metrics,
+                    lr=current_lr,
+                ),
+            )
+
+        if has_progress_tick or is_table_due:
+            progress_avg_metrics = (
+                self.train_avg_bank.gather_average(self.config.distributed, self.device) if is_table_due else None
+            )
+            tick_fact = ProgressTickFact(
+                stage=Stage.TRAIN,
                 epoch=self.state.epoch,
                 global_step=self.state.global_step,
                 batch_index=batch_idx,
                 total_batches=total_batches,
-                did_optimizer_step=did_optimizer_step,
-                batch_metrics=freeze_scalar_metrics(batch_metrics),
+                batch_metrics=frozen_batch_metrics,
+                average_metrics=(
+                    freeze_scalar_metrics(progress_avg_metrics) if progress_avg_metrics is not None else None
+                ),
                 lr=current_lr,
-            ),
-        )
-        has_progress_tick = self.observers.has("progress_tick")
-        has_table_update = is_update_tick and self.observers.has("table_update")
-        progress_avg_metrics = None
-        should_need_progress_avg = has_progress_tick or has_table_update
-        if should_need_progress_avg:
-            progress_avg_metrics = self.train_avg_bank.to_dict(self.config.distributed)
+            )
             if has_progress_tick:
-                self.observers.dispatch(
-                    "progress_tick",
-                    ProgressTickFact(
-                        stage=Stage.TRAIN,
-                        epoch=self.state.epoch,
-                        global_step=self.state.global_step,
-                        batch_index=batch_idx,
-                        total_batches=total_batches,
-                        batch_metrics=freeze_scalar_metrics(batch_metrics),
-                        average_metrics=freeze_scalar_metrics(progress_avg_metrics),
-                        lr=current_lr,
-                    ),
-                )
-            if has_table_update:
-                self.observers.dispatch(
-                    "table_update",
-                    ProgressTickFact(
-                        stage=Stage.TRAIN,
-                        epoch=self.state.epoch,
-                        global_step=self.state.global_step,
-                        batch_index=batch_idx,
-                        total_batches=total_batches,
-                        batch_metrics=freeze_scalar_metrics(batch_metrics),
-                        average_metrics=freeze_scalar_metrics(progress_avg_metrics),
-                        lr=current_lr,
-                    ),
-                )
+                self.observers.dispatch("progress_tick", tick_fact)
+            if is_table_due:
+                self.observers.dispatch("table_update", tick_fact)
         if self._should_reset_avg_after_warmup:
             self._reset_avg_after_warmup()
 
@@ -1063,14 +1121,25 @@ class RunningAgent:
                 is_natural_epoch_end = self.state.batch_idx_in_epoch >= total_batches
                 end_epoch_requested = False
                 if did_optimizer_step and self.hooks.has_optimizer_step_end_hook:
-                    directive = self.hooks.dispatch_optimizer_step_end(
-                        OptimizerStepEndContext(
-                            epoch=self.state.epoch,
-                            global_step=self.state.global_step,
-                            is_natural_epoch_end=is_natural_epoch_end,
+
+                    def _dispatch_step_end() -> bool:
+                        directive = self.hooks.dispatch_optimizer_step_end(
+                            OptimizerStepEndContext(
+                                epoch=self.state.epoch,
+                                global_step=self.state.global_step,
+                                is_natural_epoch_end=is_natural_epoch_end,
+                            )
+                        )
+                        return directive.end_epoch
+
+                    end_epoch_requested = bool(
+                        dispatch_protected_boundary(
+                            _dispatch_step_end,
+                            distributed=self.config.distributed,
+                            requires_settlement=self.config.distributed,
+                            boundary_name="optimizer_step_end hook dispatch",
                         )
                     )
-                    end_epoch_requested = directive.end_epoch
                 is_epoch_end = is_natural_epoch_end or end_epoch_requested
                 if did_optimizer_step or is_epoch_end:
                     boundary_stop = self._finalize_training_boundary(
@@ -1079,8 +1148,11 @@ class RunningAgent:
                     )
                     if boundary_stop is not None:
                         return boundary_stop
+                    if end_epoch_requested and not is_natural_epoch_end:
+                        break
 
     def run(self) -> Optional[BoundaryStop]:
+        self._ema_offload_ctx.check_ready()
         if self.loss_fn is None:
             raise ValueError("RunningAgent.run() requires a non-null loss_fn for training mode")
         if self._optim_updates is None:

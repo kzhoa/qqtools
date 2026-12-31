@@ -276,6 +276,11 @@ def post_metrics_to_value(self, result, *, stage):
 
 `qPipeline.infer()` and `evaluate_once()` remain single-loader actions: when `task.test_loader`
 is a mapping, pass the selected loader explicitly rather than omitting the dataloader argument.
+Training-time evaluation (`RunningAgent`) and standalone `evaluate_runner` / `infer_runner`
+remain separate execution loops sharing lower-level forward, DDP dedup, and result primitives
+rather than a unified `Evaluator` class; training metric windows (`train_avg_bank`,
+`interval_avg_bank`, `train_tensor_bank`) remain directly owned by `RunningAgent` (see
+[ADR-QPIPELINE-0009](../../../../docs/adr/qpipeline/0009-separate-eval-loops-and-direct-agent-metric-ownership.md)).
 
 Required methods are `batch_forward`, `batch_metric`, `batch_loss`, and
 `post_metrics_to_value`:
@@ -452,8 +457,8 @@ training. Observers consume committed facts. `RunnerHooks` provides single-slot
 lifecycle capabilities frozen during runner composition. These contracts are
 distinct; registration, removal, or replacement is not allowed during a run.
 
-The standard `CheckpointPlugin` occupies `after_validation`, `boundary_cursor`,
-and `after_epoch_commit`. It calls `CheckpointManager`, writes `best_ckp_file`,
+The standard `CheckpointPlugin` occupies `after_validation` and `boundary_cursor`.
+It calls `CheckpointManager`, writes `best_ckp_file`,
 and projects checkpoint text/JSONL records. `RunningAgent` does not receive
 checkpoint paths and has no command handler or checkpoint-saved notification.
 DDP validates that all ranks have identical frozen hook plans before training.

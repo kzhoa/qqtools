@@ -428,6 +428,43 @@ def test_plain_progress_emits_epoch_and_step_parsable_by_pull_log():
     }
 
 
+def test_plain_progress_and_tracker_eval_lifecycle_use_evaluation_stage():
+    from qqtools.plugins.qpipeline.runner.contracts import EvaluationCommittedFact, EvaluationStartedFact
+    from qqtools.plugins.qpipeline.runner.runner_utils.evaluation import EvaluationResult
+    from qqtools.plugins.qpipeline.runner.runner_utils.progress import PlainProgress, ProgressTracker
+
+    logger = SimpleNamespace(info=lambda *a, **kw: None, warning=lambda *a, **kw: None)
+    plain = PlainProgress(logger)
+    start_fact = EvaluationStartedFact(epoch=0, global_step=1, total_batches=3, evaluation_stage="val")
+    plain.on_eval_start(start_fact)
+    assert plain.current_stage == "val"
+
+    end_fact = EvaluationCommittedFact(
+        epoch=0,
+        global_step=1,
+        evaluation=EvaluationResult(models=()),
+        is_best=False,
+        previous_best=None,
+        lr=None,
+    )
+    plain.on_eval_end(end_fact)
+    assert plain.current_stage == "train"
+
+    tracker = ProgressTracker(logger, print_freq=10, render_type="plain", rank=0)
+    tracker.on_eval_start(start_fact)
+    assert tracker.strategy.current_stage == "val"
+
+    # ProgressTracker must not silently swallow strategy errors (ObserverBindings owns best-effort isolation).
+    tracker.strategy = SimpleNamespace(
+        on_eval_start=lambda _ctx: (_ for _ in ()).throw(RuntimeError("strategy boom")),
+        on_eval_end=lambda _ctx: (_ for _ in ()).throw(RuntimeError("strategy end boom")),
+    )
+    with pytest.raises(RuntimeError, match="strategy boom"):
+        tracker.on_eval_start(start_fact)
+    with pytest.raises(RuntimeError, match="strategy end boom"):
+        tracker.on_eval_end(end_fact)
+
+
 def test_evaluation_carries_committed_step_but_new_run_does_not(monkeypatch):
     sink = Sink()
     monkeypatch.setattr(progress_api, "_offer_managed_progress", sink.offer)

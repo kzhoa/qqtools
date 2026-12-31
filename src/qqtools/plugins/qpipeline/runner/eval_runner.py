@@ -133,7 +133,6 @@ def evaluate_runner(
 
     model.to(device)
     was_training = model.training
-    model.eval()
 
     eval_avg_bank = AvgBank()
     has_batch_cache = task.has_implemented("batch_cache")
@@ -143,6 +142,7 @@ def evaluate_runner(
     eval_output_bank = TensorBank(logger=logger) if return_outputs else None
 
     try:
+        model.eval()
         with torch.no_grad():
             for batch_idx, raw_batch in enumerate(dataloader):
                 batch_data, control = unwrap_eval_batch(raw_batch)

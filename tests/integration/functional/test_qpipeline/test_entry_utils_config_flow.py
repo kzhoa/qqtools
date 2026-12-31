@@ -984,15 +984,17 @@ def test_train_runner_warmup_epochs_matches_epoch_suffix_and_descriptor(base_arg
     assert len(lrs_epochs) == 9
     assert lrs_epochs == pytest.approx(lrs_suffix, rel=0.0, abs=1e-12)
     assert desc_epochs[9] == 5
-    assert desc_epochs[-1] == 6
+    assert desc_epochs[-2] == 6
+    assert isinstance(desc_epochs[-1], dict)
     assert desc_suffix[9] == 5
-    assert desc_suffix[-1] is None
+    assert desc_suffix[-2] is None
+    assert isinstance(desc_suffix[-1], dict)
 
     # Explicit epoch-suffix warmup_steps overrides warmup_epochs
     lrs_override, desc_override = _run_with_warmup(
         tmp_path / "override", {"warmup_steps": "1epoch", "warmup_epochs": 2, "warmup_factor": 0.1}
     )
-    assert desc_override[-1] is None
+    assert desc_override[-2] is None
     assert lrs_override[3] == pytest.approx(0.1)  # 1 epoch = 3 steps -> reaches base lr by step 3
 
     # Malformed warmup_steps string reports invalid syntax (not missing train_loader)

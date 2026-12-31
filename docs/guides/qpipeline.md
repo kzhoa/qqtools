@@ -258,13 +258,39 @@ optim:
     ema: true
     ema_decay: 0.999
     accum_dtype: float64   # null (default) | "float32" | "float64"
-    auto_offload: true
+    auto_offload: false
 ```
 
 `optim.ema_params` validates strictly: unknown keys are rejected, `ema_decay`
 must be a finite number strictly in `(0, 1)` (default `0.99`), and
 `accum_dtype` is global to the EMA run (not per-phase). Direct callers can pass
 `qEMA(model, decay=..., accum_dtype=torch.float64)`.
+
+**Choosing the EMA memory budget.** Leave `auto_offload: false` (default) to evaluate a
+separate EMA model. If both models do not fit on the GPU, set `auto_offload: true`.
+On a single device and under DDP, this backs up training weights and buffers to CPU,
+copies the CPU EMA values into their existing storage and restores the training state
+after the pass. Training gradients stay on the GPU. Allow extra time for transfers
+and enough device memory for the validation batch and any input gradients.
+
+For 500 million FP32 parameters with negligible buffers, budget about 1.86 GiB of
+extra host RAM per rank for the backup. Including the CPU shadow, this is about
+3.73 GiB per rank with native EMA or 7.45 GiB with a separate FP64 accumulator.
+
+Use this option between completed updates with an eager model and a matching CPU
+shadow. The task receives the training module (`ddp.module` under DDP). Keep
+`false` if the task expects a qEMA wrapper, needs concurrent access to training
+weights or changes module structure. CPU buffers, channels-last weights and transposed
+buffers are supported. The swap leaves unregistered attributes and checkpoint extra
+state alone. Choose `false` if these can differ between the training and EMA models.
+Direct distributed evaluation must select the same path on every rank. Retry a rejected
+swap only after all ranks have restored their training values and communication is healthy.
+See the [EMA contract](../spec/qconfig.md#ema_params-exponential-moving-average-parameters).
+
+**Upgrading from 1.5.5.** That release can silently disable DDP gradient synchronization
+when it moves the model to CPU and back. Set `auto_offload: false` on 1.5.5. After
+upgrading all ranks, an existing explicit `true` uses the in-place path. If replicas
+already diverged, restart from a synchronized checkpoint before the affected evaluation.
 
 - **Eval & checkpoints**: `ema.module` stays in the source model's parameter
   dtypes and receives eager blocking projections (`copy_()`) after init and each

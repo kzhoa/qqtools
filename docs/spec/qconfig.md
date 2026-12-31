@@ -580,7 +580,7 @@ optim:
     ema: true
     ema_decay: 0.99
     accum_dtype: null # null (default) | "float32" | "float64"
-    auto_offload: true
+    auto_offload: false
 ```
 
 | Parameter      | Type           | Range                             | Default | Description                                                                            |
@@ -588,7 +588,17 @@ optim:
 | `ema`          | Boolean        | -                                 | false   | Enable EMA (strict `bool`)                                                             |
 | `ema_decay`    | Float          | `(0, 1)` (finite, open interval)  | 0.99    | EMA decay coefficient (closer to 1 = slower change); defaults to `0.99` when omitted   |
 | `accum_dtype`  | String or null | `null`, `"float32"`, `"float64"`  | null    | Optional higher-precision accumulator dtype for EMA updates; global to the EMA run     |
-| `auto_offload` | Boolean        | -                                 | true    | Offload the main model during EMA evaluation (`qPipeline` default; `false` in direct `train_runner()`) |
+| `auto_offload` | Boolean        | -                                 | false   | Back up training values to CPU and evaluate EMA in place. |
+
+**EMA evaluation and DDP.** Both settings preserve the training model's device, parameter
+identities and subsequent gradient synchronization. See [ADR-QPIPELINE-0010](../adr/qpipeline/0010-ddp-gradient-sync-after-ema-evaluation.md).
+
+- Omitted or `false` across all entry points evaluates an independent qEMA copy. An explicit external model with `use_ema=True` also uses that path. No EMA swap occurs for standard evaluation or when EMA is absent.
+- `true` uses a temporary CPU backup per rank. Once per EMA pass, copy the native projection from `ema.module` into the original parameters and registered buffers, including non-persistent buffers. Run the task against the training module (direct DDP uses `ddp.module`). Restore values and individual module modes as of swap entry on exit, including partial installation and exceptions. Never replace training storage or change gradients, optimizer state, EMA counters or accumulators. In-place copies advance autograd version counters.
+- Require synchronous, exclusive evaluation between updates with an eager training module and a matching CPU shadow. Training parameters stay on the evaluation device. Registered buffers may also reside on CPU. Support non-overlapping strided layouts including channels-last weights, transposes and ordinary stepped slices. Reject meta tensors, unverified overlapping layouts, distinct tensors sharing storage, incompatible aliases, nested DDP and compiled wrappers before local writes.
+- Only registered tensors are exchanged. The task must ensure equivalent forward behavior, including unregistered attributes and extra state. Evaluation does not call checkpoint hooks such as `get_extra_state()`. Keep registration stable and avoid retaining live tensor views or backward graphs. Use `false` for sharded models or when these assumptions do not hold.
+- `train_runner` checks effective offload agreement at startup. Direct distributed callers must agree on EMA presence, offload, model selection, `use_ema` and call order. A distributed swap adds one status exchange after local installation and one after normal restoration. Entry rejection and loader exceptions unwind locally without an exit collective. A coordinated entry rejection permits retry once all ranks have rolled back successfully. A failed local restore or failed exit agreement invalidates the affected agent. If any rank cannot restore or communication fails, stop the job without publishing a checkpoint.
+- **Operational compatibility (L0)** from 1.5.5. No state migration, agent restart or interruption to running jobs. Upgrade the package consistently across ranks before launching a new job. Mixed versions within one process group are unsupported. Existing explicit `true` selects in-place evaluation. Select `false` for independent evaluation.
 
 - **Strict validation**: Unknown keys in `optim.ema_params` are rejected (`additionalProperties: false` in `optim.json`, `ValueError` at runtime). `accum_dtype` rejects booleans, aliases (e.g., `"fp64"`, `"double"`), and unsupported dtypes (e.g., `"float16"`, `"bfloat16"`) even when `ema: false`. `accum_dtype` is global to the EMA run and is not a per-phase field in `OptimPhaseConfig`.
 - **Precision mode (`qEMA(..., accum_dtype=...)`)**:
@@ -695,7 +705,7 @@ In `run_mode: step`, the following values are measured in completed optimizer st
 
 ### resume_mode (Checkpoint Restore)
 
-- `resume` (default) restores saved progress and applicable trackers. Phased resume requires a matching `plan_digest`.
+- `resume` (default) restores saved progress and applicable trackers. Phased resume requires a matching `plan_digest`. On `resume`, preflight rejects mismatches between configured `checkpoint` `(target, mode, min_delta)` and saved `best_model_state_dict`, as well as mismatched `early_stop` target keys against saved `earlystop_state_dict` (`earlystop_state_dict` persists `counters` and `extremums` keys only, not `mode`/patience/bounds). Use `resume_mode='fork'` to change checkpoint or early-stop policy.
 - `fork` requires an explicit existing top-level `ckp_file` and a `log_dir` resolving to a different directory from the checkpoint's parent. It restores model, applicable EMA and task state, but copies only `epoch`, `global_step` and `batch_idx_in_epoch` from runner state. Best-model and early-stop trackers and checkpoint rotation start fresh.
 
 Standard checkpoints record `optimizer_param_group_names_hash` when the optimizer parameters belong to the model, and reject mismatched parameter names, grouping, or order before mutating weights on `resume` or `fork` (older checkpoints omitting the key remain L0-compatible). Both phased modes require matching parameter-group names and order. At saved step `S`, a fork must preserve the executed prefix `[0, S)`, ignoring phase names. A constant phase spanning `S` may move its end to any step ≥ `S`. Started non-constant phases (`linear`, `cosine`, `one_minus_sqrt`, `expr`) retain their original endpoints and curve definition.
@@ -745,6 +755,15 @@ Raw loader metrics remain available. Only the test stage may omit its score by r
 An absent target leaves best-model tracking, patience and metric-driven scheduler state
 unchanged. The current score clears while the latest valid score persists. Other boundary
 events still run. See [ADR-QPIPELINE-0004](../adr/qpipeline/0004-task-owned-evaluation-semantics.md).
+
+Training-time evaluation (`RunningAgent`) and standalone evaluation/inference
+(`evaluate_runner`, `infer_runner`) remain separate execution loops that share
+lower-level forward, DDP deduplication, and result primitives rather than a unified
+`Evaluator` class, preserving their distinct stage-scoring, `all_duplicate` physical
+progress, output-collection, and metric-free inference semantics. Within training,
+metric aggregation windows (`train_avg_bank`, `interval_avg_bank`, `train_tensor_bank`)
+remain directly owned by `RunningAgent` rather than wrapped in a separate aggregator
+class. See [ADR-QPIPELINE-0009](../adr/qpipeline/0009-separate-eval-loops-and-direct-agent-metric-ownership.md).
 
 ```yaml
 runner:
@@ -857,6 +876,8 @@ runner:
   - When `run_mode='step'` and accumulation is enabled, `global_step`, `max_steps`, `eval_interval`, and `save_interval` count completed optimizer updates, not micro-batches.
 - **Epoch-End Flush**:
   - If the final accumulation window in an epoch is incomplete, the remaining gradients are still applied at epoch end.
+- **DDP Sample-Count Normalization**:
+  - When `accum_grad > 1`, `task.batch_loss(...)["loss"]` carries `(local_mean_loss, local_effective_count)` (a bare tensor defaults to `1.0`). At each accumulation window flush under DDP, accumulated gradients are divided by `all_reduce(local_window_count, SUM) / world_size`, and framework-constructed `DDPMeanReducedLoss` wrappers are bound to rank-local means at setup to avoid double normalization. Multi-head objectives with heterogeneous per-head denominators remain task-managed.
 
 ### early_stop (Early Stopping Configuration)
 
@@ -1144,7 +1165,7 @@ optim:
   ema_params:
     ema: true
     ema_decay: 0.99
-    auto_offload: true
+    auto_offload: false
 
 runner:
   run_mode: step

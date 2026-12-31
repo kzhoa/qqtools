@@ -30,6 +30,7 @@ class ValidationHookContext:
     evaluation: EvaluationResult
     is_best: bool
     previous_best: Optional[BestMetricSnapshot]
+    latest_train_loss: Optional[float] = None
 
 
 @dataclass(kw_only=True, frozen=True, slots=True)

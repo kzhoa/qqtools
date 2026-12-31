@@ -47,7 +47,7 @@ def test_qcgen_main_callable():
 
 @pytest.mark.parametrize(
     ("prompt_values", "expected_auto_offload"),
-    [(["yes", "", ""], True), (["yes", "", "no"], False)],
+    [(["yes", "", ""], False), (["yes", "", "no"], False), (["yes", "", "yes"], True)],
 )
 def test_prompt_ema_params_configures_auto_offload(prompt_values, expected_auto_offload):
     from qqtools.plugins.qConfigGen.pts.optimizerPt import prompt_ema_params
@@ -67,7 +67,7 @@ def test_optim_schema_supports_auto_offload_default():
     auto_offload_schema = schema["properties"]["ema_params"]["properties"]["auto_offload"]
 
     assert auto_offload_schema["type"] == "boolean"
-    assert auto_offload_schema["default"] is True
+    assert auto_offload_schema["default"] is False
 
 
 def test_qcgen_full_workflow():
@@ -917,7 +917,7 @@ def test_prompt_ema_params_validates_open_interval_decay():
     ):
         params = prompt_ema_params()
 
-    assert params == {"ema": True, "ema_decay": 0.999, "auto_offload": True}
+    assert params == {"ema": True, "ema_decay": 0.999, "auto_offload": False}
     assert mock_prompt.call_count == len(prompt_values)
     printed = " ".join(" ".join(str(a) for a in call.args) for call in mock_print.call_args_list)
     assert "(0, 1)" in printed

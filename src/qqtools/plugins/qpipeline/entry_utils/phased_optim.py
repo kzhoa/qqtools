@@ -475,7 +475,7 @@ def compile_optim_phase_plan(
     optimizer = _optimizer(optim.get("optimizer"), "optim.optimizer")
     root = _mapping(optim.get("optimizer_params"), "optim.optimizer_params")
     params = _params(optimizer, {**_DEFAULTS[optimizer], **root}, "optim.optimizer_params")
-    resolved_ema = resolve_ema_params(optim.get("ema_params"), default_auto_offload=True, path="optim.ema_params")
+    resolved_ema = resolve_ema_params(optim.get("ema_params"))
     decay = resolved_ema.ema_decay if resolved_ema.ema else None
 
     phases = []

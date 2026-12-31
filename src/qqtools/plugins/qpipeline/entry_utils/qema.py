@@ -64,7 +64,7 @@ def _validate_decay(decay: Any, path: str = "EMA decay") -> float:
 def resolve_ema_params(
     raw_ema_params: Any,
     *,
-    default_auto_offload: bool = True,
+    default_auto_offload: bool = False,
     path: str = "optim.ema_params",
 ) -> ResolvedEmaParams:
     """Validate and resolve optim.ema_params from None, Mapping, or dataclass."""

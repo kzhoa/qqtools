@@ -1548,6 +1548,41 @@ class TestPeriodicTrigger:
 
         metrics_logger.write.assert_not_called()
 
+    def test_metrics_jsonl_observer_preserves_non_step_microbatches_under_accum_grad(self):
+        metrics_logger = Mock()
+        run_config = RunConfig(run_mode=RunMode.STEP, eval_interval=2, max_steps=3, accum_grad=2)
+        observer = MetricsJsonlObserver(
+            logger=metrics_logger,
+            run_config=run_config,
+            log_granularity=["eval", "batch"],
+        )
+
+        # Six microbatches with accum_grad=2: optimizer steps occur at microbatches 2 (step=1), 4 (step=2), 6 (step=3).
+        # Only microbatch 4 triggers evaluation (step=2, did_optimizer_step=True); microbatch 5 (step=2, False) must log.
+        schedule = [
+            (0, 0, False),
+            (1, 1, True),
+            (2, 1, False),
+            (3, 2, True),
+            (4, 2, False),
+            (5, 3, True),
+        ]
+        for batch_index, global_step, did_optimizer_step in schedule:
+            observer.on_train_boundary(
+                TrainBoundaryCommittedFact(
+                    epoch=0,
+                    global_step=global_step,
+                    batch_index=batch_index,
+                    total_batches=6,
+                    batch_metrics={"loss": float(batch_index + 1)},
+                    did_optimizer_step=did_optimizer_step,
+                    lr=0.01,
+                )
+            )
+
+        written_losses = [call.args[0]["metrics"]["loss"] for call in metrics_logger.write.call_args_list]
+        assert written_losses == [1.0, 2.0, 3.0, 5.0, 6.0]
+
 
 class TestRunningAgentPerformanceOptimizations:
     def setup_method(self):
@@ -1636,6 +1671,176 @@ class TestRunningAgentPerformanceOptimizations:
 
         assert "mse" in fast_results
         assert "mse" in slow_results
+
+    def test_train_progress_tick_skips_avg_gather_on_non_table_batches(self):
+        task = SimpleTask(num_samples=136, num_features=10)
+        assert len(task.train_loader) == 6
+
+        ticks = []
+        tables = []
+        observers = ObserverBindings()
+        observers.bind("progress_tick", ticks.append)
+        observers.bind("table_update", tables.append)
+        observers.freeze()
+
+        model = SimpleModel(input_dim=10)
+        agent = RunningAgent(
+            model=model,
+            task=task,
+            loss_fn=self.loss_fn,
+            optimizer=optim.Adam(model.parameters(), lr=0.001),
+            config=RunConfig(run_mode=RunMode.EPOCH, max_epochs=1, eval_interval=100, print_freq=4),
+            device=self.device,
+            observers=observers,
+        )
+        gather_calls = []
+        original_gather = agent.train_avg_bank.gather_average
+
+        def counted_gather(*args, **kwargs):
+            gather_calls.append(agent.state.batch_idx_in_epoch)
+            return original_gather(*args, **kwargs)
+
+        agent.train_avg_bank.gather_average = counted_gather
+        agent.run()
+
+        assert len(ticks) == 6
+        assert len(tables) == 2
+        # Batches 1,2,3,5 have average_metrics=None; batches 4 (print_freq) and 6 (epoch end) share frozen averages.
+        assert [t.average_metrics is None for t in ticks] == [True, True, True, False, True, False]
+        assert ticks[3] is tables[0]
+        assert ticks[5] is tables[1]
+        # Calls: batch 4 (table), batch 6 (table), and batch 6 (_finalize_epoch).
+        assert gather_calls == [4, 6, 6]
+
+        # When only progress_tick is bound (no table_update), zero batch-time gathers occur even on print_freq multiples.
+        tick_only = []
+        tick_only_observers = ObserverBindings()
+        tick_only_observers.bind("progress_tick", tick_only.append)
+        tick_only_observers.freeze()
+        model2 = SimpleModel(input_dim=10)
+        agent2 = RunningAgent(
+            model=model2,
+            task=task,
+            loss_fn=self.loss_fn,
+            optimizer=optim.Adam(model2.parameters(), lr=0.001),
+            config=RunConfig(run_mode=RunMode.EPOCH, max_epochs=1, eval_interval=100, print_freq=2),
+            device=self.device,
+            observers=tick_only_observers,
+        )
+        gather_calls_2 = []
+        original_gather_2 = agent2.train_avg_bank.gather_average
+
+        def counted_gather_2(*args, **kwargs):
+            gather_calls_2.append(agent2.state.batch_idx_in_epoch)
+            return original_gather_2(*args, **kwargs)
+
+        agent2.train_avg_bank.gather_average = counted_gather_2
+        agent2.run()
+
+        assert len(tick_only) == 6
+        assert all(t.average_metrics is None for t in tick_only)
+        # Only the single _finalize_epoch gather at batch 6 runs.
+        assert gather_calls_2 == [6]
+
+    def test_eval_progress_tick_skips_avg_gather_on_non_table_batches(self, monkeypatch):
+        from qqtools.plugins.qpipeline.runner.runner_utils.ddpdeduper import EvalDedupRuntime
+
+        task = SimpleTask(num_samples=256, num_features=10)
+        val_batches = len(task.val_loader)
+        assert val_batches >= 3
+
+        ticks = []
+        tables = []
+        observers = ObserverBindings()
+        observers.bind("progress_tick", ticks.append)
+        observers.bind("table_update", tables.append)
+        observers.freeze()
+
+        agent = RunningAgent(
+            model=self.model,
+            task=task,
+            loss_fn=self.loss_fn,
+            optimizer=optim.Adam(self.model.parameters(), lr=0.001),
+            config=RunConfig(run_mode=RunMode.EPOCH, max_epochs=1, print_freq=val_batches),
+            device=self.device,
+            observers=observers,
+        )
+        gather_count = 0
+        original_gather = EvalDedupRuntime.gather_avg_bank
+
+        def counted_eval_gather(self_rt, *args, **kwargs):
+            nonlocal gather_count
+            gather_count += 1
+            return original_gather(self_rt, *args, **kwargs)
+
+        monkeypatch.setattr(EvalDedupRuntime, "gather_avg_bank", counted_eval_gather)
+        agent._evaluate_loader(agent.model, task.val_loader, stage="val")
+
+        assert len(ticks) == val_batches
+        assert len(tables) == 1
+        assert all(t.average_metrics is None for t in ticks[:-1])
+        assert ticks[-1].average_metrics is not None
+        assert ticks[-1] is tables[0]
+        # 1 table_update gather at final batch + 1 finalization gather.
+        assert gather_count == 2
+
+    def test_raw_metric_keys_do_not_overwrite_train_score_or_current_train_loss(self):
+        from qqtools.plugins.qpipeline.runner.hooks import RunnerHooks
+        from qqtools.plugins.qpipeline.types import Stage
+
+        class ReservedKeyTask(SimpleTask):
+            def batch_metric(self, out, batch_data):
+                return {
+                    "metric": (torch.tensor(123.0), 1),
+                    "loss": (torch.tensor(999.0), 1),
+                    "batch_time": (torch.tensor(888.0), 1),
+                }
+
+            def post_metrics_to_value(self, result, *, stage: Stage):
+                if stage is Stage.TRAIN:
+                    return 0.4
+                return 0.25
+
+        task = ReservedKeyTask(num_samples=48, num_features=10)
+        model = SimpleModel(input_dim=10)
+        val_hook_losses = []
+        val_evaluations = []
+        boundary_hook_losses = []
+        hooks = RunnerHooks()
+
+        def _capture_val(ctx):
+            val_hook_losses.append(ctx.latest_train_loss)
+            val_evaluations.append(ctx.evaluation)
+
+        hooks.set_after_validation_hook(_capture_val, provider_id="test.loss")
+        hooks.set_boundary_cursor_hook(
+            lambda ctx: boundary_hook_losses.append(ctx.latest_train_loss), provider_id="test.loss"
+        )
+        hooks.freeze()
+        agent = RunningAgent(
+            model=model,
+            task=task,
+            loss_fn=self.loss_fn,
+            optimizer=optim.Adam(model.parameters(), lr=0.001),
+            config=RunConfig(run_mode=RunMode.EPOCH, max_epochs=1, eval_interval=1, print_freq=100),
+            device=self.device,
+            hooks=hooks,
+        )
+        agent.run()
+
+        # Raw "metric": 123.0 must never overwrite task-derived train score 0.4.
+        assert agent.state.current_train_metric == pytest.approx(0.4)
+        # Raw "loss": 999.0 and "batch_time": 888.0 must not mix into runner-owned AvgBank averages or state loss.
+        assert agent.state.current_train_loss is not None
+        assert agent.state.current_train_loss < 100.0
+        assert len(val_evaluations) == 1
+        assert val_evaluations[0].training is not None
+        assert val_evaluations[0].training.metrics["loss"] < 100.0
+        assert val_evaluations[0].training.metrics["batch_time"] < 100.0
+        # Best/regular NaN guard hook contexts at the epoch-end boundary receive identical latest_train_loss.
+        assert len(val_hook_losses) == 1
+        assert len(boundary_hook_losses) == len(task.train_loader)
+        assert val_hook_losses[0] == boundary_hook_losses[-1] == agent.state.current_train_loss
 
 
 class TestWarmupAvgBankReset:

@@ -6,17 +6,34 @@ operations.  None of these objects expose mutable runner state or a generic sign
 
 from __future__ import annotations
 
+import math
 from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Callable, Literal, Mapping, Optional
+from typing import Any, Callable, Literal, Mapping, Optional, TypeVar
 
 import torch.distributed as dist
 
 from ..types import Stage
 from .runner_utils.best_model import BestMetricSnapshot
 from .runner_utils.evaluation import EvaluationResult
+
+_T = TypeVar("_T")
+_NAN_SENTINEL = ("__qqtools_nan__",)
+
+
+def normalize_comparable(value: Any) -> Any:
+    """Normalize floats (including NaN) and nested containers for rank-equality checks."""
+    if isinstance(value, float) and math.isnan(value):
+        return _NAN_SENTINEL
+    if isinstance(value, tuple):
+        return tuple(normalize_comparable(item) for item in value)
+    if isinstance(value, list):
+        return [normalize_comparable(item) for item in value]
+    if isinstance(value, dict):
+        return {key: normalize_comparable(item) for key, item in value.items()}
+    return value
 
 
 def freeze_scalar_metrics(metrics: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -190,27 +207,48 @@ def _settle_error(
 
 
 def dispatch_protected_boundary(
-    operation: Callable[[], None],
+    operation: Callable[[], _T],
     *,
     distributed: bool,
     requires_settlement: bool,
     boundary_name: str,
-) -> None:
-    """Run local listener work and settle errors before a later collective phase."""
+) -> _T:
+    """Run local listener/control work and settle errors and optional results across ranks."""
     if not requires_settlement:
-        operation()
-        return
+        return operation()
     local_error: Optional[BaseException] = None
+    result: Any = None
     try:
-        operation()
+        result = operation()
     except BaseException as error:  # settle user callback failures across ranks
         local_error = error
-    _settle_error(
-        local_error=local_error,
-        distributed=distributed,
-        error_type=BoundaryDispatchError,
-        boundary_name=boundary_name,
-    )
+    if not distributed:
+        if local_error is not None:
+            raise local_error
+        return result
+
+    rank = dist.get_rank()
+    local_wire = {
+        "rank": rank,
+        "error_type": type(local_error).__name__ if local_error is not None else None,
+        "error_message": str(local_error) if local_error is not None else None,
+        "result": None if local_error is not None else normalize_comparable(result),
+    }
+    gathered = [None for _ in range(dist.get_world_size())]
+    dist.all_gather_object(gathered, local_wire)
+    errors = [item for item in gathered if item["error_type"] is not None]
+    if errors:
+        first = min(errors, key=lambda item: item["rank"])
+        message = f"{boundary_name} failed on rank {first['rank']}: {first['error_type']}: {first['error_message']}"
+        if local_error is not None:
+            raise BoundaryDispatchError(message) from local_error
+        raise BoundaryDispatchError(message)
+
+    first_result = gathered[0]["result"]
+    if any(item["result"] != first_result for item in gathered[1:]):
+        details = "; ".join(f"rank {item['rank']}: {item['result']!r}" for item in gathered)
+        raise BoundaryDispatchError(f"{boundary_name} diverged across ranks: {details}")
+    return result
 
 
 class EventListenerBindings:

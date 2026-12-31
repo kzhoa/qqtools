@@ -55,23 +55,35 @@ def test_ema_offload_context_with_real_qema(accum_dtype, auto_offload):
         auto_offload=auto_offload,
     )
 
+    weight = main_model.weight
+    with torch.no_grad():
+        weight.fill_(2)
+    ptr = weight.data_ptr()
     with ctx(main_model, use_ema=True) as active:
-        assert active is ema_model
+        assert active is (main_model if auto_offload else ema_model)
+        assert main_model.weight is weight and weight.data_ptr() == ptr
+        assert weight.device == target_device
+        assert torch.all(weight == (1 if auto_offload else 2))
         if target_device.type == "cuda":
-            assert next(ema_model.module.parameters()).device == target_device
+            assert ema_model.module.weight.device == (torch.device("cpu") if auto_offload else target_device)
             if accum_dtype is not None:
                 assert ema_model._precision is not None
                 for acc in ema_model._precision.accum.values():
                     assert acc.device.type == "cpu"
-            expected_main_device = torch.device("cpu") if auto_offload else target_device
-            assert next(main_model.parameters()).device == expected_main_device
 
-    assert next(ema_model.module.parameters()).device.type == "cpu"
-    assert next(main_model.parameters()).device == target_device
-    if auto_offload:
-        assert main_model.calls == ["cpu", f"to:{target_device}"]
-    else:
-        assert main_model.calls == []
+    assert ema_model.module.weight.device.type == "cpu"
+    assert main_model.weight is weight and weight.data_ptr() == ptr
+    assert weight.device == target_device and torch.all(weight == 2)
+    assert main_model.calls == []
+
+
+def test_ema_offload_context_leaves_main_model_in_place_by_default():
+    model = _RecordingModel()
+    ema = qEMA(model)
+    ctx = EMAOffloadContext(model, ema, torch.device("cpu"))
+    with ctx(model, use_ema=True) as active:
+        assert active is ema
+    assert model.calls == []
 
 
 def test_ema_offload_context_non_ema_and_none_ema():
@@ -87,7 +99,9 @@ def test_ema_offload_context_non_ema_and_none_ema():
     with ctx(other_model, use_ema=False) as active:
         assert active is other_model
     assert main_model.calls == []
-    assert other_model.calls == []
+    with ctx(other_model, use_ema=True) as active:
+        assert active is ema_model
+    assert main_model.calls == other_model.calls == []
 
 
 def test_ema_offload_context_handles_buffer_only_and_parameterless_models():
@@ -125,56 +139,209 @@ def test_ema_offload_context_handles_buffer_only_and_parameterless_models():
     assert empty_moved == []
 
 
-def _make_fake_cuda_context():
-    main_model = _RecordingModel()
-    ema_model = qEMA(main_model, decay=0.9, device=torch.device("cpu"))
-    fake_device = torch.device("cuda", 0)
-    ctx = EMAOffloadContext(main_model=main_model, ema_model=ema_model, device=fake_device, auto_offload=True)
-    main_model.to = lambda *args, **kwargs: (main_model.calls.append(f"to:{args[0]}"), main_model)[1]
-    return main_model, ema_model, fake_device, ctx
+def test_swap_restores_mixed_modes_buffers_aliases_and_gradients_after_exception():
+    model = nn.Sequential(nn.Linear(2, 2), nn.BatchNorm1d(2), nn.Linear(2, 2))
+    model[2].weight = model[0].weight
+    model.register_buffer("scale", torch.ones(1), persistent=False)
+    model[1].eval()
+    ema = qEMA(model, accum_dtype=torch.float64)
+    ctx = EMAOffloadContext(model, ema, torch.device("cpu"), auto_offload=True)
+    weight = model[0].weight
+    weight.grad = grad = torch.full_like(weight, 7.0)
+    with torch.no_grad():
+        weight.fill_(3)
+        model[1].num_batches_tracked.fill_(9)
+        model.scale.fill_(5)
+    version = weight._version
+    with pytest.raises(RuntimeError, match="forward failed"), ctx(model, True) as active:
+        assert active is model
+        assert active[2].weight is weight and weight._version == version + 1
+        assert active.scale.item() == 1 and active[1].num_batches_tracked.item() == 0
+        active.eval()
+        with pytest.raises(RuntimeError, match="during an in-place"):
+            with ctx(model, True):
+                pytest.fail("unexpected re-entry")
+        raise RuntimeError("forward failed")
+
+    assert model.training and not model[1].training and model[2].training
+    assert model[2].weight is weight and weight._version == version + 2
+    assert weight.grad is grad and torch.all(grad == 7) and torch.all(weight == 3)
+    assert model.scale.item() == 5 and model[1].num_batches_tracked.item() == 9
+    assert ema.n_averaged.item() == 0 and ema.module.scale.item() == 1
 
 
-def test_ema_offload_context_entry_failure_propagates_and_restores_main_model():
-    main_model, ema_model, fake_device, ctx = _make_fake_cuda_context()
+@pytest.mark.parametrize(
+    "issue", ["names", "dtype", "shape", "alias", "storage", "expanded", "overlap", "meta", "compiled"]
+)
+def test_unsafe_swap_rejected_before_any_write(issue):
+    model = nn.Sequential(nn.Linear(2, 2), nn.Linear(2, 2))
+    ema = qEMA(model)
+    if issue == "names":
+        ema.module[1].register_buffer("extra", torch.zeros(1))
+    elif issue == "dtype":
+        ema.module[1].double()
+    elif issue == "shape":
+        ema.module[1].weight = nn.Parameter(torch.zeros(1))
+    elif issue == "alias":
+        ema.module[1].weight = ema.module[0].weight
+    elif issue == "storage":
+        ema.module[1].weight = nn.Parameter(model[1].weight.detach())
+    elif issue == "expanded":
+        model[1].weight = nn.Parameter(torch.ones(1, 2).expand(2, 2))
+    elif issue == "overlap":
+        model[1].weight = nn.Parameter(torch.zeros(3).as_strided((2, 2), (1, 1)))
+    elif issue == "meta":
+        model[1].weight = nn.Parameter(torch.empty(2, 2, device="meta"))
+    else:
+        model[1].compile(backend="eager")
 
-    def failing_ema_to(*args, **kwargs):
-        raise RuntimeError("ema entry move failed")
-
-    ema_model.to = failing_ema_to
-    with pytest.raises(RuntimeError, match="ema entry move failed"):
-        with ctx(main_model, use_ema=True):
-            pytest.fail("context body must not run when ema entry move fails")
-
-    assert main_model.calls == ["cpu", f"to:{fake_device}"]
+    ctx = EMAOffloadContext(model, ema, torch.device("cpu"), auto_offload=True)
+    version = model[0].weight._version
+    with pytest.raises(ValueError, match="auto_offload=False"), ctx(model, True):
+        pytest.fail("unsupported topology entered evaluation")
+    assert model[0].weight._version == version
 
 
-def test_ema_offload_context_exit_failure_propagates_and_restores_main_model():
-    main_model, ema_model, fake_device, ctx = _make_fake_cuda_context()
-    ema_calls = []
+@pytest.mark.parametrize("offset", [4, 8])
+def test_external_buffer_storage_ranges(offset):
+    memory = bytearray(16)
+    model = nn.Linear(1, 1)
+    model.register_buffer("left", torch.frombuffer(memory, dtype=torch.float32, count=2))
+    model.register_buffer("right", torch.frombuffer(memory, dtype=torch.float32, count=2, offset=offset))
+    ctx = EMAOffloadContext(model, qEMA(model), torch.device("cpu"), auto_offload=True)
+    version = model.weight._version
+    if offset == 4:
+        with pytest.raises(ValueError, match="shared storage"), ctx(model, True):
+            pytest.fail("overlapping external buffers entered evaluation")
+        assert model.weight._version == version
+    else:
+        with ctx(model, True) as active:
+            active.left.add_(1)
+            assert torch.count_nonzero(active.right) == 0
+        assert torch.count_nonzero(model.left) == 0
 
-    def ema_to_fail_on_exit(device, *args, **kwargs):
-        ema_calls.append(torch.device(device))
-        if len(ema_calls) == 2:
-            raise RuntimeError("ema exit move failed")
-        return ema_model
 
-    ema_model.to = ema_to_fail_on_exit
-    with pytest.raises(RuntimeError, match="ema exit move failed"):
-        with ctx(main_model, use_ema=True) as active:
-            assert active is ema_model
+def test_failed_install_restores_already_written_values():
+    model = nn.Linear(2, 2)
+    ema = qEMA(model)
+    ctx = EMAOffloadContext(model, ema, torch.device("cpu"), auto_offload=True)
+    with torch.no_grad():
+        model.weight.fill_(4)
+    copy = model.bias.copy_
 
-    assert ema_calls == [fake_device, torch.device("cpu")]
-    assert main_model.calls == ["cpu", f"to:{fake_device}"]
+    def fail_ema_only(src):
+        if src is ema.module.bias:
+            raise RuntimeError("install failed")
+        return copy(src)
 
-
-def test_ema_offload_context_empty_cache_failure_still_restores_main_model():
-    main_model, _, fake_device, ctx = _make_fake_cuda_context()
     with (
-        patch("torch.cuda.is_available", return_value=True),
-        patch("torch.cuda.empty_cache", side_effect=RuntimeError("empty_cache failed")),
-        pytest.raises(RuntimeError, match="empty_cache failed"),
+        patch.object(model.bias, "copy_", side_effect=fail_ema_only),
+        pytest.raises(RuntimeError, match="install failed"),
     ):
-        with ctx(main_model, use_ema=True):
-            pytest.fail("context body must not run when empty_cache fails")
+        with ctx(model, True):
+            pytest.fail("failed installation entered evaluation")
+    assert torch.all(model.weight == 4)
+    with ctx(model, True) as active:
+        assert torch.equal(active.weight, ema.module.weight)
 
-    assert main_model.calls == ["cpu", f"to:{fake_device}"]
+
+def test_failed_restore_preserves_original_error_and_prevents_reuse():
+    model = nn.Linear(2, 2)
+    ema = qEMA(model)
+    ctx = EMAOffloadContext(model, ema, torch.device("cpu"), auto_offload=True)
+    with patch.object(model.weight, "copy_", side_effect=[None, RuntimeError("restore failed")]):
+        with pytest.raises(RuntimeError, match="restore failed") as exc, ctx(model, True):
+            raise ValueError("loader failed")
+    assert isinstance(exc.value.__context__, ValueError)
+    with pytest.raises(RuntimeError, match="Restart"), ctx(model, False):
+        pytest.fail("training model should be unusable")
+
+
+@pytest.mark.parametrize("entry", [True, False])
+def test_independent_ema_device_move_failures_propagate(entry):
+    model = _RecordingModel()
+    ema = qEMA(model)
+    ctx = EMAOffloadContext(model, ema, torch.device("cuda", 0))
+    failure = RuntimeError("move failed")
+    with patch.object(ema, "to", side_effect=[failure] if entry else [ema, failure]) as move:
+        with pytest.raises(RuntimeError, match="move failed"), ctx(model, True) as active:
+            assert active is ema and not entry
+    assert move.call_count == (1 if entry else 2)
+    assert model.calls == []
+
+
+def test_rebound_buffer_cannot_silently_survive_restore():
+    model = _BufferOnlyModel()
+    ctx = EMAOffloadContext(model, qEMA(model), torch.device("cpu"), auto_offload=True)
+    with pytest.raises(RuntimeError, match="bindings changed"), ctx(model, True) as active:
+        active.scale = active.scale.clone()
+    with pytest.raises(RuntimeError, match="Restart"):
+        ctx.check_ready()
+
+
+def test_swap_backup_failure_does_not_touch_live_parameters():
+    model = nn.Linear(2, 2)
+    ema = qEMA(model)
+    ctx = EMAOffloadContext(model, ema, torch.device("cpu"), auto_offload=True)
+    version = model.weight._version
+    with patch.object(model.bias, "detach", side_effect=MemoryError("CPU backup")):
+        with pytest.raises(MemoryError, match="CPU backup"), ctx(model, True):
+            pytest.fail("incomplete backup entered evaluation")
+    assert model.weight._version == version
+    ctx.check_ready()
+
+
+@pytest.mark.parametrize("layout", ["channels_last", "transpose", "slice"])
+def test_swap_noncontiguous_registered_tensors(layout):
+    model = nn.Conv2d(2, 3, 3).to(memory_format=torch.channels_last)
+    table = torch.arange(12).reshape(3, 4)
+    model.register_buffer("table", table[:, ::2] if layout == "slice" else table.T)
+    if layout == "transpose":
+        model.weight = nn.Parameter(model.weight.transpose(2, 3))
+    ema = qEMA(model)
+    with torch.no_grad():
+        model.weight.add_(3)
+        model.table.add_(4)
+    before = {k: v.clone() for k, v in model.state_dict().items()}
+    strides = (model.weight.stride(), model.table.stride())
+    ctx = EMAOffloadContext(model, ema, torch.device("cpu"), auto_offload=True)
+    with ctx(model, True) as active:
+        torch.testing.assert_close(active.state_dict(), ema.module.state_dict(), rtol=0, atol=0)
+    torch.testing.assert_close(model.state_dict(), before, rtol=0, atol=0)
+    assert (model.weight.stride(), model.table.stride()) == strides
+
+
+def test_swap_never_calls_checkpoint_extra_state_hooks():
+    class Model(nn.Linear):
+        def get_extra_state(self):
+            return {"version": 1}
+
+    model = Model(2, 2)
+    ema = qEMA(model)
+    ctx = EMAOffloadContext(model, ema, torch.device("cpu"), auto_offload=True)
+    with (
+        patch.object(model, "get_extra_state", wraps=model.get_extra_state) as live,
+        patch.object(ema.module, "get_extra_state", wraps=ema.module.get_extra_state) as shadow,
+    ):
+        with ctx(model, True) as active:
+            assert active is model
+        live.assert_not_called()
+        shadow.assert_not_called()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_swap_keeps_host_buffer_and_extra_state_on_their_devices():
+    class Model(nn.Linear):
+        def get_extra_state(self):
+            return self.weight.new_ones(1)
+
+    model = Model(2, 2).cuda()
+    model.register_buffer("indices", torch.arange(3))
+    ema = qEMA(model, device="cpu")
+    assert model.get_extra_state().is_cuda and ema.module.get_extra_state().device.type == "cpu"
+    model.indices.add_(4)
+    ctx = EMAOffloadContext(model, ema, model.weight.device, auto_offload=True)
+    with ctx(model, True) as active:
+        assert active.weight.is_cuda and active.indices.device.type == "cpu"
+        assert torch.equal(active.indices, torch.arange(3))
+    assert torch.equal(model.indices, torch.arange(3) + 4)

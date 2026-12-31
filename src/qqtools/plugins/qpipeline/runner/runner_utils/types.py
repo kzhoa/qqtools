@@ -1,8 +1,6 @@
-import copy
 from dataclasses import dataclass, field
 from enum import Enum
-from types import MappingProxyType
-from typing import Any, Dict, Literal, NotRequired, Optional, TypedDict, Union
+from typing import Any, Dict, Literal, NotRequired, Optional, TypedDict
 
 import torch
 
@@ -22,7 +20,6 @@ __all__ = [
     "RunMode",
     "RunConfig",
     "RunningState",
-    "FrozenRunningState",
     "TerminalReason",
     "EpochResultMetricSource",
     "TerminalEvent",
@@ -161,8 +158,16 @@ class RunningState:
                 self.current_val_metric = metrics["val_metric"]
             if "test_metric" in metrics:
                 self.current_test_metric = metrics["test_metric"]
-        if "train_loss" in metrics:
-            self.current_train_loss = metrics["train_loss"]
+
+    def project_best(self, tracker: Any) -> None:
+        """Project authoritative BestModelTracker state onto RunningState fields."""
+        self.best_epoch = tracker.best_epoch
+        self.best_step = tracker.best_step
+        self.best_monitored_metric = tracker.best_metric
+        self.best_monitored_key = tracker.target if tracker.best_metric is not None else None
+        if tracker.best_metric is None:
+            self.best_model_metrics_snapshot = {}
+            self.best_ckp_file = None
 
     def mark_epoch_end_eval_trigger(self, *, eval_triggered: bool) -> None:
         self.epoch_end_eval_triggered = eval_triggered
@@ -199,52 +204,3 @@ class RunningState:
         for key, value in state_dict.items():
             if hasattr(self, key):
                 setattr(self, key, value)
-
-
-def _deep_freeze(value: Any) -> Any:
-    if isinstance(value, dict):
-        return MappingProxyType({key: _deep_freeze(item) for key, item in value.items()})
-    if isinstance(value, list):
-        return tuple(_deep_freeze(item) for item in value)
-    if isinstance(value, set):
-        return frozenset(_deep_freeze(item) for item in value)
-    return value
-
-
-def _deep_thaw(value: Any) -> Any:
-    if isinstance(value, MappingProxyType):
-        return {key: _deep_thaw(item) for key, item in value.items()}
-    if isinstance(value, tuple):
-        return [_deep_thaw(item) for item in value]
-    if isinstance(value, frozenset):
-        return {_deep_thaw(item) for item in value}
-    return copy.deepcopy(value)
-
-
-class FrozenRunningState:
-    """Read-only state snapshot passed to listeners."""
-
-    def __init__(self, state: RunningState):
-        snapshot = {key: _deep_freeze(copy.deepcopy(value)) for key, value in vars(state).items()}
-        object.__setattr__(self, "_snapshot", snapshot)
-
-    @classmethod
-    def from_state(cls, state: Union["RunningState", "FrozenRunningState"]) -> "FrozenRunningState":
-        if isinstance(state, FrozenRunningState):
-            return state
-        return cls(state)
-
-    def __getattr__(self, item: str) -> Any:
-        snapshot = object.__getattribute__(self, "_snapshot")
-        if item in snapshot:
-            return snapshot[item]
-        raise AttributeError(item)
-
-    def __setattr__(self, key: str, value: Any) -> None:
-        raise AttributeError("FrozenRunningState is read-only")
-
-    def to_running_state(self) -> RunningState:
-        state = RunningState()
-        thawed = {key: _deep_thaw(value) for key, value in self._snapshot.items()}
-        state.from_dict(thawed)
-        return state

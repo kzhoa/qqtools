@@ -19,7 +19,7 @@ optim: # required
     ema_params: # optional
         ema: # enable EMA
         ema_decay: # optional, default 0.99
-        auto_offload: # optional, default true; offload the main model during EMA evaluation
+        auto_offload: false # optional, true backs up weights to CPU and evaluates EMA in place
     
 runner: # required
     epochs:  # required

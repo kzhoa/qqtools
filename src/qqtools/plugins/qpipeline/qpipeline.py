@@ -104,7 +104,7 @@ class qPipeline:
 
         self.model = self._place_model(self.model)
 
-        if "to" in self.task._opt_impl:
+        if self.task.has_implemented("to"):
             self.task.to(args.device)
 
         self._runtime_ready = True
@@ -162,7 +162,7 @@ class qPipeline:
         )
 
         def init_ema() -> None:
-            ema_params = resolve_ema_params((args.get("optim") or {}).get("ema_params"), default_auto_offload=True)
+            ema_params = resolve_ema_params((args.get("optim") or {}).get("ema_params"))
             self.ema_model = (
                 qEMA(
                     ema_source_model,
@@ -275,11 +275,11 @@ class qPipeline:
         run_mode = args.runner.get("run_mode", "epoch")
         eval_interval = args.runner.get("eval_interval", 1)
         save_interval = args.runner.get("save_interval", None)
-        auto_offload = True
+        auto_offload = False
 
         def resolve_auto_offload() -> None:
             nonlocal auto_offload
-            ema_params = resolve_ema_params((args.get("optim") or {}).get("ema_params"), default_auto_offload=True)
+            ema_params = resolve_ema_params((args.get("optim") or {}).get("ema_params"))
             auto_offload = ema_params.auto_offload
 
         dispatch_protected_boundary(

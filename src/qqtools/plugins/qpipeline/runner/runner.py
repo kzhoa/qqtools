@@ -55,6 +55,7 @@ from .runner_utils.optim_setup import (
     validate_phased_restore,
     verify_ddp_restore_agreement,
     verify_ddp_standard_restore_agreement,
+    verify_ddp_standard_scheduler_agreement,
     verify_ddp_startup_agreement,
 )
 from .runner_utils.progress import ProgressTracker
@@ -299,7 +300,14 @@ def _prepare_training_session(
                     plan_budget=plan.budget,
                 )
             checkpoint_manager.preflight_training_state(
-                checkpoint, model=model, ema_model=ema_model, phased=phased, checkpoint_path=path
+                checkpoint,
+                model=model,
+                ema_model=ema_model,
+                phased=phased,
+                checkpoint_path=path,
+                best_model_tracker=best_model_tracker,
+                early_stopper=early_stopper,
+                resume_mode=resume_mode,
             )
 
         if phased:
@@ -353,7 +361,7 @@ def _prepare_training_session(
 
         if not phased:
             runtime = StandardOptimRuntime(optimizer, scheduler)
-            if config.distributed and optim_setup.restore_requested:
+            if config.distributed:
                 standard_scheduler_descriptor = build_standard_restore_scheduler_descriptor(scheduler)
 
     dispatch_protected_boundary(
@@ -363,19 +371,27 @@ def _prepare_training_session(
         boundary_name="training checkpoint restore",
     )
 
-    if config.distributed and optim_setup.plan is None and optim_setup.restore_requested:
-        verify_ddp_standard_restore_agreement(
-            resume_mode,
-            state,
-            best_model_tracker.state_dict(),
-            config.distributed,
-            standard_scheduler_descriptor,
-            compute_optimizer_param_group_names_hash(model, runtime.optimizer),
-        )
+    if config.distributed and optim_setup.plan is None:
+        if optim_setup.restore_requested:
+            verify_ddp_standard_restore_agreement(
+                resume_mode,
+                state,
+                best_model_tracker.state_dict(),
+                config.distributed,
+                standard_scheduler_descriptor,
+                compute_optimizer_param_group_names_hash(model, runtime.optimizer),
+            )
+        else:
+            verify_ddp_standard_scheduler_agreement(
+                standard_scheduler_descriptor,
+                optim_setup.scheduler_target,
+                config.distributed,
+            )
     elif config.distributed and isinstance(runtime, OptimPhaseController):
         verify_ddp_restore_agreement(
             optim_setup, state, runtime, saved_digest, config.distributed, best_model_tracker.state_dict(), resume_mode
         )
+    optim_setup.commit_suffixes()
     return runtime
 
 
@@ -557,7 +573,7 @@ def train_runner(
         eval_interval: Evaluation interval. Epoch-suffix strings are converted to optimizer steps.
         save_interval: Checkpoint interval. Epoch-suffix strings are converted to optimizer steps.
         accum_grad: Optional gradient accumulation factor. `None` disables accumulation.
-        auto_offload: Whether to offload the main model during EMA evaluation
+        auto_offload: Back up training values to CPU and evaluate EMA in place on the training device.
 
     Returns:
         Structured training result with terminal contract fields
@@ -711,6 +727,7 @@ def train_runner(
             resume_mode=checkpoint_policy.resume_mode,
             early_stop_enabled=early_stop_enabled,
             ema_model=ema_model,
+            auto_offload=auto_offload,
         )
         early_stop_target = _qconfig_get(early_stop_config, "target", "val_metric")
         EvaluationResult.validate_target(checkpoint_target)
@@ -727,14 +744,47 @@ def train_runner(
             config.save_dir,
             config.rank if config.distributed else 0,
             keep_only_latest_regular=checkpoint_policy.keep_only_latest_regular,
+            distributed=config.distributed,
         )
+        early_stopper = EarlyStopper.from_config(early_stop_config) if early_stop_enabled else None
+        best_model_tracker = BestModelTracker(
+            target=checkpoint_target,
+            mode=checkpoint_mode,
+            min_delta=checkpoint_min_delta,
+        )
+        resolved_early_stop_policy = (
+            None
+            if early_stopper is None
+            else (
+                tuple(sorted(early_stopper.patiences.items())),
+                tuple(sorted(early_stopper.modes.items())),
+                tuple(sorted(early_stopper.min_delta.items())),
+                tuple(sorted(early_stopper.lower_bounds.items())),
+                tuple(sorted(early_stopper.upper_bounds.items())),
+            )
+        )
+        runner_controls = {
+            "print_freq": config.print_freq,
+            "ddp_eval_dedup": config.ddp_eval_dedup,
+            "task_cache": (
+                task.has_implemented("batch_cache"),
+                task.has_implemented("epoch_metric"),
+            ),
+            "best": (
+                best_model_tracker.target,
+                best_model_tracker.mode,
+                best_model_tracker.min_delta,
+            ),
+            "early_stop": resolved_early_stop_policy,
+        }
+        descriptor = (*descriptor, runner_controls)
         startup = _TrainingStartup(
             config,
             RunningState(),
             checkpoint_manager,
             checkpoint_policy,
-            EarlyStopper.from_config(early_stop_config) if early_stop_enabled else None,
-            BestModelTracker(target=checkpoint_target, mode=checkpoint_mode, min_delta=checkpoint_min_delta),
+            early_stopper,
+            best_model_tracker,
             early_stop_target,
             node_aligned_output_keys,
             descriptor,
@@ -775,7 +825,6 @@ def train_runner(
     def setup_observation() -> None:
         nonlocal logger, metrics_logger, observation_lifecycle, progress_tracker
         nonlocal hooks, event_listeners, observers, early_stop_controller
-        optim_setup.commit_suffixes()
         if observation_plugins is None:
             from ..integrations.observation import default_observation_plugins
 
