@@ -1,9 +1,29 @@
 import warnings
+from collections.abc import Mapping, Sequence
 
 import torch
+import torch.distributed as dist
 
 import qqtools as qt
-from qqtools import qdist
+
+
+def reduce_weighted_averages(
+    meters: Mapping[str, "AverageMeter"],
+    keys: Sequence[str],
+    device: torch.device | None = None,
+) -> dict[str, float]:
+    """All-reduce weighted sums and counts across ranks in one (K, 2) float64 SUM."""
+    if not keys:
+        return {}
+    if device is None:
+        device = (
+            torch.device("cuda", torch.cuda.current_device()) if dist.get_backend() == "nccl" else torch.device("cpu")
+        )
+    rows = [(float(meters[key].sum), float(meters[key].count)) if key in meters else (0.0, 0.0) for key in keys]
+    packed = torch.tensor(rows, dtype=torch.float64, device=device)
+    dist.all_reduce(packed, op=dist.ReduceOp.SUM)
+    reduced_rows = packed.tolist()
+    return {key: (total / count if count > 0 else 0.0) for key, (total, count) in zip(keys, reduced_rows)}
 
 
 class AverageMeter:
@@ -33,16 +53,7 @@ class AverageMeter:
             return self.avg
 
     def ddp_average(self, device=None):
-        if device is None:
-            device = (
-                torch.device("cuda", torch.cuda.current_device())
-                if torch.distributed.get_backend() == "nccl"
-                else torch.device("cpu")
-            )
-        data = torch.tensor([self.sum, self.count], dtype=torch.float64, device=device)
-        data = qdist.all_reduce(data, device, "mean")
-        ddp_avg = (data[0] / data[1]).item() if data[1] > 0 else 0
-        return ddp_avg
+        return reduce_weighted_averages({"_": self}, ("_",), device)["_"]
 
 
 class AvgBank(object):
@@ -87,10 +98,10 @@ class AvgBank(object):
         self.key_order = key_order
 
     def gather_average(self, ddp: bool, device: torch.device | None = None):
-        result = dict()
-        for k, meter in self.avgMeters.items():
-            result[k] = meter.get_average(ddp, device)
-        return result
+        """Return per-key averages; under DDP all ranks must hold identical keys (use count=0 when absent)."""
+        if not ddp:
+            return {k: meter.avg for k, meter in self.avgMeters.items()}
+        return reduce_weighted_averages(self.avgMeters, sorted(self.avgMeters), device)
 
     def __str__(self):
         ss = ""

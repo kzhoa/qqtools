@@ -63,7 +63,7 @@ class TensorBank:
     def gather(self, ddp: bool = False, device: torch.device = None) -> Dict[str, torch.Tensor]:
         """
         Concatenate stored batches into unified tensors.
-        If DDP is True, it will also gather and concatenate across all processes using NCCL.
+        If DDP is True, all ranks must hold identical keys and tensors are gathered in sorted key order.
 
         Args:
             ddp: Whether to apply distributed all-gather.
@@ -77,7 +77,8 @@ class TensorBank:
         if not self.bank:
             return result
 
-        for k, tensor_list in self.bank.items():
+        for k in sorted(self.bank):
+            tensor_list = self.bank[k]
             if not tensor_list:
                 continue
 

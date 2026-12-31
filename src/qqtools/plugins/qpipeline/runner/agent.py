@@ -52,7 +52,7 @@ from .runner_utils.best_model import BestMetricSnapshot, BestModelTracker
 from .runner_utils.common import _is_periodic_trigger, forward_batch, move_batch_to_device
 from .runner_utils.ddpdeduper import EvalDedupRuntime, prepare_eval_loader_for_ddp, unwrap_eval_batch
 from .runner_utils.earlystop import EarlyStopController
-from .runner_utils.ema_context import EMAOffloadContext
+from .runner_utils.ema_context import EMAOffloadContext, preserve_module_modes
 from .runner_utils.evaluation import (
     EvaluationResult,
     LoaderEvaluation,
@@ -73,13 +73,24 @@ from .runner_utils.tensorbank import TensorBank
 from .runner_utils.types import RunConfig, RunMode, RunningState
 
 
-def _get_scalar_metrics(batch_metrics: Dict[str, Any]) -> Dict[str, float]:
-    """Extracts scalar float values from a metric dictionary."""
-    scalar_metrics = {}
+def _extract_metric_entries(
+    batch_metrics: Dict[str, Any],
+    *,
+    exclude_keys: Tuple[str, ...] = (),
+) -> list[tuple[str, float, Any]]:
+    """Extract scalar metric values once while keeping raw counts until aggregation."""
+    entries: list[tuple[str, float, Any]] = []
     for key, item in batch_metrics.items():
-        value = item[0] if isinstance(item, (tuple, list)) else item
-        scalar_metrics[key] = qt.ensure_scala(value)
-    return scalar_metrics
+        if key in exclude_keys:
+            continue
+        if isinstance(item, (tuple, list)):
+            raw_value = item[0]
+            raw_count = item[1] if len(item) >= 2 else 1.0
+        else:
+            raw_value = item
+            raw_count = 1.0
+        entries.append((key, qt.ensure_scala(raw_value), raw_count))
+    return entries
 
 
 class NaNDetectedError(RuntimeError):
@@ -267,7 +278,9 @@ class RunningAgent:
             gathered_cache = self.train_tensor_bank.gather(self.config.distributed, self.device)
             task_epoch_metrics = self.task.epoch_metric(gathered_cache)
             if task_epoch_metrics:
-                raw_epoch_metrics.update(task_epoch_metrics)
+                raw_epoch_metrics.update(
+                    {k: v for k, v in task_epoch_metrics.items() if k not in ("loss", "batch_time")}
+                )
         epoch_results = {f"train_{k}": v for k, v in raw_epoch_metrics.items()}
         if raw_epoch_metrics:
             epoch_results["train_metric"] = self._post_metrics_to_value(
@@ -288,8 +301,6 @@ class RunningAgent:
             ),
         )
         self.train_avg_bank.reset()
-        if self.train_tensor_bank:
-            self.train_tensor_bank.reset()
         return freeze_scalar_metrics(
             {
                 **epoch_results,
@@ -513,7 +524,6 @@ class RunningAgent:
         total_batches: Optional[int] = None,
     ) -> Dict[str, Any]:
         stage = validate_eval_stage(stage)
-        was_training = model.training
         total_batches = len(data_loader) if total_batches is None else total_batches
 
         eval_avg_bank = AvgBank()
@@ -528,11 +538,15 @@ class RunningAgent:
         has_eval_batch_committed = self.observers.has("evaluation_batch_committed")
         raw_print_freq = getattr(self.config, "print_freq", 10)
         print_freq = raw_print_freq if isinstance(raw_print_freq, int) and raw_print_freq > 0 else 10
+        last_table_avg_metrics: Optional[Dict[str, Any]] = None
+        last_table_batch_idx = -1
+        last_processed_batch_idx = -1
 
-        try:
+        with preserve_module_modes(model):
             model.eval()
             with torch.no_grad():
                 for batch_idx, batch_data in enumerate(data_loader):
+                    last_processed_batch_idx = batch_idx
                     batch_data, control = unwrap_eval_batch(batch_data)
                     batch_data = self._prepare_batch(batch_data)
                     eval_ctx = (
@@ -542,9 +556,13 @@ class RunningAgent:
                     )
                     out, batch_data = forward_batch(self.task, model, batch_data, eval_ctx)
 
-                    raw_batch_metrics = {} if control.all_duplicate else self.task.batch_metric(out, batch_data)
-                    if not control.all_duplicate:
-                        eval_avg_bank.update_from_dict(raw_batch_metrics)
+                    if control.all_duplicate:
+                        metric_entries: list[tuple[str, float, Any]] = []
+                    else:
+                        raw_batch_metrics = self.task.batch_metric(out, batch_data)
+                        metric_entries = _extract_metric_entries(raw_batch_metrics)
+                        for key, value, raw_count in metric_entries:
+                            eval_avg_bank.add(key, value, raw_count)
                         if eval_tensor_bank:
                             eval_tensor_bank.add(self.task.batch_cache(out, batch_data))
 
@@ -567,12 +585,15 @@ class RunningAgent:
                         and (completed_batch % print_freq == 0 or completed_batch == total_batches)
                     )
                     if has_progress_tick or is_eval_update_tick:
-                        scalar_batch_metrics = _get_scalar_metrics(raw_batch_metrics)
+                        scalar_batch_metrics = {key: value for key, value, _ in metric_entries}
                         avg_metrics = (
                             eval_runtime.gather_avg_bank(eval_avg_bank, self.config.distributed, self.device)
                             if is_eval_update_tick
                             else None
                         )
+                        if avg_metrics is not None:
+                            last_table_avg_metrics = avg_metrics
+                            last_table_batch_idx = batch_idx
                         tick_fact = ProgressTickFact(
                             stage=stage,
                             epoch=self.state.epoch,
@@ -588,19 +609,17 @@ class RunningAgent:
                         if is_eval_update_tick:
                             self.observers.dispatch("table_update", tick_fact)
 
-            avg_metrics = eval_runtime.gather_avg_bank(eval_avg_bank, self.config.distributed, self.device)
+            if last_table_avg_metrics is not None and last_table_batch_idx == last_processed_batch_idx:
+                avg_metrics = last_table_avg_metrics
+            else:
+                avg_metrics = eval_runtime.gather_avg_bank(eval_avg_bank, self.config.distributed, self.device)
             if use_tensor_bank_for_eval and eval_tensor_bank:
                 gathered_cache = eval_runtime.gather_tensor_bank(eval_tensor_bank, self.config.distributed, self.device)
                 task_epoch_metrics = self.task.epoch_metric(gathered_cache)
                 if task_epoch_metrics:
                     avg_metrics.update(task_epoch_metrics)
-            eval_avg_bank.reset()
-            if eval_tensor_bank:
-                eval_tensor_bank.reset()
 
             return avg_metrics
-        finally:
-            model.train(was_training)
 
     def _update_best_model_state(self, evaluation: EvaluationResult) -> Tuple[bool, Optional[Dict[str, Any]]]:
         tracker = self.best_model_tracker
@@ -640,7 +659,7 @@ class RunningAgent:
         val_loaders, test_loaders = self._prepare_evaluation_loader_snapshot(val_loaders, test_loaders)
 
         interval_metrics = self.interval_avg_bank.gather_average(self.config.distributed, self.device)
-        self.interval_avg_bank = AvgBank()
+        self.interval_avg_bank.reset()
 
         evaluation = self.evaluate_all_models(val_loaders, test_loaders)
         training = None
@@ -1005,7 +1024,9 @@ class RunningAgent:
         out, batch_data = forward_batch(self.task, self.model, batch_data, batch_ctx if usage.forward else None)
 
         raw_batch_metrics = self.task.batch_metric(out, batch_data)
-        batch_metrics = _get_scalar_metrics(raw_batch_metrics)
+        excluded_keys = ("loss", "batch_time") if emit_events else ("loss",)
+        metric_entries = _extract_metric_entries(raw_batch_metrics, exclude_keys=excluded_keys)
+        batch_metrics = {key: value for key, value, _ in metric_entries}
         if self.train_tensor_bank:
             self.train_tensor_bank.add(self.task.batch_cache(out, batch_data))
 
@@ -1024,9 +1045,10 @@ class RunningAgent:
         state.total_train_time += batch_time
         batch_metrics["batch_time"] = batch_time
 
-        non_reserved_raw_metrics = {k: v for k, v in raw_batch_metrics.items() if k not in ("loss", "batch_time")}
-        self.train_avg_bank.update_from_dict(non_reserved_raw_metrics)
-        self.interval_avg_bank.update_from_dict(non_reserved_raw_metrics)
+        for key, value, raw_count in metric_entries:
+            count = qt.ensure_scala(raw_count)
+            self.train_avg_bank.add(key, value, count)
+            self.interval_avg_bank.add(key, value, count)
         if "loss" in batch_metrics:
             self.train_avg_bank.add("loss", batch_metrics["loss"], 1.0)
             self.interval_avg_bank.add("loss", batch_metrics["loss"], 1.0)

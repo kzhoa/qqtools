@@ -426,17 +426,36 @@ def test_runtime_gather_avg_bank_contributes_zero_for_missing_rank(monkeypatch):
     )
 
     def _fake_all_reduce(tensor, op):
-        del op
-        tensor[0] = 2.0
-        tensor[1] = 2.0
+        assert tensor.shape == (1, 2)
+        assert tensor.dtype == torch.float64
+        assert op == torch.distributed.ReduceOp.SUM
+        assert tensor.tolist() == [[4.0, 2.0]]
+        tensor[0, 0] = 4.0
+        tensor[0, 1] = 2.0
 
     monkeypatch.setattr(
-        "qqtools.plugins.qpipeline.runner.runner_utils.ddpdeduper.eval_contract.dist.all_reduce",
+        "qqtools.plugins.qpipeline.runner.runner_utils.avgbank.dist.all_reduce",
         _fake_all_reduce,
     )
 
     gathered = runtime.gather_avg_bank(avg_bank, distributed=True, device=torch.device("cpu"))
-    assert gathered == {"mse": 1.0}
+    assert gathered == {"mse": 2.0}
+
+    empty_bank = AvgBank()
+
+    def _fake_missing_rank_all_reduce(tensor, op):
+        assert tensor.shape == (1, 2)
+        assert tensor.dtype == torch.float64
+        assert op == torch.distributed.ReduceOp.SUM
+        assert tensor.tolist() == [[0.0, 0.0]]
+        tensor[0, 0] = 4.0
+        tensor[0, 1] = 2.0
+
+    monkeypatch.setattr(
+        "qqtools.plugins.qpipeline.runner.runner_utils.avgbank.dist.all_reduce",
+        _fake_missing_rank_all_reduce,
+    )
+    assert runtime.gather_avg_bank(empty_bank, distributed=True, device=torch.device("cpu")) == {"mse": 2.0}
 
 
 def test_runtime_gather_tensor_bank_uses_empty_tensor_for_missing_rank(monkeypatch):

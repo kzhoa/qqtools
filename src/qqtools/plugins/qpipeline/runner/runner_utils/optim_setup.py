@@ -113,6 +113,9 @@ def build_standard_restore_scheduler_descriptor(scheduler: qWarmupScheduler | No
         None
         if scheduler is None or scheduler.main_scheduler is None
         else _freeze_primitive_state(scheduler.main_scheduler.state_dict()),
+        None
+        if scheduler is None or scheduler.main_scheduler is None
+        else getattr(scheduler.main_scheduler, "_qqtools_lr_lambda_expr", None),
         None if scheduler is None else tuple(normalize_comparable(float(lr)) for lr in scheduler.get_lr()),
     )
 
@@ -321,6 +324,13 @@ class OptimSetup:
             if config.use_ema != (self.plan.phases[0].ema_decay is not None):
                 raise ValueError("EMA model presence must match optim.ema_params.ema")
             self.groups = ParamGroupLayout.from_model(unwrap_logical_model(model), optim_model=model)
+        effective_ema_decay = None
+        if ema_model is not None and not phased:
+            raw_decay = getattr(ema_model, "decay", None)
+            if raw_decay is None and resolved_ema.ema:
+                raw_decay = resolved_ema.ema_decay
+            if raw_decay is not None:
+                effective_ema_decay = normalize_comparable(float(raw_decay))
         return (
             "phased" if phased else "standard",
             self.restore_requested,
@@ -336,7 +346,7 @@ class OptimSetup:
             save_interval,
             config.completion_eval,
             completion_save,
-            (config.use_ema, effective_accum_dtype_name, config.use_ema and auto_offload),
+            (config.use_ema, effective_accum_dtype_name, config.use_ema and auto_offload, effective_ema_decay),
             early_stop_enabled,
             self.plan.plan_digest if self.plan else None,
             self.groups.param_group_names_hash if self.groups else None,

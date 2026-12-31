@@ -415,6 +415,14 @@ class qEMA(AveragedModel):
         """Accumulation dtype when precision mode is enabled, otherwise None."""
         return None if self._precision is None else self._precision.dtype
 
+    @property
+    def decay(self) -> Optional[float]:
+        """Current EMA decay coefficient when using the standard decay avg_fn."""
+        keywords = getattr(self.avg_fn, "keywords", None)
+        if isinstance(keywords, Mapping) and "decay" in keywords:
+            return float(keywords["decay"])
+        return None
+
     def set_decay(self, decay: float) -> None:
         """Change the averaging coefficient for subsequent updates."""
         self.avg_fn = functools.partial(_avg_fn, decay=_validate_decay(decay))

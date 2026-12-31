@@ -11,6 +11,17 @@ from ...entry_utils.qema import qEMA
 from ...qlogger import qLogger
 
 
+@contextmanager
+def preserve_module_modes(model: nn.Module) -> Iterator[None]:
+    """Restore each submodule's training flag after evaluation, even on error."""
+    modes = [(module, module.training) for module in model.modules()]
+    try:
+        yield
+    finally:
+        for module, training in modes:
+            module.training = training
+
+
 def _unsupported(reason: str) -> ValueError:
     return ValueError(f"Cannot evaluate EMA in place: {reason}. Use auto_offload=False.")
 

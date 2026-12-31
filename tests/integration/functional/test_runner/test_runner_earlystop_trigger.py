@@ -689,6 +689,75 @@ class TestEarlyStopTrigger:
                 best_model_tracker=BestModelTracker(target="val_metric", mode="min", min_delta=0.0),
             )
 
+        # Nested malformed tracker values (null/negative/bool counters or coordinates, non-numeric metric/extremum)
+        # fail fast in preflight before mutating model weights, while extremum=None remains valid.
+        from qqtools.plugins.qpipeline.runner.runner_utils.earlystop import EarlyStopper
+
+        for label, mutate, match in (
+            (
+                "null_counter",
+                lambda p: p["earlystop_state_dict"]["counters"].__setitem__("val_metric", None),
+                "counters",
+            ),
+            ("neg_counter", lambda p: p["earlystop_state_dict"]["counters"].__setitem__("val_metric", -1), "counters"),
+            (
+                "bool_counter",
+                lambda p: p["earlystop_state_dict"]["counters"].__setitem__("val_metric", True),
+                "counters",
+            ),
+            (
+                "str_extremum",
+                lambda p: p["earlystop_state_dict"]["extremums"].__setitem__("val_metric", "bad"),
+                "extremums",
+            ),
+            ("neg_best_step", lambda p: p["best_model_state_dict"].__setitem__("best_step", -1), "best_step"),
+            ("str_best_metric", lambda p: p["best_model_state_dict"].__setitem__("best_metric", "bad"), "best_metric"),
+        ):
+            bad_nested = torch.load(regular_ckps[0], map_location="cpu", weights_only=True)
+            mutate(bad_nested)
+            bad_nested_file = root / f"nested_{label}.pt"
+            torch.save(bad_nested, bad_nested_file)
+            guarded_model = SimpleModel(input_dim=10)
+            weights_before = {k: v.clone() for k, v in guarded_model.state_dict().items()}
+            with pytest.raises(ValueError, match=match):
+                nt_mgr.load(
+                    str(bad_nested_file),
+                    torch.device("cpu"),
+                    guarded_model,
+                    StageAwareSequenceTask(val_metric_seq),
+                    optimizer=optim.Adam(guarded_model.parameters(), lr=0.001),
+                    state=RunningState(),
+                    early_stopper=EarlyStopper(
+                        patiences={"val_metric": 2}, mode={"val_metric": "min"}, min_delta={"val_metric": 0.0}
+                    ),
+                    best_model_tracker=BestModelTracker(target="val_metric", mode="min", min_delta=0.0),
+                )
+            for k, v in guarded_model.state_dict().items():
+                torch.testing.assert_close(v, weights_before[k], rtol=0, atol=0)
+
+        # Legitimate initial extremum=None with counter=0 resumes cleanly.
+        init_es_payload = torch.load(regular_ckps[0], map_location="cpu", weights_only=True)
+        init_es_payload["earlystop_state_dict"]["counters"]["val_metric"] = 0
+        init_es_payload["earlystop_state_dict"]["extremums"]["val_metric"] = None
+        init_es_file = root / "init_extremum_none.pt"
+        torch.save(init_es_payload, init_es_file)
+        init_es_stopper = EarlyStopper(
+            patiences={"val_metric": 2}, mode={"val_metric": "min"}, min_delta={"val_metric": 0.0}
+        )
+        init_es_model = SimpleModel(input_dim=10)
+        nt_mgr.load(
+            str(init_es_file),
+            torch.device("cpu"),
+            init_es_model,
+            StageAwareSequenceTask(val_metric_seq),
+            optimizer=optim.Adam(init_es_model.parameters(), lr=0.001),
+            state=RunningState(),
+            early_stopper=init_es_stopper,
+            best_model_tracker=BestModelTracker(target="val_metric", mode="min", min_delta=0.0),
+        )
+        assert init_es_stopper.counters == {"val_metric": 0}
+        assert init_es_stopper.extremums == {"val_metric": None}
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

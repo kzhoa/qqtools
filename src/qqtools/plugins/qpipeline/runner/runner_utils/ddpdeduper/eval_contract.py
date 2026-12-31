@@ -8,6 +8,8 @@ import torch.distributed as dist
 
 import qqtools as qt
 
+from ..avgbank import reduce_weighted_averages
+
 
 def _all_gather_object(value: Any) -> list[Any]:
     if not dist.is_available() or not dist.is_initialized():
@@ -47,28 +49,9 @@ class EvalDedupRuntime:
         if not distributed or not qt.qdist.is_dist_available_and_initialized():
             return avg_bank.gather_average(False)
 
-        local_stats = {
-            key: {
-                "sum": float(meter.sum),
-                "count": float(meter.count),
-            }
-            for key, meter in avg_bank.avgMeters.items()
-        }
-        gathered_keys = _all_gather_object(sorted(local_stats.keys()))
+        gathered_keys = _all_gather_object(sorted(avg_bank.avgMeters.keys()))
         global_keys = sorted({key for keys in gathered_keys for key in keys})
-
-        result: dict[str, Any] = {}
-        for key in global_keys:
-            local_entry = local_stats.get(key, {"sum": 0.0, "count": 0.0})
-            local_tensor = torch.tensor(
-                [local_entry["sum"], local_entry["count"]],
-                dtype=torch.float64,
-                device=device,
-            )
-            dist.all_reduce(local_tensor, op=dist.ReduceOp.SUM)
-            global_sum, global_count = local_tensor.tolist()
-            result[key] = (global_sum / global_count) if global_count > 0 else 0.0
-        return result
+        return reduce_weighted_averages(avg_bank.avgMeters, global_keys, device)
 
     def gather_tensor_bank(
         self,

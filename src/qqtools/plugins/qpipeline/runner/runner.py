@@ -29,7 +29,7 @@ from ..qlogger import ConsoleLogger, qLogger
 from ..task.qtask import TASK_LIFECYCLE_HOOKS, qTaskBase
 from ..types import Stage
 from .agent import NaNDetectedError, RunningAgent
-from .contracts import EventListenerBindings, ObserverBindings, dispatch_protected_boundary
+from .contracts import EventListenerBindings, ObserverBindings, dispatch_protected_boundary, normalize_comparable
 from .hooks import RunnerHooks
 from .observation_plugins import (
     ObservationContext,
@@ -764,6 +764,7 @@ def train_runner(
             )
         )
         runner_controls = {
+            "clip_grad": None if config.clip_grad is None else normalize_comparable(float(config.clip_grad)),
             "print_freq": config.print_freq,
             "ddp_eval_dedup": config.ddp_eval_dedup,
             "task_cache": (

@@ -4,9 +4,7 @@ from collections import OrderedDict
 from copy import deepcopy
 from typing import Any, Dict, Mapping, Optional, Tuple
 
-import torch.distributed as dist
-
-from ..contracts import EarlyStopDecision, TaskValidationContext, normalize_comparable
+from ..contracts import EarlyStopDecision, TaskValidationContext, dispatch_protected_boundary
 
 
 class EarlyStopper:
@@ -243,10 +241,9 @@ class EarlyStopController:
         self.logger = logger
 
     def decide(self, context: TaskValidationContext, *, distributed: bool) -> EarlyStopDecision:
-        local_error: Optional[BaseException] = None
-        local_decision = EarlyStopDecision()
-        current_metric: Any = None
-        try:
+        def _run_local() -> tuple[Any, EarlyStopDecision, Any]:
+            local_decision = EarlyStopDecision()
+            current_metric: Any = None
             if self.early_stopper is not None:
                 current_metric = context.evaluation.target_value(self.target)
                 if current_metric is None:
@@ -267,47 +264,20 @@ class EarlyStopController:
                             source="early_stop",
                             message=stop_msg,
                         )
-        except BaseException as error:
-            local_error = error
-
-        if not distributed:
-            if local_error is not None:
-                raise local_error
-            return local_decision
-
-        rank = dist.get_rank()
-        state_snapshot = (
-            None
-            if self.early_stopper is None
-            else (
-                tuple(sorted(self.early_stopper.counters.items())),
-                tuple(sorted(self.early_stopper.extremums.items())),
+            state_snapshot = (
+                None
+                if self.early_stopper is None
+                else (
+                    tuple(sorted(self.early_stopper.counters.items())),
+                    tuple(sorted(self.early_stopper.extremums.items())),
+                )
             )
+            return current_metric, local_decision, state_snapshot
+
+        _, decision, _ = dispatch_protected_boundary(
+            _run_local,
+            distributed=distributed,
+            requires_settlement=True,
+            boundary_name="early-stop control",
         )
-        local_wire = {
-            "rank": rank,
-            "error_type": type(local_error).__name__ if local_error is not None else None,
-            "error_message": str(local_error) if local_error is not None else None,
-            "metric": None if local_error is not None else normalize_comparable(current_metric),
-            "decision": local_decision,
-            "state": None if local_error is not None else normalize_comparable(state_snapshot),
-        }
-        gathered = [None for _ in range(dist.get_world_size())]
-        dist.all_gather_object(gathered, local_wire)
-        errors = [item for item in gathered if item["error_type"] is not None]
-        if errors:
-            first = min(errors, key=lambda item: item["rank"])
-            message = (
-                f"early-stop control failed on rank {first['rank']}: {first['error_type']}: {first['error_message']}"
-            )
-            if local_error is not None:
-                raise RuntimeError(message) from local_error
-            raise RuntimeError(message)
-        first_control = (gathered[0]["metric"], gathered[0]["decision"], gathered[0]["state"])
-        if any((item["metric"], item["decision"], item["state"]) != first_control for item in gathered[1:]):
-            details = "; ".join(
-                f"rank {item['rank']}: metric={item['metric']!r}, decision={item['decision']!r}, state={item['state']!r}"
-                for item in gathered
-            )
-            raise RuntimeError(f"early-stop control diverged across ranks: {details}")
-        return local_decision
+        return decision

@@ -20,6 +20,7 @@ from .runner_utils.ddpdeduper import (
     resolve_loader_is_graph,
     unwrap_eval_batch,
 )
+from .runner_utils.ema_context import preserve_module_modes
 from .runner_utils.evaluation import (
     EvaluationResult,
     LoaderEvaluation,
@@ -125,14 +126,13 @@ def evaluate_runner(
 
     dataloader = _prepare_eval_loader(dataloader, args)
     total_batches = _try_len(dataloader) if forward_accepts_ctx else None
-    runtime = _get_runtime(dataloader)
+    runtime = _get_runtime(dataloader) or EvalDedupRuntime(enabled=False)
     device = _getattr_or_default(args, "device", lambda: torch.device("cuda" if torch.cuda.is_available() else "cpu"))
     rank = _getattr_or_default(args, "rank", 0)
     distributed = _getattr_or_default(args, "distributed", False)
     logger = _build_logger(rank, logger)
 
     model.to(device)
-    was_training = model.training
 
     eval_avg_bank = AvgBank()
     has_batch_cache = task.has_implemented("batch_cache")
@@ -141,7 +141,7 @@ def evaluate_runner(
     eval_tensor_bank = TensorBank(logger=logger) if use_tensor_bank_for_eval else None
     eval_output_bank = TensorBank(logger=logger) if return_outputs else None
 
-    try:
+    with preserve_module_modes(model):
         model.eval()
         with torch.no_grad():
             for batch_idx, raw_batch in enumerate(dataloader):
@@ -169,15 +169,9 @@ def evaluate_runner(
                 if logger and (batch_idx + 1) % max(_getattr_or_default(args, "print_freq", 10), 1) == 0:
                     logger.info(f"Evaluation progress ({stage.value}): {batch_idx + 1} batches processed")
 
-        if runtime is not None:
-            avg_metrics = runtime.gather_avg_bank(eval_avg_bank, distributed, device)
-        else:
-            avg_metrics = eval_avg_bank.gather_average(distributed, device)
+        avg_metrics = runtime.gather_avg_bank(eval_avg_bank, distributed, device)
         if use_tensor_bank_for_eval and eval_tensor_bank:
-            if runtime is not None:
-                gathered_cache = runtime.gather_tensor_bank(eval_tensor_bank, distributed, device)
-            else:
-                gathered_cache = eval_tensor_bank.gather(distributed, device)
+            gathered_cache = runtime.gather_tensor_bank(eval_tensor_bank, distributed, device)
             task_epoch_metrics = task.epoch_metric(gathered_cache)
             if task_epoch_metrics:
                 avg_metrics.update(task_epoch_metrics)
@@ -197,8 +191,6 @@ def evaluate_runner(
         loader = LoaderEvaluation(name=None, metrics=avg_metrics, outputs=outputs)
         stage_result = StageEvaluation(stage=stage, loaders=(loader,), score=score)
         return EvaluationResult(models=(ModelEvaluation(variant="standard", stages=(stage_result,)),))
-    finally:
-        model.train(was_training)
 
 
 def infer_runner(
@@ -237,8 +229,7 @@ def infer_runner(
     tqdm_total = float("inf") if (forward_accepts_ctx and total_batches is None) else total_batches
     progress_iter = tqdm(dataloader, desc="Inference", dynamic_ncols=True, total=tqdm_total) if use_tqdm else dataloader
 
-    was_training = model.training
-    try:
+    with preserve_module_modes(model):
         model.eval()
         try:
             with torch.no_grad():
@@ -272,5 +263,3 @@ def infer_runner(
             device=device,
             runtime=runtime,
         )
-    finally:
-        model.train(was_training)

@@ -480,13 +480,18 @@ def get_lambda_lr(scheduler_params: dict, optimizer: Optimizer) -> LambdaLR:
     warnings.warn(message, FutureWarning, stacklevel=2)  # QQTOOLS-COMPAT-0043
     if lr_lambda is missing:
         raise KeyError("lr_lambda")
+    raw_expr: str | None = None
     if is_str:
+        raw_expr = lr_lambda
         try:
             lr_lambda = eval(lr_lambda)
         except Exception as e:
             raise ValueError(f"Failed to evaluate lr_lambda string '{lr_lambda}': {e}")
 
-    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
+    if raw_expr is not None:
+        scheduler._qqtools_lr_lambda_expr = raw_expr
+    return scheduler
 
 
 def get_expr_lr(scheduler_params: dict, optimizer: Optimizer) -> qSafeExprLR:

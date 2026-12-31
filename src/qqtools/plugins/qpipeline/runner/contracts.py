@@ -174,38 +174,6 @@ class BoundaryDispatchError(RuntimeError):
     """A rank-consistent failure from a collective-free runner boundary."""
 
 
-def _settle_error(
-    *,
-    local_error: Optional[BaseException],
-    distributed: bool,
-    error_type: type[RuntimeError],
-    boundary_name: str,
-) -> None:
-    if not distributed:
-        if local_error is not None:
-            raise local_error
-        return
-
-    rank = dist.get_rank()
-    local_wire = None
-    if local_error is not None:
-        local_wire = {
-            "rank": rank,
-            "error_type": type(local_error).__name__,
-            "error_message": str(local_error),
-        }
-    gathered = [None for _ in range(dist.get_world_size())]
-    dist.all_gather_object(gathered, local_wire)
-    errors = [item for item in gathered if item is not None]
-    if not errors:
-        return
-    first = min(errors, key=lambda item: item["rank"])
-    message = f"{boundary_name} failed on rank {first['rank']}: {first['error_type']}: {first['error_message']}"
-    if local_error is not None:
-        raise error_type(message) from local_error
-    raise error_type(message)
-
-
 def dispatch_protected_boundary(
     operation: Callable[[], _T],
     *,
@@ -423,14 +391,9 @@ class ObserverBindings:
         *,
         distributed: bool,
     ) -> None:
-        local_error: Optional[BaseException] = None
-        try:
-            self.dispatch("early_stop", fact)
-        except BaseException as error:
-            local_error = error
-        _settle_error(
-            local_error=local_error,
+        dispatch_protected_boundary(
+            lambda: self.dispatch("early_stop", fact),
             distributed=distributed,
-            error_type=BoundaryDispatchError,
+            requires_settlement=True,
             boundary_name="terminal observer dispatch",
         )

@@ -351,6 +351,19 @@ class CheckpointManager:
                     raise ValueError(
                         f"Checkpoint 'best_model_state_dict' is missing required key(s): {missing_best_keys!r}."
                     )
+                saved_best_metric = saved_best["best_metric"]
+                if saved_best_metric is not None and (
+                    isinstance(saved_best_metric, bool) or not isinstance(saved_best_metric, (int, float))
+                ):
+                    raise ValueError(
+                        f"Checkpoint 'best_model_state_dict.best_metric' must be numeric or None, got {saved_best_metric!r}."
+                    )
+                for coord_key in ("best_epoch", "best_step"):
+                    coord_val = saved_best[coord_key]
+                    if isinstance(coord_val, bool) or not isinstance(coord_val, int) or coord_val < 0:
+                        raise ValueError(
+                            f"Checkpoint 'best_model_state_dict.{coord_key}' must be a non-negative integer, got {coord_val!r}."
+                        )
                 saved_policy = (saved_best["target"], saved_best["mode"], saved_best["min_delta"])
                 current_policy = (best_model_tracker.target, best_model_tracker.mode, best_model_tracker.min_delta)
                 if not all(_exact_value_equal(a, b) for a, b in zip(saved_policy, current_policy)):
@@ -361,7 +374,6 @@ class CheckpointManager:
                     )
                 saved_state = checkpoint.get("state")
                 if isinstance(saved_state, Mapping):
-                    saved_best_metric = saved_best["best_metric"]
                     expected_state_best = {
                         "best_monitored_metric": saved_best_metric,
                         "best_epoch": saved_best["best_epoch"],
@@ -395,6 +407,21 @@ class CheckpointManager:
                         f"configured={sorted(expected_targets)!r}. "
                         "Use runner.resume_mode='fork' to change early-stop target."
                     )
+                for target_key in sorted(expected_targets):
+                    counter_val = saved_counters[target_key]
+                    if isinstance(counter_val, bool) or not isinstance(counter_val, int) or counter_val < 0:
+                        raise ValueError(
+                            f"Checkpoint 'earlystop_state_dict.counters[{target_key!r}]' must be a non-negative integer, "
+                            f"got {counter_val!r}."
+                        )
+                    extremum_val = saved_extremums[target_key]
+                    if extremum_val is not None and (
+                        isinstance(extremum_val, bool) or not isinstance(extremum_val, (int, float))
+                    ):
+                        raise ValueError(
+                            f"Checkpoint 'earlystop_state_dict.extremums[{target_key!r}]' must be numeric or None, "
+                            f"got {extremum_val!r}."
+                        )
 
     def restore_training_state(
         self,

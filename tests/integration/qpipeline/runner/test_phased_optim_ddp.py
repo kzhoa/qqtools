@@ -78,7 +78,7 @@ def _run(root, args, model, task, **options):
 
 
 _SAVE_COLLECTIVES = ["all_gather_object", "broadcast_object_list", "all_gather_object"]
-_FOUR_STEP_SUFFIX = ["all_reduce"] * 6 + ["all_gather_object"] + _SAVE_COLLECTIVES
+_FOUR_STEP_SUFFIX = ["all_reduce"] * 2 + ["all_gather_object"] + _SAVE_COLLECTIVES
 _FOUR_STEP_TRACE = _SAVE_COLLECTIVES + _FOUR_STEP_SUFFIX
 
 
@@ -87,7 +87,7 @@ def _assert_startup_descriptor(descriptor, *, expected_mode: str) -> None:
     assert descriptor[-2] is None
     runner_controls = descriptor[-1]
     assert isinstance(runner_controls, dict)
-    assert set(runner_controls) == {"print_freq", "ddp_eval_dedup", "task_cache", "best", "early_stop"}
+    assert set(runner_controls) == {"clip_grad", "print_freq", "ddp_eval_dedup", "task_cache", "best", "early_stop"}
 
 
 def _check_failures(rank, root, model):
@@ -99,8 +99,11 @@ def _check_failures(rank, root, model):
         "phase_suffix",
         "profiler",
         "print_freq",
+        "clip_grad",
         "ddp_eval_dedup",
         "ema_offload",
+        "ema_decay",
+        "lambda_expr",
         "standard_length",
         "task_cache",
         "best_policy",
@@ -127,6 +130,8 @@ def _check_failures(rank, root, model):
             "runner_suffix",
             "standard_length",
             "ema_offload",
+            "ema_decay",
+            "lambda_expr",
             "standard_progress",
             "standard_one_missing",
             "standard_missing",
@@ -152,6 +157,14 @@ def _check_failures(rank, root, model):
             options["use_profiler"] = True
         if case == "ema_offload":
             options.update(ema_model=qEMA(unwrap_logical_model(model)), auto_offload=bool(rank))
+        if case == "ema_decay":
+            options.update(ema_model=qEMA(unwrap_logical_model(model), decay=0.9 if rank else 0.5))
+        if case == "clip_grad":
+            options["clip_grad"] = 10.0 if rank else 0.01
+        if case == "lambda_expr":
+            args.optim.scheduler = "lambda"
+            args.optim.scheduler_params = qt.qDict({"lr_lambda": "lambda s: 0.5 ** s" if rank else "lambda s: 1.0"})
+            match = "standard_scheduler"
         if case == "print_freq" and rank:
             options["print_freq"] = 2
         if case == "ddp_eval_dedup" and rank:
@@ -292,7 +305,13 @@ def _trajectory(rank, root, phased, restore=None, phases=None):
     original_gather = dist.all_gather_object
 
     def gather(output, value, *a, **kw):
-        if isinstance(value, tuple) and len(value) == 2 and isinstance(value[0], tuple) and len(value[0]) == 11:
+        if (
+            isinstance(value, tuple)
+            and len(value) == 2
+            and isinstance(value[0], tuple)
+            and len(value[0]) == 11
+            and isinstance(value[1], dict)
+        ):
             assert "best_metric" in value[1]
             descriptors.append(value[0])
         elif isinstance(value, tuple) and value and value[0] in ("phased", "standard"):
@@ -478,7 +497,7 @@ def _curve_and_expr_worker(rank, directory):
         for token in ("fail_expr", "3", str(2 / 3)):
             assert token in message, message
         # Verify zero extra collectives (same per-epoch pattern as standard mode) up to step 3 failure.
-        assert fail_calls == (["all_reduce"] * 6 + ["all_gather_object"]) * 2, (
+        assert fail_calls == (["all_reduce"] * 2 + ["all_gather_object"]) * 2, (
             len(fail_calls),
             fail_calls,
         )
