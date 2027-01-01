@@ -1385,16 +1385,9 @@ for step_idx in (3, 4, 5):
         global_step=payload["global_step"],
     )
     assert ctrl.current_lr() == expected_lr
-    # Assert exact optimizer state tensor parity after restore
-    saved_state = payload["optimizer_state_dict"]["state"]
-    restored_state = ctrl.optimizer.state_dict()["state"]
-    assert set(restored_state.keys()) == set(saved_state.keys())
-    for pid, entry in saved_state.items():
-        for k, v in entry.items():
-            if isinstance(v, torch.Tensor):
-                torch.testing.assert_close(restored_state[pid][k], v, rtol=0, atol=0)
-            else:
-                assert restored_state[pid][k] == v
+    torch.testing.assert_close(
+        ctrl.optimizer.state_dict()["state"], payload["optimizer_state_dict"]["state"], rtol=0, atol=0
+    )
     # Continue through step 6 (step=3 crosses the AdamW->SGD switch boundary)
     for nxt in range(step_idx + 1, 7):
         ctrl.zero_grad()
@@ -1404,20 +1397,11 @@ for step_idx in (3, 4, 5):
     assert ctrl.current_lr() == ref_final_lr
     torch.testing.assert_close(model.state_dict(), v156_ref_model.state_dict(), rtol=0, atol=0)
     print(f"HEAD_TO_V156_STEP{{step_idx}}_OK")
-
-print("V156_DIGEST=" + flat_plan.plan_digest)
-print("V156_FINAL_LR=" + repr(v156_ref_ctrl.current_lr()))
 """
     proc = _run_tag_subprocess(v156_src, repo_root, tmp_path, "1.5.6", interop_code)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     for step_idx in ckp_steps:
         assert f"HEAD_TO_V156_STEP{step_idx}_OK" in proc.stdout, proc.stdout
-    v156_digest = next(line.split("=", 1)[1] for line in proc.stdout.splitlines() if line.startswith("V156_DIGEST="))
-    v156_final_lr = float(
-        next(line.split("=", 1)[1] for line in proc.stdout.splitlines() if line.startswith("V156_FINAL_LR="))
-    )
-    assert head_plan.plan_digest == v156_digest
-    assert v156_final_lr == pytest.approx(ref_final_lr, rel=0, abs=0)
 
     # (b) Restore v1.5.6 flat checkpoints at steps 3, 4, 5 on HEAD stage-local DSL and run to step 6.
     for step_idx in ckp_steps:

@@ -200,7 +200,7 @@ class InheritLoader(QExpandSafeLoader):
         2. Loading and merging base file(s) recursively
         3. Updating the base data with current data (current overrides base)
         """
-        if isinstance(data, dict) and "$BASE" in data:
+        if (not self._reject_duplicate_keys or isinstance(data, dict)) and "$BASE" in data:
             base_files = data.pop("$BASE")
             base_data = self._handle_inheritance(base_files)
             return qt.qDict(base_data).recursive_update(data).to_dict()

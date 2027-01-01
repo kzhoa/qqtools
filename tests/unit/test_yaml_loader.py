@@ -278,6 +278,15 @@ def test_load_yaml_strict_rejects_non_mapping_root(tmp_path, content):
         load_yaml(path, reject_duplicate_keys=True)
 
 
+@pytest.mark.parametrize("content", ["", "null\n", "42\n", "false\n"])
+def test_load_yaml_default_preserves_type_error_on_non_iterable_root(tmp_path, content):
+    path = tmp_path / "non_iterable_default.yaml"
+    path.write_text(content, encoding="utf-8")
+
+    with pytest.raises(TypeError):
+        load_yaml(path)
+
+
 def test_load_yaml_allows_shared_acyclic_aliases_when_strict(tmp_path):
     path = tmp_path / "shared_alias.yaml"
     path.write_text("a: &a {lr: 1}\nb: *a\n", encoding="utf-8")
