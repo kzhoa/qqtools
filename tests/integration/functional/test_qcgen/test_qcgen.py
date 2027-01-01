@@ -743,10 +743,9 @@ def test_prompt_lr_scheduler_params_defaults_non_plateau_step_on():
     prompt_values = [
         "yes",
         "step",
-        "",
-        "",
-        "",
-        "no",
+        "",  # step_size
+        "",  # gamma
+        "no",  # warmup
     ]
 
     with (
@@ -771,7 +770,10 @@ def test_prompt_lr_scheduler_params_plateau_forces_valid_end():
         "",  # factor
         "",  # patience
         "",  # threshold
+        "",  # threshold_mode
+        "",  # cooldown
         "",  # min_lr
+        "",  # eps
         "",  # target
         "no",  # warmup
     ]
@@ -784,6 +786,9 @@ def test_prompt_lr_scheduler_params_plateau_forces_valid_end():
 
     assert result["scheduler"] == "plateau"
     assert result["scheduler_params"]["mode"] == "min"
+    assert result["scheduler_params"]["threshold_mode"] == "rel"
+    assert result["scheduler_params"]["cooldown"] == 0
+    assert result["scheduler_params"]["eps"] == 1.0e-8
     assert result["scheduler_params"]["target"] == "val_metric"
     assert result["scheduler_params"]["step_on"] == "valid_end"
 
@@ -812,10 +817,9 @@ def test_lr_scheduler_pt_retries_unknown_scheduler():
         "yes",
         "unknown_sched",
         "step",
-        "",
-        "",
-        "",
-        "no",
+        "",  # step_size
+        "",  # gamma
+        "no",  # warmup
     ]
     with (
         mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt", side_effect=prompt_values),
@@ -828,7 +832,7 @@ def test_lr_scheduler_pt_retries_unknown_scheduler():
     assert "'unknown_sched' is not supported" in printed
 
 
-def test_lr_scheduler_pt_supports_expr():
+def test_lr_scheduler_pt_supports_expr_and_declarative_curves():
     from qqtools.plugins.qConfigGen.pts.lrSchedulerPt import (
         LR_SCHEDULER_DEFAULTS,
         LR_SCHEDULER_PARAMS,
@@ -838,15 +842,20 @@ def test_lr_scheduler_pt_supports_expr():
     )
 
     assert LR_SCHEDULER_PARAMS["expr"] == ["expr", "T_max"]
-    assert LR_SCHEDULER_DEFAULTS["expr"] == {"expr": "1 / sqrt(1 + 9 * u)", "T_max": 100}
+    assert LR_SCHEDULER_DEFAULTS["expr"] == {"expr": "1 / sqrt(1 + 9 * u)"}
+    assert "T_max" not in LR_SCHEDULER_DEFAULTS["cosine"]
     assert "Safe AST" in SCHEDULER_DESCRIPTIONS["expr"]
+    for curve in ("constant", "linear", "one_minus_sqrt"):
+        assert curve in LR_SCHEDULER_PARAMS
+        assert curve in LR_SCHEDULER_DEFAULTS
+        assert curve in SCHEDULER_DESCRIPTIONS
     assert parse_scheduler_input("1 - sqrt(u)", "1 / sqrt(1 + 9 * u)") == "1 - sqrt(u)"
 
-    # Default values (step_on is prompted first)
+    # Default values: T_max is omitted (defaults to remaining budget R), step_on is fixed to optimizer_step
     with (
         mock.patch(
             "qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt",
-            side_effect=["yes", "expr", "", "", "", "no"],
+            side_effect=["yes", "expr", "", "", "no"],
         ),
         mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.print_formatted_text"),
     ):
@@ -856,16 +865,70 @@ def test_lr_scheduler_pt_supports_expr():
         "scheduler": "expr",
         "scheduler_params": {
             "expr": "1 / sqrt(1 + 9 * u)",
-            "T_max": 100,
             "step_on": "optimizer_step",
         },
     }
 
-    # Custom expression and T_max with valid_end (step_on prompted before expr and T_max)
+    # Cosine omits T_max when blank
     with (
         mock.patch(
             "qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt",
-            side_effect=["yes", "expr", "valid_end", "1 - sqrt(u)", "25", "no"],
+            side_effect=["yes", "cosine", "", "", "no"],
+        ),
+        mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.print_formatted_text"),
+    ):
+        cos_res = prompt_lr_scheduler_params()
+
+    assert cos_res == {
+        "scheduler": "cosine",
+        "scheduler_params": {
+            "step_on": "optimizer_step",
+            "eta_min": 0.0,
+        },
+    }
+
+    # Constant, linear (end_factor skips eta_min), and one_minus_sqrt
+    with (
+        mock.patch(
+            "qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt",
+            side_effect=["yes", "constant", "no"],
+        ),
+        mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.print_formatted_text"),
+    ):
+        assert prompt_lr_scheduler_params() == {
+            "scheduler": "constant",
+            "scheduler_params": {"step_on": "optimizer_step"},
+        }
+
+    with (
+        mock.patch(
+            "qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt",
+            side_effect=["yes", "linear", "0.1", "1.0", "no"],
+        ),
+        mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.print_formatted_text"),
+    ):
+        assert prompt_lr_scheduler_params() == {
+            "scheduler": "linear",
+            "scheduler_params": {"step_on": "optimizer_step", "start_factor": 0.1, "end_factor": 1.0},
+        }
+
+    with (
+        mock.patch(
+            "qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt",
+            side_effect=["yes", "one_minus_sqrt", "0.0", "no"],
+        ),
+        mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.print_formatted_text"),
+    ):
+        assert prompt_lr_scheduler_params() == {
+            "scheduler": "one_minus_sqrt",
+            "scheduler_params": {"step_on": "optimizer_step", "eta_min": 0.0},
+        }
+
+    # Custom expression and explicit T_max (no step_on prompt)
+    with (
+        mock.patch(
+            "qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt",
+            side_effect=["yes", "expr", "1 - sqrt(u)", "25", "no"],
         ),
         mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.print_formatted_text"),
     ):
@@ -876,7 +939,7 @@ def test_lr_scheduler_pt_supports_expr():
         "scheduler_params": {
             "expr": "1 - sqrt(u)",
             "T_max": 25,
-            "step_on": "valid_end",
+            "step_on": "optimizer_step",
         },
     }
 
@@ -969,43 +1032,40 @@ def test_scheduler_json_supports_safe_expr_lr():
     schema = json.loads((definitions / "scheduler.json").read_text())
     expr_branch = schema["definitions"]["expr"]
 
-    assert expr_branch["required"] == ["expr", "T_max"]
+    assert expr_branch["required"] == ["expr"]
     assert expr_branch["additionalProperties"] is False
-    assert expr_branch["description"] == "qSafeExprLR scheduler parameters"
+    assert expr_branch["description"] == "Expression LR scheduler parameters"
     assert expr_branch["properties"]["expr"]["type"] == "string"
     assert expr_branch["properties"]["expr"]["minLength"] == 1
     assert expr_branch["properties"]["expr"]["maxLength"] == 128
     assert expr_branch["properties"]["expr"]["pattern"] == r"\S"
     assert expr_branch["properties"]["expr"]["default"] == "1 / sqrt(1 + 9 * u)"
     assert expr_branch["properties"]["step_on"] == {"$ref": "#/definitions/step_on_non_plateau"}
-    assert expr_branch["properties"]["T_max"]["oneOf"][0] == {"type": "integer", "minimum": 1, "default": 100}
+    assert "if" not in expr_branch
+    assert {"type": "null"} in expr_branch["properties"]["T_max"]["oneOf"]
+    assert {"type": "integer", "minimum": 1} in expr_branch["properties"]["T_max"]["oneOf"]
 
     with (
         mock.patch(
             "qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt",
-            side_effect=["yes", "expr", "", "", "", "no"],
+            side_effect=["yes", "expr", "", "", "no"],
         ),
         mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.print_formatted_text"),
     ):
         default_payload = prompt_lr_scheduler_params()["scheduler_params"]
 
-    with (
-        mock.patch(
-            "qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt",
-            side_effect=["yes", "expr", "valid_end", "1 - sqrt(u)", "25", "no"],
-        ),
-        mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.print_formatted_text"),
-    ):
-        valid_end_payload = prompt_lr_scheduler_params()["scheduler_params"]
-
     valid_payloads = [
         default_payload,
-        valid_end_payload,
+        {"expr": "1 - sqrt(u)"},
+        {"expr": "1 - sqrt(u)", "T_max": None},
+        {"expr": "1 - sqrt(u)", "T_max": 25},
         {"expr": "1 - sqrt(u)", "T_max": "2epoch"},
         {"expr": "1 - sqrt(u)", "T_max": "0.5epoch", "step_on": "optimizer_step"},
-        {"expr": "1 - sqrt(u)", "T_max": "01epoch", "step_on": None},
     ]
     invalid_payloads = [
+        {"expr": "1 - sqrt(u)", "T_max": "01epoch", "step_on": None},
+        {"expr": "1 - sqrt(u)", "step_on": "valid_end"},
+        {"expr": "1 - sqrt(u)", "T_max": 25, "step_on": "valid_end"},
         {"expr": "1 - sqrt(u)", "T_max": "2epoch", "step_on": "valid_end"},
         {"expr": "1 - sqrt(u)", "T_max": "0.5EPOCH", "step_on": "optimizer_step"},
         {"expr": "1 - sqrt(u)", "T_max": "0epoch"},
@@ -1038,25 +1098,51 @@ def test_scheduler_and_warmup_schemas_align_with_runtime_defaults():
     sched_schema = json.loads((definitions / "scheduler.json").read_text())
     warmup_schema = json.loads((definitions / "warmup.json").read_text())
 
-    # Plateau schema default min_lr aligns with runtime 0 and factor is strictly in (0, 1)
+    # Plateau schema aligns with PlateauSpec
     plateau_branch = sched_schema["definitions"]["plateau"]
     assert plateau_branch["properties"]["min_lr"]["default"] == 0
     assert plateau_branch["properties"]["factor"]["exclusiveMinimum"] == 0
     assert plateau_branch["properties"]["factor"]["exclusiveMaximum"] == 1
+    assert plateau_branch["properties"]["patience"]["minimum"] == 0
+    assert plateau_branch["properties"]["threshold_mode"]["enum"] == ["rel", "abs"]
+    assert plateau_branch["properties"]["cooldown"]["minimum"] == 0
+    assert plateau_branch["properties"]["eps"]["minimum"] == 0
 
-    # Valid scheduler payloads: omitted gamma, explicit/null step_on, epoch-suffixes, empty plateau
+    # Declarative definitions exist and forbid step_on: valid_end
+    for name in ("constant", "linear", "one_minus_sqrt", "step", "multi_step", "cosine", "expr"):
+        branch = sched_schema["definitions"][name]
+        assert "if" not in branch
+    assert sched_schema["definitions"]["step_on_non_plateau"]["enum"] == ["optimizer_step", None]
+    assert "required" not in sched_schema["definitions"]["cosine"]
+    assert "required" not in sched_schema["definitions"]["constant"]
+    assert "required" not in sched_schema["definitions"]["linear"]
+    assert "required" not in sched_schema["definitions"]["one_minus_sqrt"]
+
+    # Valid scheduler payloads: omitted gamma, explicit/null step_on, epoch-suffixes, empty plateau/cosine/constant
     valid_scheds = [
         {},
         {"step_size": 30},
         {"step_size": "2epoch"},
         {"step_size": 30, "step_on": "optimizer_step"},
-        {"step_size": 30, "gamma": 0.5, "step_on": "valid_end"},
+        {"step_size": 30, "gamma": 0.5, "step_on": None},
         {"milestones": [10, 20]},
         {"milestones": [10, "2epoch"], "step_on": "optimizer_step"},
-        {"milestones": [10, 20], "step_on": "valid_end"},
+        {"T_max": None, "eta_min": 0.0},
         {"T_max": 100, "step_on": "optimizer_step"},
         {"T_max": "5epoch", "step_on": None},
-        {"mode": "min", "factor": 0.1, "patience": 5, "target": "val_metric", "step_on": "valid_end"},
+        {"start_factor": 0.1, "end_factor": 1.0},
+        {"start_factor": 1.0, "eta_min": 0.0},
+        {"eta_min": 0.0, "step_on": "optimizer_step"},
+        {
+            "mode": "min",
+            "factor": 0.1,
+            "patience": 0,
+            "threshold_mode": "abs",
+            "cooldown": 2,
+            "eps": 1e-8,
+            "target": "val_metric",
+            "step_on": "valid_end",
+        },
     ]
     for payload in valid_scheds:
         assert _validate_draft7_subset(payload, sched_schema) is True, payload
@@ -1067,6 +1153,7 @@ def test_scheduler_and_warmup_schemas_align_with_runtime_defaults():
         {"mode": "min", "factor": 0.0, "patience": 5},
         {"target": "val_loss"},
         {"step_size": "2epoch", "step_on": "valid_end"},
+        {"step_size": 30, "step_on": "valid_end"},
         {"T_max": "5epoch", "step_on": "valid_end"},
         {"milestones": [10, "2epoch"], "step_on": "valid_end"},
         {"step_size": 30, "step_on": "batch_end"},
@@ -1114,6 +1201,11 @@ def test_scheduler_and_warmup_schemas_align_with_runtime_defaults():
         assert sched_validator.is_valid(payload), (payload, list(sched_validator.iter_errors(payload)))
     for payload in invalid_scheds:
         assert not sched_validator.is_valid(payload), payload
+    # Draft-07 linear mutual exclusion check
+    linear_validator = jsonschema.Draft7Validator(
+        {**sched_schema["definitions"]["linear"], "definitions": sched_schema["definitions"]}
+    )
+    assert not linear_validator.is_valid({"start_factor": 1.0, "end_factor": 0.1, "eta_min": 0.0})
     for payload in valid_warmups:
         assert warmup_validator.is_valid(payload), (payload, list(warmup_validator.iter_errors(payload)))
     for payload in invalid_warmups:
@@ -1130,9 +1222,8 @@ def test_lr_scheduler_pt_validates_warmup_factor_bounds():
             side_effect=[
                 "yes",
                 "step",
-                "",
-                "",
-                "",
+                "",  # step_size
+                "",  # gamma
                 "yes",
                 "5",
                 "0",
@@ -1155,7 +1246,7 @@ def test_lr_scheduler_pt_validates_warmup_factor_bounds():
     with (
         mock.patch(
             "qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt",
-            side_effect=["yes", "step", "", "", "", "yes", "0", "0", "0.0"],
+            side_effect=["yes", "step", "", "", "yes", "0", "0", "0.0"],
         ),
         mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.print_formatted_text"),
     ):
@@ -1281,8 +1372,7 @@ def test_qconfig_schema_structural_invariants():
 
 def test_full_qconfig_schema_draft7_matrix():
     validator = _build_full_qconfig_validator()
-    if validator is None:
-        pytest.skip("jsonschema/referencing not installed in this environment")
+    assert validator is not None, "jsonschema and referencing are required for Draft-07 schema validation"
 
     base = {
         "seed": 42,
@@ -1344,6 +1434,20 @@ def test_full_qconfig_schema_draft7_matrix():
                 "phases": {"a": {"scheduler": "constant", "optimizer_params": {"nesterov": True}}},
             },
         },
+        {**base, "optim": {**base["optim"], "scheduler": "constant"}},
+        {
+            **base,
+            "optim": {
+                **base["optim"],
+                "scheduler": "linear",
+                "scheduler_params": {"start_factor": 0.1, "end_factor": 1.0},
+            },
+        },
+        {**base, "optim": {**base["optim"], "scheduler": "one_minus_sqrt", "scheduler_params": {"eta_min": 0.0}}},
+        {**base, "optim": {**base["optim"], "scheduler": "cosine"}},
+        {**base, "optim": {**base["optim"], "scheduler": "cosine", "scheduler_params": None}},
+        {**base, "optim": {**base["optim"], "scheduler": "step"}},
+        {**base, "optim": {**base["optim"], "scheduler": "step", "scheduler_params": {}}},
         {**base, "optim": {**base["optim"], "scheduler": "step", "scheduler_params": {"step_size": "2epoch"}}},
         {
             **base,
@@ -1354,7 +1458,24 @@ def test_full_qconfig_schema_draft7_matrix():
             "optim": {
                 **base["optim"],
                 "scheduler": "multi_step",
-                "scheduler_params": {"milestones": [10, "01epoch", " 2epoch "]},
+                "scheduler_params": {"milestones": [10, "1epoch", "2.5epoch"]},
+            },
+        },
+        {**base, "optim": {**base["optim"], "optimizer": "rmsprop", "phases": {"hold": {"scheduler": "constant"}}}},
+        {**base, "optim": {**base["optim"], "optimizer": "rmsprop", "scheduler": "warmup(10) -> cosine(10)"}},
+        {
+            **base,
+            "optim": {
+                **base["optim"],
+                "phases": {
+                    "s1": {"scheduler": "step", "scheduler_params": {"step_size": 10, "gamma": 0.5}},
+                    "s2": {"scheduler": "multi_step", "scheduler_params": {"milestones": [10, "1epoch"], "gamma": 0.2}},
+                    "s3": {
+                        "scheduler": "constant",
+                        "optimizer": "rmsprop",
+                        "optimizer_params": {"lr": 1e-3, "alpha": 0.99, "centered": True},
+                    },
+                },
             },
         },
         {**base, "optim": {**base["optim"], "scheduler": "plateau"}},
@@ -1439,8 +1560,6 @@ def test_full_qconfig_schema_draft7_matrix():
         {**base, "optim": {**base["optim"], "use_warmup": True}},
         {**base, "optim": {**base["optim"], "loss": "msse"}},
         {**base, "optim": {**base["optim"], "loss": {"loss1": "msse"}}},
-        {**base, "optim": {**base["optim"], "scheduler": "step"}},
-        {**base, "optim": {**base["optim"], "scheduler": "step", "scheduler_params": {}}},
         {**base, "optim": {**base["optim"], "scheduler": "multi_step", "scheduler_params": None}},
         {**base, "optim": {**base["optim"], "scheduler": "expr", "scheduler_params": {"T_max": 100}}},
         {**base, "optim": {**base["optim"], "scheduler": "plateau", "scheduler_params": {"step_size": 10}}},
@@ -1455,8 +1574,42 @@ def test_full_qconfig_schema_draft7_matrix():
             **base,
             "optim": {**base["optim"], "optimizer": "rmsprop", "optimizer_params": {"lr": 1e-3, "nesterov": True}},
         },
-        {**base, "optim": {**base["optim"], "optimizer": "rmsprop", "phases": {"hold": {"scheduler": "constant"}}}},
-        {**base, "optim": {**base["optim"], "optimizer": "rmsprop", "scheduler": "warmup(10) -> cosine(10)"}},
+        {
+            **base,
+            "optim": {**base["optim"], "scheduler": "cosine", "scheduler_params": {"step_on": "valid_end"}},
+        },
+        {
+            **base,
+            "optim": {
+                **base["optim"],
+                "scheduler": "step",
+                "scheduler_params": {"step_size": 10, "step_on": "valid_end"},
+            },
+        },
+        {
+            **base,
+            "optim": {**base["optim"], "scheduler": "linear", "scheduler_params": {"end_factor": 0.1, "eta_min": 0.0}},
+        },
+        {
+            **base,
+            "optim": {**base["optim"], "phases": {"s1": {"scheduler": "multi_step", "scheduler_params": {}}}},
+        },
+        {
+            **base,
+            "optim": {
+                **base["optim"],
+                "phases": {"s1": {"scheduler": "step", "scheduler_params": {"step_size": 10, "gamma": 0}}},
+            },
+        },
+        {
+            **base,
+            "optim": {
+                **base["optim"],
+                "phases": {
+                    "s1": {"scheduler": "constant", "optimizer": "rmsprop", "optimizer_params": {"betas": [0.9, 0.999]}}
+                },
+            },
+        },
         {**base, "optim": {**base["optim"], "phases": {"hold": {"scheduler": "constant", "ema_decay": 0.99}}}},
         {
             **base,
@@ -1654,7 +1807,7 @@ def test_prompt_optimizer_validates_betas_and_sgd_nesterov_rules():
     }
 
 
-def test_prompt_lr_scheduler_multistep_ints_epoch_suffix_and_phased_rmsprop_guard():
+def test_prompt_lr_scheduler_multistep_ints_epoch_suffix_and_phased_rmsprop_allowed():
     from qqtools.plugins.qConfigGen.pts.lrSchedulerPt import prompt_lr_scheduler_params
     from qqtools.plugins.qConfigGen.templates import TEMPLATE_OPTIM_PHASES
 
@@ -1665,7 +1818,6 @@ def test_prompt_lr_scheduler_multistep_ints_epoch_suffix_and_phased_rmsprop_guar
             side_effect=[
                 "standard",
                 "multi_step",
-                "optimizer_step",
                 "30, 2epoch, 90",
                 "0.2",
                 "yes",
@@ -1692,16 +1844,14 @@ def test_prompt_lr_scheduler_multistep_ints_epoch_suffix_and_phased_rmsprop_guar
     }
     assert type(ms["scheduler_params"]["milestones"][0]) is int
 
-    # Phased mode rejects rmsprop, succeeds for adamw
+    # Phased mode now supports rmsprop as well as adamw
     templates_rmsprop: list[str] = []
     with (
-        mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt", side_effect=["phased", "none"]),
-        mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.print_formatted_text") as mock_print,
+        mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt", side_effect=["phased"]),
+        mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.print_formatted_text"),
     ):
         assert prompt_lr_scheduler_params(optimizer="rmsprop", templates_out=templates_rmsprop) == {}
-    assert templates_rmsprop == []
-    printed = " ".join(" ".join(str(a) for a in call.args) for call in mock_print.call_args_list)
-    assert "rmsprop" in printed
+    assert templates_rmsprop == [TEMPLATE_OPTIM_PHASES]
 
     templates_adamw: list[str] = []
     with (
@@ -1896,12 +2046,12 @@ def test_prompt_lr_scheduler_expr_rejects_bare_numeric_and_roundtrips_with_load_
     import qqtools as qt
     from qqtools.plugins.qConfigGen.main import dump_yaml_with_gaps
     from qqtools.plugins.qConfigGen.pts.lrSchedulerPt import prompt_lr_scheduler_params
-    from qqtools.plugins.qpipeline.entry_utils.scheduler import prepare_scheduler, qSafeExprLR
+    from qqtools.plugins.qpipeline.entry_utils.scheduler import prepare_scheduler
 
     with (
         mock.patch(
             "qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt",
-            side_effect=["standard", "expr", "optimizer_step", "1e-3", "none", "(1e-3)", "20", "no"],
+            side_effect=["standard", "expr", "1e-3", "none", "(1e-3)", "20", "no"],
         ),
         mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.print_formatted_text") as mock_print,
     ):
@@ -1920,8 +2070,9 @@ def test_prompt_lr_scheduler_expr_rejects_bare_numeric_and_roundtrips_with_load_
     assert isinstance(loaded.optim.scheduler_params.expr, str)
     param = torch.nn.Parameter(torch.ones(1))
     opt = torch.optim.AdamW([param], lr=1e-3)
-    built = prepare_scheduler(loaded, opt)
-    assert isinstance(built.main_scheduler, qSafeExprLR)
+    built = prepare_scheduler(loaded, opt, total_steps=20)
+    assert built.plan.phases[0].curve == "expr"
+    assert built.get_last_lr() == pytest.approx([1e-6])
 
 
 def _uncomment_template_option(yaml_text: str, start_marker: str, end_marker: str | None) -> str:
@@ -1998,7 +2149,7 @@ def test_end_to_end_wizard_default_and_templates_roundtrip(tmp_path):
 
     import qqtools as qt
     from qqtools.plugins.qpipeline.entry_utils.loss import prepare_loss
-    from qqtools.plugins.qpipeline.entry_utils.phased_optim import compile_optim_phase_plan
+    from qqtools.plugins.qpipeline.entry_utils.optim_plan import compile_optim_plan
 
     validator = _build_full_qconfig_validator()
 
@@ -2026,8 +2177,7 @@ def test_end_to_end_wizard_default_and_templates_roundtrip(tmp_path):
         "",  # amsgrad
         "",  # schedule mode (standard)
         "",  # scheduler (cosine)
-        "",  # step_on (optimizer_step)
-        "",  # T_max
+        "",  # T_max (blank -> omit, defaults to remaining budget)
         "",  # eta_min
         "",  # warmup? (yes)
         "",  # warmup_steps (0)
@@ -2136,7 +2286,7 @@ def test_end_to_end_wizard_default_and_templates_roundtrip(tmp_path):
     assert "->" in opt_a_cfg["optim"]["scheduler"]
     if validator is not None:
         assert validator.is_valid(opt_a_cfg), list(validator.iter_errors(opt_a_cfg))
-    plan_a = compile_optim_phase_plan(opt_a_cfg["optim"], effective_budget=601)
+    plan_a = compile_optim_plan(opt_a_cfg["optim"], total_steps=601)
     assert plan_a.budget == 601
 
     # Anti-rot uncomment Option B (complete WSD optim.phases; double-commented ## lines stay commented)
@@ -2146,7 +2296,7 @@ def test_end_to_end_wizard_default_and_templates_roundtrip(tmp_path):
     assert "ema_decay" not in opt_b_cfg["optim"]["phases"]["stable"]
     if validator is not None:
         assert validator.is_valid(opt_b_cfg), list(validator.iter_errors(opt_b_cfg))
-    plan_b = compile_optim_phase_plan(opt_b_cfg["optim"], effective_budget=601)
+    plan_b = compile_optim_plan(opt_b_cfg["optim"], total_steps=601)
     assert plan_b.budget == 601
     assert plan_a.plan_digest == plan_b.plan_digest
 
@@ -2158,8 +2308,292 @@ def test_end_to_end_wizard_default_and_templates_roundtrip(tmp_path):
     assert "->" in opt_c_cfg["optim"]["phases"]["stage2"]["scheduler"]
     if validator is not None:
         assert validator.is_valid(opt_c_cfg), list(validator.iter_errors(opt_c_cfg))
-    plan_c = compile_optim_phase_plan(opt_c_cfg["optim"], effective_budget=151)
+    plan_c = compile_optim_plan(opt_c_cfg["optim"], total_steps=151)
     assert plan_c.budget == 151
     assert plan_c.action_at(100) == "switch:adamw->sgd"
     with pytest.raises(ValueError, match="wildcard requires at least one update"):
-        compile_optim_phase_plan(opt_c_cfg["optim"], effective_budget=150)
+        compile_optim_plan(opt_c_cfg["optim"], total_steps=150)
+
+
+def test_qconfig_schema_and_runtime_parity():
+    """Paired Draft-07 schema and runtime parity checks for optim/scheduler configs."""
+    validator = _build_full_qconfig_validator()
+    assert validator is not None, "jsonschema and referencing are required for schema parity tests"
+    import qqtools as qt
+    from qqtools.plugins.qConfigGen.pts.lrSchedulerPt import LR_SCHEDULER_DEFAULTS, parse_scheduler_input
+    from qqtools.plugins.qConfigGen.pts.optimizerPt import OPTIMIZER_PARAMS, parse_optimizer_input
+    from qqtools.plugins.qpipeline.entry_utils.optim_plan import compile_optim_plan
+    from qqtools.plugins.qpipeline.entry_utils.scheduler import PlateauSpec
+    from qqtools.plugins.qpipeline.runner.runner_utils.optim_runtime import OptimSession
+
+    base = {
+        "seed": 42,
+        "log_dir": "./logs/exp",
+        "task": {"dataset": "qm9", "dataloader": {"batch_size": 32}},
+        "optim": {"loss": "mae", "optimizer": "adamw", "optimizer_params": {"lr": 1e-3}},
+        "runner": {"run_mode": "step", "max_steps": 100, "early_stop": {"enabled": False}},
+    }
+
+    # 1. Root rmsprop allows centered: true
+    rmsprop_doc = {
+        **base,
+        "optim": {**base["optim"], "optimizer": "rmsprop", "optimizer_params": {"lr": 1e-3, "centered": True}},
+    }
+    assert validator.is_valid(rmsprop_doc), list(validator.iter_errors(rmsprop_doc))
+    assert compile_optim_plan(rmsprop_doc["optim"], total_steps=100).budget == 100
+
+    # Non-rmsprop root rejects centered
+    for opt_name in ("adamw", "adam", "sgd", "hybrid_muon"):
+        bad_opt = {
+            **base,
+            "optim": {**base["optim"], "optimizer": opt_name, "optimizer_params": {"lr": 1e-3, "centered": True}},
+        }
+        assert not validator.is_valid(bad_opt), bad_opt
+        with pytest.raises(ValueError):
+            compile_optim_plan(bad_opt["optim"], total_steps=100)
+
+    # 2. Explicit sgd phase forbids centered and alpha
+    for bad_key, bad_val in (("centered", True), ("alpha", 0.9)):
+        bad_sgd_phase = {
+            **base,
+            "optim": {
+                **base["optim"],
+                "phases": {
+                    "s1": {
+                        "optimizer": "sgd",
+                        "optimizer_params": {"lr": 1e-2, bad_key: bad_val},
+                        "scheduler": "constant",
+                    }
+                },
+            },
+        }
+        assert not validator.is_valid(bad_sgd_phase), bad_sgd_phase
+        with pytest.raises(ValueError):
+            compile_optim_plan(bad_sgd_phase["optim"], total_steps=100)
+
+    # 3. Root step allows omitted/null/empty scheduler_params (default step_size=30)
+    for sp_variant in (
+        {"scheduler": "step"},
+        {"scheduler": "step", "scheduler_params": None},
+        {"scheduler": "step", "scheduler_params": {}},
+    ):
+        step_doc = {**base, "optim": {**base["optim"], **sp_variant}}
+        assert validator.is_valid(step_doc), list(validator.iter_errors(step_doc))
+        plan = compile_optim_plan(step_doc["optim"], total_steps=100)
+        assert plan.budget == 100
+        assert plan.phases[0].step_size == 30
+
+    # 4. Reject step_on: "valid_end" when scheduler is null, "", or omitted
+    for sched_variant in (
+        {"scheduler": None, "scheduler_params": {"step_on": "valid_end"}},
+        {"scheduler": "", "scheduler_params": {"step_on": "valid_end"}},
+        {"scheduler_params": {"step_on": "valid_end"}},
+    ):
+        bad_step_on = {**base, "optim": {**base["optim"], **sched_variant}}
+        assert not validator.is_valid(bad_step_on), bad_step_on
+        with pytest.raises(ValueError):
+            compile_optim_plan(bad_step_on["optim"], total_steps=100)
+
+    # 5. Reject scheduler: "plateau" combined with optim.phases
+    bad_plateau_phases = {
+        **base,
+        "optim": {**base["optim"], "scheduler": "plateau", "phases": {"hold": {"scheduler": "constant"}}},
+    }
+    assert not validator.is_valid(bad_plateau_phases), bad_plateau_phases
+    session = OptimSession(args=qt.qDict(bad_plateau_phases))
+    with pytest.raises(ValueError, match="plateau"):
+        session._classify()
+
+    # RMSprop alpha >= 1.0 rejected by both Draft-07 schema and runtime compiler.
+    for bad_alpha in (1.0, 1.1):
+        bad_rmsprop = {
+            **base,
+            "optim": {**base["optim"], "optimizer": "rmsprop", "optimizer_params": {"lr": 1e-3, "alpha": bad_alpha}},
+        }
+        assert not validator.is_valid(bad_rmsprop), bad_rmsprop
+        with pytest.raises(ValueError, match="alpha"):
+            compile_optim_plan(bad_rmsprop["optim"], total_steps=100)
+
+    # 6. Tighten epoch_suffix regex (reject leading zeros and surrounding whitespace)
+    for bad_epoch in ("01epoch", " 2epoch", "2epoch ", "00.5epoch"):
+        bad_ep_doc = {
+            **base,
+            "optim": {**base["optim"], "scheduler": "step", "scheduler_params": {"step_size": bad_epoch}},
+        }
+        assert not validator.is_valid(bad_ep_doc), bad_epoch
+        with pytest.raises(ValueError):
+            compile_optim_plan(bad_ep_doc["optim"], total_steps=100, steps_per_epoch=10)
+    good_ep_doc = {
+        **base,
+        "optim": {**base["optim"], "scheduler": "step", "scheduler_params": {"step_size": "2.5epoch"}},
+    }
+    assert validator.is_valid(good_ep_doc), list(validator.iter_errors(good_ep_doc))
+    assert compile_optim_plan(good_ep_doc["optim"], total_steps=100, steps_per_epoch=10).budget == 100
+
+    # 7. Plateau patience >= 0 parity across schema, PlateauSpec, and lrSchedulerPt
+    plateau_zero = {**base, "optim": {**base["optim"], "scheduler": "plateau", "scheduler_params": {"patience": 0}}}
+    assert validator.is_valid(plateau_zero), list(validator.iter_errors(plateau_zero))
+    assert PlateauSpec(patience=0).patience == 0
+    assert parse_scheduler_input("0", 10, param_name="patience") == 0
+    with pytest.raises(ValueError):
+        parse_scheduler_input("-1", 10, param_name="patience")
+
+    # 8. step_literal ("1k") parity for step_size / T_max / milestones
+    step_k_doc = {**base, "optim": {**base["optim"], "scheduler": "step", "scheduler_params": {"step_size": "1k"}}}
+    assert validator.is_valid(step_k_doc), list(validator.iter_errors(step_k_doc))
+    assert compile_optim_plan(step_k_doc["optim"], total_steps=2000).phases[0].step_size == 1000
+    cos_k_doc = {**base, "optim": {**base["optim"], "scheduler": "cosine", "scheduler_params": {"T_max": "1k"}}}
+    assert validator.is_valid(cos_k_doc), list(validator.iter_errors(cos_k_doc))
+    ms_k_doc = {
+        **base,
+        "optim": {**base["optim"], "scheduler": "multi_step", "scheduler_params": {"milestones": ["1k", "2k"]}},
+    }
+    assert validator.is_valid(ms_k_doc), list(validator.iter_errors(ms_k_doc))
+    assert compile_optim_plan(ms_k_doc["optim"], total_steps=3000).phases[0].milestones == (1000, 2000)
+
+    # 9. Case-sensitive lowercase epoch_suffix in scheduler.json rejects "2Epoch" / "2EPOCH"
+    for bad_case_epoch in ("2Epoch", "2EPOCH"):
+        bad_case_doc = {
+            **base,
+            "optim": {**base["optim"], "scheduler": "step", "scheduler_params": {"step_size": bad_case_epoch}},
+        }
+        assert not validator.is_valid(bad_case_doc), bad_case_epoch
+
+    # 10. rmsprop wizard exposes eps and centered; root schema enforces lr > 0 and eps > 0
+    assert "eps" in OPTIMIZER_PARAMS["rmsprop"]
+    assert "centered" in OPTIMIZER_PARAMS["rmsprop"]
+    assert parse_optimizer_input("true", False, param_name="centered", optimizer_name="rmsprop") is True
+    assert parse_optimizer_input("1e-7", 1e-8, param_name="eps", optimizer_name="rmsprop") == 1e-7
+    for bad_rmsprop in ({"lr": 0}, {"lr": 1e-3, "eps": 0}):
+        bad_doc = {**base, "optim": {**base["optim"], "optimizer": "rmsprop", "optimizer_params": bad_rmsprop}}
+        assert not validator.is_valid(bad_doc), bad_rmsprop
+    bad_phase_eps = {
+        **base,
+        "optim": {
+            **base["optim"],
+            "optimizer": "rmsprop",
+            "phases": {
+                "hold": {
+                    "scheduler": "constant",
+                    "optimizer": "rmsprop",
+                    "optimizer_params": {"lr": 1e-3, "eps": 0},
+                }
+            },
+        },
+    }
+    assert not validator.is_valid(bad_phase_eps)
+    with pytest.raises(ValueError, match="eps must be > 0"):
+        compile_optim_plan(bad_phase_eps["optim"], total_steps=10)
+
+    # 11. plateau wizard exposes threshold_mode, cooldown, eps
+    assert parse_scheduler_input("abs", "rel", param_name="threshold_mode") == "abs"
+    assert parse_scheduler_input("2", 0, param_name="cooldown") == 2
+    assert parse_scheduler_input("1e-7", 1e-8, param_name="eps") == 1e-7
+    with pytest.raises(ValueError):
+        parse_scheduler_input("invalid", "rel", param_name="threshold_mode")
+    with pytest.raises(ValueError):
+        parse_scheduler_input("-1", 0, param_name="cooldown")
+    with pytest.raises(ValueError):
+        parse_scheduler_input("-1e-8", 1e-8, param_name="eps")
+
+    # 12. Default eta_min=0.0 compiles cleanly with small base lr=1e-7
+    assert LR_SCHEDULER_DEFAULTS["global"]["eta_min"] == 0.0
+    for sched_name in ("cosine", "one_minus_sqrt"):
+        small_lr_doc = {
+            **base,
+            "optim": {
+                **base["optim"],
+                "optimizer_params": {"lr": 1e-7},
+                "scheduler": sched_name,
+                "scheduler_params": {"eta_min": LR_SCHEDULER_DEFAULTS["global"]["eta_min"]},
+            },
+        }
+        assert validator.is_valid(small_lr_doc), list(validator.iter_errors(small_lr_doc))
+        assert compile_optim_plan(small_lr_doc["optim"], total_steps=100).budget == 100
+
+
+def test_qcgen_schema_wizard_runtime_parity():
+    """Schema/wizard/runtime parity: phase centered/alpha, null-scheduler params, and strict epoch suffix."""
+    from qqtools.plugins.qConfigGen.pts._validators import parse_step_value
+    from qqtools.plugins.qpipeline.entry_utils.optim_plan import compile_optim_plan
+
+    validator = _build_full_qconfig_validator()
+    assert validator is not None, "jsonschema and referencing are required for schema parity tests"
+
+    base = {
+        "seed": 42,
+        "log_dir": "./logs/exp",
+        "task": {"dataset": "qm9", "dataloader": {"batch_size": 32}},
+        "optim": {"loss": "mae", "optimizer": "adamw", "optimizer_params": {"lr": 1e-3}},
+        "runner": {"run_mode": "step", "max_steps": 100, "early_stop": {"enabled": False}},
+    }
+    assert validator.is_valid(base), list(validator.iter_errors(base))
+
+    # 1. Explicit adam/adamw/hybrid_muon phases forbid centered and alpha
+    for opt_name in ("adam", "adamw", "hybrid_muon"):
+        for bad_key, bad_val in (("centered", True), ("alpha", 0.9)):
+            bad_phase = {
+                **base,
+                "optim": {
+                    **base["optim"],
+                    "phases": {
+                        "s1": {
+                            "optimizer": opt_name,
+                            "optimizer_params": {"lr": 1e-3, bad_key: bad_val},
+                            "scheduler": "constant",
+                        }
+                    },
+                },
+            }
+            assert not validator.is_valid(bad_phase), (opt_name, bad_key)
+            with pytest.raises(ValueError):
+                compile_optim_plan(bad_phase["optim"], total_steps=100)
+
+    # 2. Null, empty, or omitted root scheduler forbids scheduler_params other than step_on
+    for sched_variant in (
+        {"scheduler": None, "scheduler_params": {"T_max": 10}},
+        {"scheduler": "", "scheduler_params": {"T_max": 10}},
+        {"scheduler_params": {"T_max": 10}},
+    ):
+        bad_sched_params = {**base, "optim": {**base["optim"], **sched_variant}}
+        assert not validator.is_valid(bad_sched_params), sched_variant
+        with pytest.raises(ValueError):
+            compile_optim_plan(bad_sched_params["optim"], total_steps=100)
+
+    # Null/omitted scheduler still permits empty or step_on-only scheduler_params
+    ok_sched_params = {
+        **base,
+        "optim": {**base["optim"], "scheduler": None, "scheduler_params": {"step_on": "optimizer_step"}},
+    }
+    assert validator.is_valid(ok_sched_params), list(validator.iter_errors(ok_sched_params))
+    assert compile_optim_plan(ok_sched_params["optim"], total_steps=100).budget == 100
+
+    # 3. Strict epoch-suffix parity across parse_step_value, scheduler.json, and warmup.json
+    for bad_epoch in ("01epoch", " 2epoch", "2epoch ", "00.5epoch"):
+        with pytest.raises(ValueError):
+            parse_step_value(bad_epoch, can_use_epoch_suffix=True)
+        bad_sched_doc = {
+            **base,
+            "optim": {**base["optim"], "scheduler": "step", "scheduler_params": {"step_size": bad_epoch}},
+        }
+        assert not validator.is_valid(bad_sched_doc), bad_epoch
+        bad_warmup_doc = {
+            **base,
+            "optim": {
+                **base["optim"],
+                "scheduler": "cosine",
+                "warmup_params": {"warmup_steps": bad_epoch, "warmup_factor": 0.1},
+            },
+        }
+        assert not validator.is_valid(bad_warmup_doc), bad_epoch
+
+    assert parse_step_value("2.5epoch", can_use_epoch_suffix=True) == "2.5epoch"
+    good_warmup_doc = {
+        **base,
+        "optim": {
+            **base["optim"],
+            "scheduler": "cosine",
+            "warmup_params": {"warmup_steps": "0.5epoch", "warmup_factor": 0.1},
+        },
+    }
+    assert validator.is_valid(good_warmup_doc), list(validator.iter_errors(good_warmup_doc))

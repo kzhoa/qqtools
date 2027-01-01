@@ -10,18 +10,14 @@ import torch
 from torch import nn
 
 from qqtools.plugins.qpipeline.cmd_args import prepare_cmd_args
-from qqtools.plugins.qpipeline.entry_utils.phased_optim import (
-    OptimPhaseController,
-    ParamGroupLayout,
-    compile_optim_phase_plan,
-)
+from qqtools.plugins.qpipeline.entry_utils.optim_plan import OptimController, ParamGroupLayout, compile_optim_plan
 
 ROOT = {"optimizer": "adamw", "optimizer_params": {"lr": 0.1}}
 PIPELINE = "warmup(10, start_factor=0.01) -> stable() -> cosine(5, eta_min=1e-6)"
 
 
 def pipeline(scheduler, budget=20, **kwargs):
-    return compile_optim_phase_plan(dict(ROOT, scheduler=scheduler, phases=None), effective_budget=budget, **kwargs)
+    return compile_optim_plan(dict(ROOT, scheduler=scheduler, phases=None), total_steps=budget, **kwargs)
 
 
 def test_warmup_defaults_to_zero_and_stable_fills_budget():
@@ -58,22 +54,22 @@ def test_resume_across_equivalent_forms(save_dsl):
         "hold": dict(scheduler="constant", steps=5),
         "fall": dict(scheduler="cosine", steps=5, scheduler_params={"eta_min": 1e-6}),
     }
-    named = compile_optim_phase_plan(dict(ROOT, phases=phases), effective_budget=20)
+    named = compile_optim_plan(dict(ROOT, phases=phases), total_steps=20)
     dsl = pipeline(PIPELINE)
     assert named.plan_digest == dsl.plan_digest
     source, target = (dsl, named) if save_dsl else (named, dsl)
     model = nn.Linear(2, 1)
     groups = ParamGroupLayout.from_model(model)
-    controller = OptimPhaseController.from_fresh(source, groups)
+    controller = OptimController.from_fresh(source, groups)
     model(torch.ones(2)).sum().backward()
     controller.step()
-    controller.after_update()
+    controller.step_once()
     state = controller.optimizer.state_dict()
     assert state["state"]
-    restored = OptimPhaseController.from_checkpoint(
-        target, groups, optimizer_state=state, phase_state=controller.phase_state_dict(), global_step=1
+    restored = OptimController.from_checkpoint(
+        target, groups, optimizer_state=state, plan_state=controller.plan_state_dict(), global_step=1
     )
-    assert restored.phase_state_dict()["plan"] == target.to_dict()
+    assert restored.plan_state_dict()["plan"] == target.to_dict()
     assert restored.current_lr() == source.lr_at(1)
     torch.testing.assert_close(restored.optimizer.state_dict()["state"], state["state"], rtol=0, atol=0)
 
@@ -83,7 +79,7 @@ def test_cli_preserves_embedded_equals(monkeypatch):
     with pytest.warns(UserWarning, match="config file will be ignored"):
         args = prepare_cmd_args()
     assert args.optim.scheduler == PIPELINE
-    plan = compile_optim_phase_plan({**ROOT, **args.optim}, effective_budget=20)
+    plan = compile_optim_plan({**ROOT, **args.optim}, total_steps=20)
     assert plan.lr_at(0) == 0.001 and plan.lr_at(20) == 1e-6
 
 
@@ -145,7 +141,7 @@ def test_invalid_pipeline(scheduler):
 @pytest.mark.parametrize("phases", [{}, {"hold": {"scheduler": "constant"}}])
 def test_mutually_exclusive_forms(phases):
     with pytest.raises(ValueError, match="cannot be combined"):
-        compile_optim_phase_plan(dict(ROOT, phases=phases, scheduler=PIPELINE), effective_budget=20)
+        compile_optim_plan(dict(ROOT, phases=phases, scheduler=PIPELINE), total_steps=20)
 
 
 def test_scheduler_schema():
@@ -153,15 +149,32 @@ def test_scheduler_schema():
     schema = json.loads(path.read_text())
     assert schema["not"]["allOf"] == [
         {"required": ["phases"], "properties": {"phases": {"type": "object"}}},
-        {"required": ["scheduler"], "properties": {"scheduler": {"type": "string", "pattern": "->"}}},
+        {
+            "required": ["scheduler"],
+            "properties": {"scheduler": {"anyOf": [{"type": "string", "pattern": "->"}, {"const": "plateau"}]}},
+        },
     ]
     scheduler = schema["properties"]["scheduler"]
     standard, pipeline_ref = scheduler["oneOf"]
-    assert standard["enum"] == [None, "", "step", "cosine", "multi_step", "plateau", "expr"]
+    assert standard["enum"] == [
+        None,
+        "",
+        "constant",
+        "linear",
+        "one_minus_sqrt",
+        "step",
+        "cosine",
+        "multi_step",
+        "plateau",
+        "expr",
+    ]
     assert pipeline_ref == {"$ref": "#/definitions/arrow_scheduler"}
     phase_scheduler = schema["properties"]["phases"]["additionalProperties"]["properties"]["scheduler"]
     assert phase_scheduler["oneOf"] == [
-        {"type": "string", "enum": ["constant", "linear", "cosine", "one_minus_sqrt", "expr"]},
+        {
+            "type": "string",
+            "enum": ["constant", "linear", "cosine", "one_minus_sqrt", "expr", "step", "multi_step"],
+        },
         {"$ref": "#/definitions/arrow_scheduler"},
     ]
     pipeline_schema = schema["definitions"]["arrow_scheduler"]
@@ -212,7 +225,7 @@ def test_scheduler_schema():
 )
 def test_linear_and_one_minus_sqrt_dsl_match_named_phases(dsl_tail, curve, eta_min):
     dsl = pipeline(f"warmup(5, start_factor=0.1) -> stable() -> {dsl_tail}", budget=20)
-    named = compile_optim_phase_plan(
+    named = compile_optim_plan(
         dict(
             ROOT,
             phases={
@@ -221,7 +234,7 @@ def test_linear_and_one_minus_sqrt_dsl_match_named_phases(dsl_tail, curve, eta_m
                 "cool": dict(scheduler=curve, steps=10, scheduler_params={"eta_min": eta_min}),
             },
         ),
-        effective_budget=20,
+        total_steps=20,
     )
     assert dsl.plan_digest == named.plan_digest
     assert dsl.to_dict()["phases"][-1]["curve"] == curve
@@ -244,7 +257,7 @@ def test_cli_expr_round_trip_and_bare_scientific_guard(monkeypatch):
     )
     with pytest.warns(UserWarning, match="config file will be ignored"):
         args = prepare_cmd_args()
-    plan = compile_optim_phase_plan({**ROOT, **args.optim}, effective_budget=20)
+    plan = compile_optim_plan({**ROOT, **args.optim}, total_steps=20)
     assert plan.phases[0].curve_expr == "1.0 / sqrt(1.0 + 9.0 * u)"
     assert plan.phases[1].curve_expr == "0.001"
     assert plan.phases[1].start_lr == pytest.approx(0.1 / (10.0**0.5) * 1e-3)
@@ -263,7 +276,7 @@ def test_cli_expr_round_trip_and_bare_scientific_guard(monkeypatch):
         bad_args = prepare_cmd_args()
     assert isinstance(bad_args.optim["phases"]["bad"]["scheduler_params"]["expr"], float)
     with pytest.raises(ValueError, match="must be a string"):
-        compile_optim_phase_plan({**ROOT, **bad_args.optim}, effective_budget=10)
+        compile_optim_plan({**ROOT, **bad_args.optim}, total_steps=10)
 
 
 @pytest.mark.parametrize("save_compact", [True, False])
@@ -298,8 +311,8 @@ def test_stage_local_dsl_multistage_switch_and_flat_equivalence(save_compact):
             "stage2_1_cosine": {"steps": 3, "scheduler": "cosine", "scheduler_params": {"eta_min": 1e-5}},
         },
     }
-    compact_plan = compile_optim_phase_plan(compact_optim, effective_budget=18)
-    flat_plan = compile_optim_phase_plan(flat_optim, effective_budget=18)
+    compact_plan = compile_optim_plan(compact_optim, total_steps=18)
+    flat_plan = compile_optim_plan(flat_optim, total_steps=18)
     assert compact_plan.plan_digest == flat_plan.plan_digest
     assert [p.name for p in compact_plan.phases] == [p.name for p in flat_plan.phases]
     assert [p.end_step for p in compact_plan.phases] == [3, 6, 10, 15, 18]
@@ -310,15 +323,15 @@ def test_stage_local_dsl_multistage_switch_and_flat_equivalence(save_compact):
     m_flat.load_state_dict(m_compact.state_dict())
     g_compact = ParamGroupLayout.from_model(m_compact)
     g_flat = ParamGroupLayout.from_model(m_flat)
-    c_compact = OptimPhaseController.from_fresh(compact_plan, g_compact)
-    c_flat = OptimPhaseController.from_fresh(flat_plan, g_flat)
+    c_compact = OptimController.from_fresh(compact_plan, g_compact)
+    c_flat = OptimController.from_fresh(flat_plan, g_flat)
     x = torch.randn(4, 3)
     for step in range(18):
         for model, ctrl in ((m_compact, c_compact), (m_flat, c_flat)):
             ctrl.zero_grad()
             model(x).pow(2).mean().backward()
             ctrl.step()
-            ctrl.after_update()
+            ctrl.step_once()
         assert c_compact.current_lr() == pytest.approx(c_flat.current_lr(), rel=0, abs=0)
         for p1, p2 in zip(m_compact.parameters(), m_flat.parameters(), strict=True):
             torch.testing.assert_close(p1, p2, rtol=0, atol=0)
@@ -329,11 +342,11 @@ def test_stage_local_dsl_multistage_switch_and_flat_equivalence(save_compact):
             )
             saved_state = src_ctrl.optimizer.state_dict()
             assert saved_state["state"]
-            c_restored = OptimPhaseController.from_checkpoint(
+            c_restored = OptimController.from_checkpoint(
                 tgt_plan,
                 tgt_groups,
                 optimizer_state=saved_state,
-                phase_state=src_ctrl.phase_state_dict(),
+                plan_state=src_ctrl.plan_state_dict(),
                 global_step=step + 1,
             )
             assert c_restored.current_lr() == tgt_plan.lr_at(step + 1)
@@ -359,28 +372,28 @@ def test_stage_local_dsl_mid_stable_fork_extend_and_truncate():
             },
         },
     }
-    parent_plan = compile_optim_phase_plan(base_cfg, effective_budget=20)
+    parent_plan = compile_optim_plan(base_cfg, total_steps=20)
     # Parent s1: [0,2) warmup, [2,10) stable, [10,12) cosine; s2: [12,16) stable, [16,20) cosine
     model = nn.Linear(2, 1)
     groups = ParamGroupLayout.from_model(model)
-    ctrl = OptimPhaseController.from_fresh(parent_plan, groups)
+    ctrl = OptimController.from_fresh(parent_plan, groups)
     for _ in range(5):
         ctrl.zero_grad()
         model(torch.ones(2)).sum().backward()
         ctrl.step()
-        ctrl.after_update()
+        ctrl.step_once()
 
     # Extend s1 stable by changing s1 steps 12 -> 14 and budget 20 -> 22
     extended_cfg = {
         **base_cfg,
         "phases": {**base_cfg["phases"], "s1": {**base_cfg["phases"]["s1"], "steps": 14}},
     }
-    extended_plan = compile_optim_phase_plan(extended_cfg, effective_budget=22)
-    forked_ext = OptimPhaseController.from_checkpoint(
+    extended_plan = compile_optim_plan(extended_cfg, total_steps=22)
+    forked_ext = OptimController.from_checkpoint(
         extended_plan,
         groups,
         optimizer_state=ctrl.optimizer.state_dict(),
-        phase_state=ctrl.phase_state_dict(),
+        plan_state=ctrl.plan_state_dict(),
         global_step=5,
         allow_future_edit=True,
     )
@@ -391,12 +404,12 @@ def test_stage_local_dsl_mid_stable_fork_extend_and_truncate():
         **base_cfg,
         "phases": {**base_cfg["phases"], "s1": {**base_cfg["phases"]["s1"], "steps": 8}},
     }
-    truncated_plan = compile_optim_phase_plan(truncated_cfg, effective_budget=16)
-    forked_trunc = OptimPhaseController.from_checkpoint(
+    truncated_plan = compile_optim_plan(truncated_cfg, total_steps=16)
+    forked_trunc = OptimController.from_checkpoint(
         truncated_plan,
         groups,
         optimizer_state=ctrl.optimizer.state_dict(),
-        phase_state=ctrl.phase_state_dict(),
+        plan_state=ctrl.plan_state_dict(),
         global_step=5,
         allow_future_edit=True,
     )
@@ -416,18 +429,18 @@ def test_stage_local_dsl_reset_optimizer_applies_only_to_segment_zero():
             },
         },
     }
-    plan = compile_optim_phase_plan(cfg, effective_budget=9)
+    plan = compile_optim_plan(cfg, total_steps=9)
     assert [p.reset_optimizer for p in plan.phases] == [False, True, False, False]
     assert [plan.action_at(s) for s in (0, 3, 5, 7)] == ["keep", "reset:adamw", "keep", "keep"]
 
     model = nn.Linear(2, 1)
     groups = ParamGroupLayout.from_model(model)
-    ctrl = OptimPhaseController.from_fresh(plan, groups)
+    ctrl = OptimController.from_fresh(plan, groups)
     for _ in range(3):
         ctrl.zero_grad()
         model(torch.ones(2)).sum().backward()
         ctrl.step()
-        ctrl.after_update()
+        ctrl.step_once()
     # After step 3, reset_optimizer rebuilt optimizer -> empty state
     assert ctrl.optimizer.state_dict()["state"] == {}
     # Take step 4 (inside segment 0), step 5 (boundary into segment 1), step 6 (inside segment 1)
@@ -435,7 +448,7 @@ def test_stage_local_dsl_reset_optimizer_applies_only_to_segment_zero():
         ctrl.zero_grad()
         model(torch.ones(2)).sum().backward()
         ctrl.step()
-        ctrl.after_update()
+        ctrl.step_once()
     # State accumulated across segment 0 -> segment 1 without second reset
     first_param_state = next(iter(ctrl.optimizer.state_dict()["state"].values()))
     assert first_param_state["step"].item() == 3
@@ -443,7 +456,7 @@ def test_stage_local_dsl_reset_optimizer_applies_only_to_segment_zero():
 
 def test_stage_local_dsl_budget_and_wildcard_truth_table():
     # Omitted outer boundary + all-explicit inner DSL derives Fixed(sum(inner))
-    plan = compile_optim_phase_plan(
+    plan = compile_optim_plan(
         {
             **ROOT,
             "phases": {
@@ -451,12 +464,12 @@ def test_stage_local_dsl_budget_and_wildcard_truth_table():
                 "s2": {"scheduler": "stable() -> cosine(5)"},
             },
         },
-        effective_budget=15,
+        total_steps=15,
     )
     assert [p.end_step for p in plan.phases] == [2, 5, 10, 15]
 
     # Two stages with stable(): stage 1 has explicit budget, stage 2 fills remainder
-    plan = compile_optim_phase_plan(
+    plan = compile_optim_plan(
         {
             **ROOT,
             "phases": {
@@ -464,12 +477,12 @@ def test_stage_local_dsl_budget_and_wildcard_truth_table():
                 "s2": {"scheduler": "stable() -> cosine(4)"},
             },
         },
-        effective_budget=20,
+        total_steps=20,
     )
     assert [p.end_step for p in plan.phases] == [2, 7, 10, 16, 20]
 
     # Mixing single-curve (expr) and arrow-DSL stages
-    mixed = compile_optim_phase_plan(
+    mixed = compile_optim_plan(
         {
             **ROOT,
             "phases": {
@@ -477,13 +490,13 @@ def test_stage_local_dsl_budget_and_wildcard_truth_table():
                 "s2": {"scheduler": "warmup(2) -> stable() -> cosine(3)"},
             },
         },
-        effective_budget=15,
+        total_steps=15,
     )
     assert [p.name for p in mixed.phases] == ["s1", "s2_0_warmup", "s2_1_stable", "s2_2_cosine"]
     assert [p.end_step for p in mixed.phases] == [5, 7, 12, 15]
 
     # Same-optimizer handoff: omitted lr, explicit lr, zero-anchor end_lr=0
-    handoff = compile_optim_phase_plan(
+    handoff = compile_optim_plan(
         {
             **ROOT,
             "phases": {
@@ -492,14 +505,14 @@ def test_stage_local_dsl_budget_and_wildcard_truth_table():
                 "s3": {"steps": 2, "scheduler": "constant"},
             },
         },
-        effective_budget=10,
+        total_steps=10,
     )
     assert handoff.phases[2].start_lr == pytest.approx(0.02)
     assert handoff.phases[3].end_lr == 0.0
     assert handoff.phases[4].start_lr == 0.0
 
     # Per-literal epoch rounding across outer + inner durations
-    ep_plan = compile_optim_phase_plan(
+    ep_plan = compile_optim_plan(
         {
             **ROOT,
             "phases": {
@@ -507,28 +520,28 @@ def test_stage_local_dsl_budget_and_wildcard_truth_table():
                 "s2": {"scheduler": "stable() -> cosine(0.5epoch)"},
             },
         },
-        effective_budget=25,
+        total_steps=25,
         steps_per_epoch=10,
     )
     assert [p.end_step for p in ep_plan.phases] == [5, 10, 20, 25]
 
     # Zero-step remainder in local stable() rejected
     with pytest.raises(ValueError, match="wildcard requires at least one update"):
-        compile_optim_phase_plan(
+        compile_optim_plan(
             {**ROOT, "phases": {"s1": {"steps": 5, "scheduler": "warmup(2) -> stable() -> cosine(3)"}}},
-            effective_budget=5,
+            total_steps=5,
         )
 
     # Explicit outer steps mismatch with all-explicit inner DSL rejected
     with pytest.raises(ValueError, match="covers 5 steps, expected 6"):
-        compile_optim_phase_plan(
+        compile_optim_plan(
             {**ROOT, "phases": {"s1": {"steps": 6, "scheduler": "warmup(2) -> cosine(3)"}}},
-            effective_budget=6,
+            total_steps=6,
         )
 
     # Two Fill stages rejected
     with pytest.raises(ValueError, match="second wildcard"):
-        compile_optim_phase_plan(
+        compile_optim_plan(
             {
                 **ROOT,
                 "phases": {
@@ -536,19 +549,19 @@ def test_stage_local_dsl_budget_and_wildcard_truth_table():
                     "s2": {"scheduler": "stable() -> cosine(2)"},
                 },
             },
-            effective_budget=10,
+            total_steps=10,
         )
 
     # Two stable() inside one stage rejected
     with pytest.raises(ValueError, match="at most one stable"):
-        compile_optim_phase_plan(
+        compile_optim_plan(
             {**ROOT, "phases": {"s1": {"steps": 10, "scheduler": "stable() -> cosine(2) -> stable()"}}},
-            effective_budget=10,
+            total_steps=10,
         )
 
     # until after Fill rejected
     with pytest.raises(ValueError, match="cannot follow a wildcard"):
-        compile_optim_phase_plan(
+        compile_optim_plan(
             {
                 **ROOT,
                 "phases": {
@@ -556,7 +569,7 @@ def test_stage_local_dsl_budget_and_wildcard_truth_table():
                     "s2": {"until": 10, "scheduler": "constant"},
                 },
             },
-            effective_budget=10,
+            total_steps=10,
         )
 
 
@@ -573,7 +586,7 @@ def test_stage_local_dsl_rejects_scheduler_params_key_presence(bad_params):
         },
     }
     with pytest.raises(ValueError, match="scheduler_params"):
-        compile_optim_phase_plan(cfg, effective_budget=10)
+        compile_optim_plan(cfg, total_steps=10)
 
 
 @pytest.mark.parametrize("order", ["dsl_first", "sibling_first"])
@@ -582,13 +595,13 @@ def test_stage_local_dsl_name_collision_rejected_both_orders(order):
     sibling = ("a_0_stable", {"steps": 4, "scheduler": "constant"})
     items = [dsl_stage, sibling] if order == "dsl_first" else [sibling, dsl_stage]
     with pytest.raises(ValueError, match="collides"):
-        compile_optim_phase_plan({**ROOT, "phases": dict(items)}, effective_budget=10)
+        compile_optim_plan({**ROOT, "phases": dict(items)}, total_steps=10)
 
 
-@pytest.mark.parametrize("valid_root", [None, "", "step", "cosine", "multi_step", "plateau", "expr", "COSINE"])
+@pytest.mark.parametrize("valid_root", [None, "", "step", "cosine", "multi_step", "expr", "COSINE"])
 def test_root_scheduler_allowed_with_phases(valid_root):
     cfg = {**ROOT, "scheduler": valid_root, "phases": {"main": {"scheduler": "constant"}}}
-    plan = compile_optim_phase_plan(cfg, effective_budget=5)
+    plan = compile_optim_plan(cfg, total_steps=5)
     assert plan.budget == 5
 
 
@@ -596,7 +609,7 @@ def test_root_scheduler_allowed_with_phases(valid_root):
 def test_root_scheduler_tightened_with_phases(invalid_root):
     cfg = {**ROOT, "scheduler": invalid_root, "phases": {"main": {"scheduler": "constant"}}}
     with pytest.raises(ValueError, match="optim.scheduler"):
-        compile_optim_phase_plan(cfg, effective_budget=5)
+        compile_optim_plan(cfg, total_steps=5)
 
 
 def test_compile_does_not_mutate_input_config():
@@ -615,7 +628,7 @@ def test_compile_does_not_mutate_input_config():
         },
     }
     snapshot = copy.deepcopy(cfg)
-    compile_optim_phase_plan(cfg, effective_budget=12)
+    compile_optim_plan(cfg, total_steps=12)
     assert cfg == snapshot
 
 
@@ -626,13 +639,11 @@ def test_duration_lexical_parity_accepts_canonical_positive_literals(literal):
     dsl = f"warmup({literal}) -> stable()"
     assert re.fullmatch(pattern, dsl)
     # Top-level DSL
-    root_plan = compile_optim_phase_plan(
-        dict(ROOT, scheduler=dsl, phases=None), effective_budget=1000, steps_per_epoch=100
-    )
+    root_plan = compile_optim_plan(dict(ROOT, scheduler=dsl, phases=None), total_steps=1000, steps_per_epoch=100)
     assert root_plan.budget == 1000
     # Stage-local DSL
-    stage_plan = compile_optim_phase_plan(
-        dict(ROOT, phases={"s1": {"scheduler": dsl}}), effective_budget=1000, steps_per_epoch=100
+    stage_plan = compile_optim_plan(
+        dict(ROOT, phases={"s1": {"scheduler": dsl}}), total_steps=1000, steps_per_epoch=100
     )
     assert stage_plan.budget == 1000
 
@@ -645,28 +656,26 @@ def test_duration_lexical_parity_rejects_leading_zeros(literal):
     assert not re.fullmatch(pattern, dsl)
     # Top-level DSL
     with pytest.raises(ValueError, match=r"optim\.scheduler"):
-        compile_optim_phase_plan(dict(ROOT, scheduler=dsl, phases=None), effective_budget=100, steps_per_epoch=10)
+        compile_optim_plan(dict(ROOT, scheduler=dsl, phases=None), total_steps=100, steps_per_epoch=10)
     # Stage-local DSL
     with pytest.raises(ValueError, match=r"optim\.phases\.s1\.scheduler"):
-        compile_optim_phase_plan(
-            dict(ROOT, phases={"s1": {"scheduler": dsl}}), effective_budget=100, steps_per_epoch=10
-        )
+        compile_optim_plan(dict(ROOT, phases={"s1": {"scheduler": dsl}}), total_steps=100, steps_per_epoch=10)
 
 
 def test_stage_local_dsl_non_integral_paired_epoch_rounding():
     # At steps_per_epoch=3: int(0.5*3)=1, so warmup(0.5epoch)->cosine(0.5epoch) derives 1+1=2
-    derived = compile_optim_phase_plan(
+    derived = compile_optim_plan(
         dict(ROOT, phases={"s1": {"scheduler": "warmup(0.5epoch) -> cosine(0.5epoch)"}}),
-        effective_budget=2,
+        total_steps=2,
         steps_per_epoch=3,
     )
     assert [p.end_step for p in derived.phases] == [1, 2]
 
     # Explicit steps: 1epoch (=3) alongside warmup(0.5epoch)->cosine(0.5epoch) (=2) fails fast
     with pytest.raises(ValueError, match="covers 2 steps, expected 3"):
-        compile_optim_phase_plan(
+        compile_optim_plan(
             dict(ROOT, phases={"s1": {"steps": "1epoch", "scheduler": "warmup(0.5epoch) -> cosine(0.5epoch)"}}),
-            effective_budget=3,
+            total_steps=3,
             steps_per_epoch=3,
         )
 
@@ -686,9 +695,9 @@ def test_signed_zero_and_negative_underflow_options_rejected_by_schema_and_compi
     dsl = f"{segment} -> stable()"
     assert not re.fullmatch(pattern, dsl)
     with pytest.raises(ValueError, match="must be a number"):
-        compile_optim_phase_plan(dict(ROOT, scheduler=dsl, phases=None), effective_budget=10)
+        compile_optim_plan(dict(ROOT, scheduler=dsl, phases=None), total_steps=10)
     with pytest.raises(ValueError, match="must be a number"):
-        compile_optim_phase_plan(dict(ROOT, phases={"s1": {"scheduler": dsl}}), effective_budget=10)
+        compile_optim_plan(dict(ROOT, phases={"s1": {"scheduler": dsl}}), total_steps=10)
 
 
 @pytest.mark.parametrize("segment", ["warmup(5, start_factor=+0.0)", "warmup(5, start_factor=0)"])
@@ -697,8 +706,8 @@ def test_non_negative_zero_options_accepted_by_schema_and_compiler(segment):
     pattern = json.loads(path.read_text())["definitions"]["arrow_scheduler"]["pattern"]
     dsl = f"{segment} -> stable()"
     assert re.fullmatch(pattern, dsl)
-    root_plan = compile_optim_phase_plan(dict(ROOT, scheduler=dsl, phases=None), effective_budget=10)
-    stage_plan = compile_optim_phase_plan(dict(ROOT, phases={"s1": {"scheduler": dsl}}), effective_budget=10)
+    root_plan = compile_optim_plan(dict(ROOT, scheduler=dsl, phases=None), total_steps=10)
+    stage_plan = compile_optim_plan(dict(ROOT, phases={"s1": {"scheduler": dsl}}), total_steps=10)
     assert root_plan.lr_at(0) == 0.0
     assert stage_plan.lr_at(0) == 0.0
 
@@ -712,4 +721,4 @@ def test_pass3_inner_timeline_runs_globally_before_pass4_name_collision():
         },
     }
     with pytest.raises(ValueError, match="covers 3 steps, expected 2"):
-        compile_optim_phase_plan(cfg, effective_budget=4)
+        compile_optim_plan(cfg, total_steps=4)

@@ -18,13 +18,13 @@ from qqtools.plugins.qpipeline.entry_utils.no_decay import (
     hash_param_group_names,
     partition_hybrid_params,
 )
-from qqtools.plugins.qpipeline.entry_utils.optimizer import prepare_optimizer
-from qqtools.plugins.qpipeline.entry_utils.phased_optim import (
-    OptimPhaseController,
+from qqtools.plugins.qpipeline.entry_utils.optim_plan import (
+    OptimController,
     ParamGroupLayout,
-    compile_optim_phase_plan,
-    validate_phase_checkpoint_state,
+    compile_optim_plan,
+    validate_plan_checkpoint_state,
 )
+from qqtools.plugins.qpipeline.entry_utils.optimizer import prepare_optimizer
 from qqtools.plugins.qpipeline.entry_utils.scheduler import prepare_scheduler
 from qqtools.plugins.qpipeline.entry_utils.type_qconfig import (
     HybridMuonParamsConfig,
@@ -253,7 +253,7 @@ def test_single_scheduler_clock_cosine_step_multistep_plateau_and_expr():
             }
         )
         opt = prepare_optimizer(args, model)
-        sched = prepare_scheduler(args, opt)
+        sched = prepare_scheduler(args, opt, total_steps=None if sched_name == "plateau" else (warmup_steps + 4))
         return opt, sched
 
     # Cosine with warmup: both groups share master lr; cosine floor 1e-4 -> effective AdamW floor 5e-5.
@@ -261,12 +261,12 @@ def test_single_scheduler_clock_cosine_step_multistep_plateau_and_expr():
     assert len(opt.param_groups) == 2
     for _ in range(6):
         opt.step()
-        sched.step_after_optimizer_update()
+        sched.step()
     assert opt.param_groups[0]["lr"] == pytest.approx(1e-4)
     assert opt.param_groups[1]["lr"] == pytest.approx(1e-4)
     assert opt.param_groups[1]["lr"] * opt.param_groups[1]["adamw_lr_scale"] == pytest.approx(5e-5)
 
-    # StepLR, MultiStepLR, qSafeExprLR, Plateau all drive identical master LR across groups.
+    # StepLR, MultiStepLR, expr, Plateau all drive identical master LR across groups.
     for name, params in (
         ("step", {"step_size": 2, "gamma": 0.5}),
         ("multi_step", {"milestones": [2, 4], "gamma": 0.5}),
@@ -275,12 +275,12 @@ def test_single_scheduler_clock_cosine_step_multistep_plateau_and_expr():
         opt, sched = _build(name, params)
         for _ in range(4):
             opt.step()
-            sched.step_after_optimizer_update()
+            sched.step()
         assert opt.param_groups[0]["lr"] == pytest.approx(opt.param_groups[1]["lr"])
 
     opt_p, sched_p = _build("plateau", {"mode": "min", "factor": 0.5, "patience": 1, "min_lr": 1e-5})
     for val in (1.0, 1.0, 1.0):
-        sched_p.step_main(metrics=val)
+        sched_p.step(val)
     assert opt_p.param_groups[0]["lr"] == pytest.approx(opt_p.param_groups[1]["lr"])
     assert opt_p.param_groups[0]["lr"] < 1e-3
 
@@ -321,8 +321,8 @@ def test_phased_plan_dsl_equivalence_in_place_and_reset_rules():
             "p4": {"optimizer": "adamw", "optimizer_params": {"lr": 1e-4}, "scheduler": "constant"},
         },
     }
-    plan_dsl = compile_optim_phase_plan(optim_dsl, effective_budget=14)
-    plan_flat = compile_optim_phase_plan(optim_flat, effective_budget=14)
+    plan_dsl = compile_optim_plan(optim_dsl, total_steps=14)
+    plan_flat = compile_optim_plan(optim_flat, total_steps=14)
     assert plan_dsl.plan_digest == plan_flat.plan_digest
     assert plan_dsl.has_hybrid_muon is True
     assert plan_dsl.action_at(10) == "switch:hybrid_muon->adamw"
@@ -338,7 +338,7 @@ def test_phased_plan_dsl_equivalence_in_place_and_reset_rules():
             },
         }
         with pytest.raises(ValueError, match=f"{key}.*reset_optimizer"):
-            compile_optim_phase_plan(bad, effective_budget=6)
+            compile_optim_plan(bad, total_steps=6)
         good = {
             **bad,
             "phases": {
@@ -346,12 +346,12 @@ def test_phased_plan_dsl_equivalence_in_place_and_reset_rules():
                 "b": {"steps": 3, "optimizer_params": {key: val}, "reset_optimizer": True, "scheduler": "constant"},
             },
         }
-        plan_good = compile_optim_phase_plan(good, effective_budget=6)
+        plan_good = compile_optim_plan(good, total_steps=6)
         assert plan_good.action_at(3) == "reset:hybrid_muon"
 
     # Switch to/from hybrid_muon requires explicit lr and forbids reset_optimizer.
     with pytest.raises(ValueError, match="lr is required"):
-        compile_optim_phase_plan(
+        compile_optim_plan(
             {
                 "optimizer": "adamw",
                 "optimizer_params": {"lr": 1e-3},
@@ -360,20 +360,20 @@ def test_phased_plan_dsl_equivalence_in_place_and_reset_rules():
                     "b": {"steps": 2, "optimizer": "hybrid_muon", "scheduler": "constant"},
                 },
             },
-            effective_budget=4,
+            total_steps=4,
         )
 
     # Root HybridMuon LR must satisfy >= 1e-8 even in phased compilation, while phase anchors may reach 0.0.
     with pytest.raises(ValueError, match="optim.optimizer_params.lr"):
-        compile_optim_phase_plan(
+        compile_optim_plan(
             {
                 "optimizer": "hybrid_muon",
                 "optimizer_params": {"lr": 0.0},
                 "phases": {"a": {"steps": 2, "scheduler": "constant"}},
             },
-            effective_budget=2,
+            total_steps=2,
         )
-    zero_anchor_plan = compile_optim_phase_plan(
+    zero_anchor_plan = compile_optim_plan(
         {
             "optimizer": "hybrid_muon",
             "optimizer_params": {"lr": 1e-3},
@@ -382,7 +382,7 @@ def test_phased_plan_dsl_equivalence_in_place_and_reset_rules():
                 "b": {"steps": 2, "optimizer_params": {"lr": 0.0}, "scheduler": "constant"},
             },
         },
-        effective_budget=4,
+        total_steps=4,
     )
     assert zero_anchor_plan.lr_at(2) == 0.0
 
@@ -421,39 +421,39 @@ def test_phased_hybrid_layout_hash_and_all_four_fork_combinations():
 
     # Native-only plan never calls no_muon hooks and omits hybrid_layout_hash.
     m_native = _Model()
-    native_plan = compile_optim_phase_plan(
+    native_plan = compile_optim_plan(
         {
             "optimizer": "adamw",
             "optimizer_params": {"lr": 1e-3, "weight_decay": 0.01},
             "phases": {"a": {"steps": 4, "scheduler": "constant"}, "b": {"steps": 4, "scheduler": "constant"}},
         },
-        effective_budget=8,
+        total_steps=8,
     )
     native_layout = ParamGroupLayout.from_model(m_native, include_hybrid=native_plan.has_hybrid_muon)
     assert m_native.muon_hook_calls == 0
     assert native_layout.hybrid is None
-    ctrl_native = OptimPhaseController.from_fresh(native_plan, native_layout)
+    ctrl_native = OptimController.from_fresh(native_plan, native_layout)
     for _ in range(2):
         (m_native.w.sum() + m_native.b.sum()).backward()
         ctrl_native.step()
-        ctrl_native.after_update()
+        ctrl_native.step_once()
         ctrl_native.zero_grad()
-    native_ps = ctrl_native.phase_state_dict()
+    native_ps = ctrl_native.plan_state_dict()
     assert "hybrid_layout_hash" not in native_ps
 
     # Fork 1: Native parent -> Native child.
-    ctrl_f1 = OptimPhaseController.from_checkpoint(
+    ctrl_f1 = OptimController.from_checkpoint(
         native_plan,
         native_layout,
         optimizer_state=ctrl_native.optimizer.state_dict(),
-        phase_state=native_ps,
+        plan_state=native_ps,
         global_step=2,
         allow_future_edit=True,
     )
-    assert "hybrid_layout_hash" not in ctrl_f1.phase_state_dict()
+    assert "hybrid_layout_hash" not in ctrl_f1.plan_state_dict()
 
     # Fork 2: Native parent -> Hybrid child (future hybrid stage).
-    child_hybrid_plan = compile_optim_phase_plan(
+    child_hybrid_plan = compile_optim_plan(
         {
             "optimizer": "adamw",
             "optimizer_params": {"lr": 1e-3, "weight_decay": 0.01},
@@ -467,25 +467,25 @@ def test_phased_hybrid_layout_hash_and_all_four_fork_combinations():
                 },
             },
         },
-        effective_budget=8,
+        total_steps=8,
     )
     hybrid_layout = ParamGroupLayout.from_model(m_native, include_hybrid=True)
-    ctrl_f2 = OptimPhaseController.from_checkpoint(
+    ctrl_f2 = OptimController.from_checkpoint(
         child_hybrid_plan,
         hybrid_layout,
         optimizer_state=ctrl_native.optimizer.state_dict(),
-        phase_state=native_ps,
+        plan_state=native_ps,
         global_step=2,
         allow_future_edit=True,
     )
     # Even while native leaf 'a' is active, child's own save emits hybrid_layout_hash!
-    ps_f2 = ctrl_f2.phase_state_dict()
+    ps_f2 = ctrl_f2.plan_state_dict()
     assert ps_f2["hybrid_layout_hash"] == hybrid_layout.hybrid_layout_hash
     # Advance across boundary into HybridMuon phase 'b'.
     for _ in range(2):
         (m_native.w.sum() + m_native.b.sum()).backward()
         ctrl_f2.step()
-        ctrl_f2.after_update()
+        ctrl_f2.step_once()
         ctrl_f2.zero_grad()
     assert isinstance(ctrl_f2.optimizer, HybridMuon)
 
@@ -493,27 +493,27 @@ def test_phased_hybrid_layout_hash_and_all_four_fork_combinations():
     # Reconstruct parent hybrid layout and validate BOTH hashes before dropping hybrid stage.
     bad_ps = dict(ps_f2, hybrid_layout_hash="deadbeef")
     with pytest.raises(ValueError, match="hybrid_layout_hash mismatch"):
-        validate_phase_checkpoint_state(
+        validate_plan_checkpoint_state(
             requested_plan=native_plan,
             param_group_names_hash=hybrid_layout.param_group_names_hash,
-            phase_state=bad_ps,
+            plan_state=bad_ps,
             global_step=2,
             allow_future_edit=True,
             hybrid_layout_hash=hybrid_layout.hybrid_layout_hash,
         )
-    ctrl_f3 = OptimPhaseController.from_checkpoint(
+    ctrl_f3 = OptimController.from_checkpoint(
         native_plan,
         hybrid_layout,
         optimizer_state=ctrl_native.optimizer.state_dict(),
-        phase_state=ps_f2,
+        plan_state=ps_f2,
         global_step=2,
         allow_future_edit=True,
     )
     # Child is native-only -> emits only 4 native keys on its next save!
-    assert "hybrid_layout_hash" not in ctrl_f3.phase_state_dict()
+    assert "hybrid_layout_hash" not in ctrl_f3.plan_state_dict()
 
     # Fork 4: Hybrid parent -> Hybrid child (active hybrid with in-place patch).
-    child_hybrid_2 = compile_optim_phase_plan(
+    child_hybrid_2 = compile_optim_plan(
         {
             "optimizer": "adamw",
             "optimizer_params": {"lr": 1e-3, "weight_decay": 0.01},
@@ -527,13 +527,13 @@ def test_phased_hybrid_layout_hash_and_all_four_fork_combinations():
                 },
             },
         },
-        effective_budget=8,
+        total_steps=8,
     )
-    ctrl_f4 = OptimPhaseController.from_checkpoint(
+    ctrl_f4 = OptimController.from_checkpoint(
         child_hybrid_2,
         hybrid_layout,
         optimizer_state=ctrl_f2.optimizer.state_dict(),
-        phase_state=ctrl_f2.phase_state_dict(),
+        plan_state=ctrl_f2.plan_state_dict(),
         global_step=4,
         allow_future_edit=True,
     )

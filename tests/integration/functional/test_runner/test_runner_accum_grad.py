@@ -7,13 +7,13 @@ import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader, TensorDataset
 
-from qqtools.plugins.qpipeline.entry_utils.scheduler import qWarmupScheduler
 from qqtools.plugins.qpipeline.entry_utils.type_qconfig import EarlyStopConfig, RunnerConfig
 from qqtools.plugins.qpipeline.runner.agent import RunningAgent
 from qqtools.plugins.qpipeline.runner.contracts import EarlyStopDecision, EventListenerBindings, ObserverBindings
 from qqtools.plugins.qpipeline.runner.hooks import RunnerHooks
 from qqtools.plugins.qpipeline.runner.runner import train_runner
 from qqtools.plugins.qpipeline.runner.runner_utils.ckp_manager import CheckpointPlugin, CheckpointPolicy
+from qqtools.plugins.qpipeline.runner.runner_utils.optim_runtime import BoundRuntime
 from qqtools.plugins.qpipeline.runner.runner_utils.types import RunConfig, RunMode
 from qqtools.plugins.qpipeline.task.qtask import qTaskBase
 
@@ -109,6 +109,10 @@ class DummyScheduler:
         self.warmup_calls += 1
 
     def step_after_optimizer_update(self):
+        self.optimizer_update_calls += 1
+        self.step_warmup()
+
+    def step(self):
         self.optimizer_update_calls += 1
         self.step_warmup()
 
@@ -390,8 +394,11 @@ def test_scheduler_warmup_counts_optimizer_steps_under_accumulation():
         model=model,
         task=task,
         loss_fn=loss_fn,
-        optimizer=optimizer,
-        scheduler=scheduler,
+        optim_runtime=BoundRuntime(
+            optimizer=optimizer,
+            scheduler=scheduler,
+            step_on="optimizer_step",
+        ),
         config=RunConfig(run_mode=RunMode.EPOCH, max_epochs=1, eval_interval=10, accum_grad=2),
         device=torch.device("cpu"),
     )
@@ -407,12 +414,7 @@ def test_train_batch_events_report_post_step_lr_for_optimizer_step_scheduler():
     model = TinyModel()
     optimizer = optim.SGD(model.parameters(), lr=0.1)
     loss_fn = nn.MSELoss()
-    scheduler = qWarmupScheduler(
-        optimizer=optimizer,
-        warmup_steps=0,
-        warmup_factor=1.0,
-        main_scheduler=optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.5),
-    )
+    scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.5)
     batch_end_lrs = []
     progress_lrs = []
     observers = ObserverBindings()
@@ -424,8 +426,11 @@ def test_train_batch_events_report_post_step_lr_for_optimizer_step_scheduler():
         model=model,
         task=task,
         loss_fn=loss_fn,
-        optimizer=optimizer,
-        scheduler=scheduler,
+        optim_runtime=BoundRuntime(
+            optimizer=optimizer,
+            scheduler=scheduler,
+            step_on="optimizer_step",
+        ),
         config=RunConfig(run_mode=RunMode.STEP, max_steps=3, eval_interval=10, accum_grad=1, print_freq=1),
         device=torch.device("cpu"),
         observers=observers,
@@ -442,12 +447,7 @@ def test_train_batch_events_mix_pre_and_post_step_lr_under_accumulation():
     model = TinyModel()
     optimizer = optim.SGD(model.parameters(), lr=0.1)
     loss_fn = nn.MSELoss()
-    scheduler = qWarmupScheduler(
-        optimizer=optimizer,
-        warmup_steps=0,
-        warmup_factor=1.0,
-        main_scheduler=optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.5),
-    )
+    scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.5)
     batch_end_lrs = []
     progress_lrs = []
     observers = ObserverBindings()
@@ -459,8 +459,11 @@ def test_train_batch_events_mix_pre_and_post_step_lr_under_accumulation():
         model=model,
         task=task,
         loss_fn=loss_fn,
-        optimizer=optimizer,
-        scheduler=scheduler,
+        optim_runtime=BoundRuntime(
+            optimizer=optimizer,
+            scheduler=scheduler,
+            step_on="optimizer_step",
+        ),
         config=RunConfig(run_mode=RunMode.STEP, max_steps=2, eval_interval=10, accum_grad=2, print_freq=1),
         device=torch.device("cpu"),
         observers=observers,
@@ -477,33 +480,22 @@ def test_train_batch_events_do_not_report_early_lr_change_for_valid_end_schedule
     model = TinyModel()
     optimizer = optim.SGD(model.parameters(), lr=0.1)
     loss_fn = nn.MSELoss()
-    scheduler = qWarmupScheduler(
-        optimizer=optimizer,
-        warmup_steps=0,
-        warmup_factor=1.0,
-        main_scheduler=optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.5),
-        step_on="valid_end",
-    )
+    scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.5)
     batch_end_lrs = []
     observers = ObserverBindings()
     observers.bind("train_boundary", lambda fact: batch_end_lrs.append(fact.lr))
     observers.freeze()
-    listeners = EventListenerBindings()
-    listeners.bind(
-        "validation",
-        lambda context: scheduler.step_main(metrics=context.evaluation.target_value("val_metric")),
-    )
-    listeners.freeze()
-
     agent = RunningAgent(
         model=model,
         task=task,
         loss_fn=loss_fn,
-        optimizer=optimizer,
-        scheduler=scheduler,
+        optim_runtime=BoundRuntime(
+            optimizer=optimizer,
+            scheduler=scheduler,
+            step_on="valid_end",
+        ),
         config=RunConfig(run_mode=RunMode.STEP, max_steps=4, eval_interval=2, accum_grad=1, print_freq=1),
         device=torch.device("cpu"),
-        event_listeners=listeners,
         observers=observers,
     )
     agent.run()

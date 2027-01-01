@@ -2,30 +2,35 @@
 doc_type: adr
 adr_id: ADR-QPIPELINE-0012
 status: accepted
-updated_at: 2026-12-31
+updated_at: 2027-01-01
 ---
 
-# ADR-QPIPELINE-0012: Stage-local arrow DSL, flat lowering, and strict phased-config boundaries
+# ADR-QPIPELINE-0012: Unified declarative optimization plan and lowering boundaries
 
 Multi-stage annealing with optimizer switches combines two orthogonal concerns:
 stage-level optimization state (`optimizer`, `optimizer_params`, `reset_optimizer`,
 `ema_decay`, stage budget) and intra-stage learning-rate curves. Keeping
 stage state in ordered `optim.phases.<stage>` mappings while allowing each stage's
-`scheduler` to use the existing 5-verb WSD arrow DSL preserves `$BASE` partial
+`scheduler` to use the 5-verb WSD arrow DSL preserves `$BASE` partial
 overrides, dotted CLI sweeps, and backtracking-free Draft-07 schema validation
 without introducing a nested string language or a second `optim.stages` namespace.
-Top-level `optim.scheduler` arrow syntax remains a mutually exclusive single-stage
-shortcut compiling through the exact same lowering pipeline.
+Top-level shorthand schedules (`null`/`constant`, `cosine`, `linear`,
+`one_minus_sqrt`, `expr`, `step`, `multi_step`, plus `warmup_params`) and
+top-level `optim.scheduler` arrow syntax are mutually exclusive shortcuts that
+compile through the exact same lowering pipeline.
 
-Compilation resolves constraints in deterministic passes and lowers every syntax
-form into the existing flat immutable `OptimPhasePlan` rather than introducing a
-runtime DAG or parent-stage checkpoint metadata. Because every update step has
+Compilation resolves constraints in deterministic passes and lowers every
+declarative YAML syntax form into one flat immutable `OptimPlan` executed by
+`OptimController` rather than maintaining a parallel runtime scheduler path, a
+runtime DAG, or parent-stage checkpoint metadata. Because every update step has
 one active leaf and deterministic transitions from `(plan, completed_steps)`,
-flat lowering preserves v1 checkpoint compatibility (L0), name-agnostic
-`plan_digest` equivalence across compact and expanded configs, zero added
-training collectives, and [ADR-QPIPELINE-0007](0007-train-batch-context-and-phase-boundary.md)
+flat lowering preserves name-agnostic `plan_digest` equivalence across compact
+and expanded configs, zero added training collectives, and
+[ADR-QPIPELINE-0007](0007-train-batch-context-and-phase-boundary.md)
 single-clock phase identity (an equivalent flat config has no parent stage to
-derive).
+derive). Checkpoints record top-level `qqtools_version` and
+`optim_runtime_kind` (`"plan"` or `"bound"`, split by optimizer ownership) with
+`optim_plan_state` for plan runs and `state` as the sole persisted clock.
 
 When a stage omits outer `steps` and `until`, an all-explicit inner DSL
 normalizes to `Fixed(sum(inner))` so users do not duplicate arithmetic across
@@ -46,12 +51,12 @@ rejecting invalid non-arrow root `scheduler` values alongside `optim.phases`,
 and rejecting duplicate explicit keys within the same qConfig YAML mapping
 eliminate silent shadowing and parser drift.
 
-Phased optimizer support admits `adamw`, `adam`, `sgd`, and built-in
-`hybrid_muon` (which defines a dedicated state, group-role, and conditional
-`hybrid_layout_hash` contract while preserving v1 checkpoint compatibility for
-native-only plans). Additional optimizers remain excluded until they receive
-dedicated state contracts: on PyTorch 2.8, `RMSprop` raises `KeyError` on
-in-place `momentum: 0 -> >0` or `centered: False -> True` and retains dormant
-buffers in reverse, while `Adagrad` allocates non-empty state at construction
-(conflicting with empty-state fresh checkpoint validation) and applies an
-internal `lr_decay` effective-LR divisor.
+Declarative optimizer support in `OptimPlan` admits `adamw`, `adam`, `sgd`,
+`rmsprop`, and built-in `hybrid_muon` (which defines a dedicated state,
+group-role, and conditional `hybrid_layout_hash` contract). For `rmsprop`,
+toggling `momentum` between `0` and `> 0` or toggling `centered` requires
+`reset_optimizer: true`, preventing PyTorch 2.8 `KeyError` crashes and dormant
+state buffers on in-place transitions. `adagrad` remains excluded from
+declarative plans and is available only through direct Python injection because
+it allocates non-empty state at construction (conflicting with empty-state fresh
+checkpoint validation) and applies an internal `lr_decay` effective-LR divisor.

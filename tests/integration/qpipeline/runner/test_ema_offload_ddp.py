@@ -186,7 +186,7 @@ def test_ema_evaluation_preserves_ddp_gradient_sync(tmp_path):
 
 
 def _placement_ddp_worker(rank, init_file):
-    from qqtools.plugins.qpipeline.runner.runner_utils.optim_setup import OptimSetup, verify_ddp_startup_agreement
+    from qqtools.plugins.qpipeline.runner.runner_utils.optim_runtime import OptimSession, verify_ddp_startup_agreement
     from qqtools.plugins.qpipeline.runner.runner_utils.types import RunMode
 
     dist.init_process_group(
@@ -213,7 +213,7 @@ def _placement_ddp_worker(rank, init_file):
 
         # Verify DDP startup_descriptor rejects mismatched logical placement across ranks.
         args = {"optim": {"optimizer": "adamw", "optimizer_params": {"lr": 1e-2}, "ema_params": {"ema": True}}}
-        setup = OptimSetup(args)
+        setup = OptimSession(args)
         cfg = RunConfig(
             device=torch.device("cpu"),
             distributed=True,
@@ -237,7 +237,7 @@ def _placement_ddp_worker(rank, init_file):
             ema_model=rank_ema,
             auto_offload=False,
         )
-        assert desc[14][-1] == (("empty", None) if rank == 0 else ("cpu", None))
+        assert desc[13][-1] == (("empty", None) if rank == 0 else ("cpu", None))
         with pytest.raises(RuntimeError, match="DDP startup_descriptor mismatch"):
             verify_ddp_startup_agreement(desc, distributed=True)
     finally:
@@ -249,7 +249,7 @@ def test_ddp_independent_ema_eval_and_placement_agreement(tmp_path):
 
 
 def _gpu_placement_ddp_worker(rank, init_file):
-    from qqtools.plugins.qpipeline.runner.runner_utils.optim_setup import OptimSetup, verify_ddp_startup_agreement
+    from qqtools.plugins.qpipeline.runner.runner_utils.optim_runtime import OptimSession, verify_ddp_startup_agreement
     from qqtools.plugins.qpipeline.runner.runner_utils.types import RunMode
 
     torch.cuda.set_device(rank)
@@ -272,7 +272,7 @@ def _gpu_placement_ddp_worker(rank, init_file):
                 "ema_params": {"ema": True, "device": "model"},
             }
         }
-        setup_model = OptimSetup(args_model)
+        setup_model = OptimSession(args_model)
         cfg = RunConfig(
             device=device,
             distributed=True,
@@ -295,7 +295,7 @@ def _gpu_placement_ddp_worker(rank, init_file):
             ema_model=ema_gpu,
             auto_offload=False,
         )
-        assert desc_model[14][-1] == ("model", None)
+        assert desc_model[13][-1] == ("model", None)
         verify_ddp_startup_agreement(desc_model, distributed=True)
 
         # Train, update GPU EMA, run real independent GPU EMA evaluation (0 swap collectives), verify post-eval sync.
@@ -326,7 +326,7 @@ def _gpu_placement_ddp_worker(rank, init_file):
 
         # Verify CPU vs local GPU EMA placement disagreement fails fast across ranks.
         args_default = {"optim": {"optimizer": "adamw", "optimizer_params": {"lr": 1e-2}, "ema_params": {"ema": True}}}
-        setup_default = OptimSetup(args_default)
+        setup_default = OptimSession(args_default)
         rank_ema = qEMA(ddp.module, decay=0.5, device="cpu") if rank == 0 else ema_gpu
         desc_mismatch = setup_default.startup_descriptor(
             config=cfg,
@@ -340,7 +340,7 @@ def _gpu_placement_ddp_worker(rank, init_file):
             ema_model=rank_ema,
             auto_offload=False,
         )
-        assert desc_mismatch[14][-1] == (("cpu", None) if rank == 0 else ("model", None))
+        assert desc_mismatch[13][-1] == (("cpu", None) if rank == 0 else ("model", None))
         with pytest.raises(RuntimeError, match="DDP startup_descriptor mismatch"):
             verify_ddp_startup_agreement(desc_mismatch, distributed=True)
     finally:

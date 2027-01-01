@@ -3,6 +3,7 @@ Test cases for runner2.py - Unified Training Runner
 """
 
 import argparse
+import copy
 import json
 import tempfile
 from pathlib import Path
@@ -17,7 +18,7 @@ import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader, TensorDataset
 
-from qqtools.plugins.qpipeline.entry_utils.scheduler import qWarmupScheduler
+import qqtools as qt
 from qqtools.plugins.qpipeline.qlogger import qLogger
 from qqtools.plugins.qpipeline.runner import runner as runner_module
 from qqtools.plugins.qpipeline.runner.contracts import (
@@ -37,6 +38,7 @@ from qqtools.plugins.qpipeline.runner.runner import (
 )
 from qqtools.plugins.qpipeline.runner.runner_utils.ckp_manager import CheckpointPlugin, CheckpointPolicy
 from qqtools.plugins.qpipeline.runner.runner_utils.evaluation import EvaluationResult, ModelEvaluation, StageEvaluation
+from qqtools.plugins.qpipeline.runner.runner_utils.optim_runtime import BoundRuntime
 from qqtools.plugins.qpipeline.runner.runner_utils.types import RunConfig, RunMode, RunningState
 from qqtools.plugins.qpipeline.types import Stage
 from qqtools.torch.ddp import BalancedBatchSampler
@@ -1089,6 +1091,7 @@ class TestTrainRunner:
                 loss_fn=loss_fn,
                 optimizer=optimizer,
                 scheduler=scheduler,
+                scheduler_step_on="optimizer_step",
                 args=self.args,
                 max_epochs=2,
                 eval_interval=1,
@@ -1113,11 +1116,15 @@ class TestTrainRunner:
                 T_max=(total_epochs - warmup_epochs) * len(task.train_loader),
                 eta_min=0.0001,
             )
-            scheduler = qWarmupScheduler(
-                optimizer=optimizer,
-                warmup_steps=warmup_steps,
-                warmup_factor=0.1,
-                main_scheduler=cosine_scheduler,
+            warmup = optim.lr_scheduler.LinearLR(
+                optimizer,
+                start_factor=0.1,
+                total_iters=warmup_steps,
+            )
+            scheduler = optim.lr_scheduler.SequentialLR(
+                optimizer,
+                schedulers=[warmup, cosine_scheduler],
+                milestones=[warmup_steps],
             )
 
             # Run for a few epochs to observe LR changes
@@ -1128,6 +1135,7 @@ class TestTrainRunner:
                 loss_fn=loss_fn,
                 optimizer=optimizer,
                 scheduler=scheduler,
+                scheduler_step_on="optimizer_step",
                 args=self.args,
                 max_epochs=max_epochs,
                 eval_interval=1,
@@ -1156,6 +1164,7 @@ class TestTrainRunner:
                 loss_fn=loss_fn,
                 optimizer=optimizer,
                 scheduler=scheduler,
+                scheduler_step_on="optimizer_step",
                 args=self.args,
                 max_epochs=max_epochs,
                 eval_interval=1,
@@ -1178,6 +1187,7 @@ class TestTrainRunner:
                 loss_fn=loss_fn,
                 optimizer=optimizer,
                 scheduler=scheduler,
+                scheduler_step_on="optimizer_step",
                 args=self.args,
                 max_steps=4,
                 eval_interval=3,
@@ -1190,13 +1200,7 @@ class TestTrainRunner:
     def test_train_runner_non_plateau_scheduler_can_step_on_valid_end(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             task, model, loss_fn, optimizer = self._create_training_components(lr=0.01)
-            scheduler = qWarmupScheduler(
-                optimizer=optimizer,
-                warmup_steps=0,
-                warmup_factor=1.0,
-                main_scheduler=optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.5),
-                step_on="valid_end",
-            )
+            scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.5)
 
             train_runner(
                 model=model,
@@ -1204,6 +1208,7 @@ class TestTrainRunner:
                 loss_fn=loss_fn,
                 optimizer=optimizer,
                 scheduler=scheduler,
+                scheduler_step_on="valid_end",
                 args=self.args,
                 max_steps=4,
                 eval_interval=2,
@@ -1214,10 +1219,18 @@ class TestTrainRunner:
             assert optimizer.param_groups[0]["lr"] == pytest.approx(0.01 * (0.5**2))
 
     def test_missing_target_logs_each_consumer_boundary(self):
-        task, model, loss_fn, optimizer = self._create_training_components()
+        task, model, loss_fn, _ = self._create_training_components()
         task.val_loader = None
         task.test_loader = None
-        scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min")
+        args = copy.deepcopy(self.args)
+        args.optim = qt.qDict(
+            {
+                "optimizer": "adam",
+                "optimizer_params": {"lr": 0.01},
+                "scheduler": "plateau",
+                "scheduler_params": {"mode": "min", "factor": 0.1, "patience": 1},
+            }
+        )
         logger = Mock()
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1225,9 +1238,7 @@ class TestTrainRunner:
                 model=model,
                 task=task,
                 loss_fn=loss_fn,
-                optimizer=optimizer,
-                scheduler=scheduler,
-                args=self.args,
+                args=args,
                 logger=logger,
                 max_epochs=1,
                 eval_interval=1,
@@ -1249,28 +1260,36 @@ class TestTrainRunner:
         ) in [call.args for call in logger.debug.call_args_list]
 
     def test_train_runner_with_plateau_lrscheduler(self):
-        """Test train_runner with a ReduceLROnPlateau scheduler"""
+        """Test train_runner with a declarative plateau scheduler"""
         with tempfile.TemporaryDirectory() as tmpdir:
-            task, model, loss_fn, optimizer = self._create_training_components(lr=0.01)
-
-            # Using standard PyTorch ReduceLROnPlateau
-            # We'll set a small patience to trigger reduction quickly
-            scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.1, patience=1)
+            task, model, loss_fn, _ = self._create_training_components(lr=0.01)
+            args = copy.deepcopy(self.args)
+            args.optim = qt.qDict(
+                {
+                    "optimizer": "adam",
+                    "optimizer_params": {"lr": 0.01},
+                    "scheduler": "plateau",
+                    "scheduler_params": {"mode": "min", "factor": 0.1, "patience": 1},
+                }
+            )
 
             max_epochs = 5
             train_runner(
                 model=model,
                 task=task,
                 loss_fn=loss_fn,
-                optimizer=optimizer,
-                scheduler=scheduler,
-                args=self.args,
+                args=args,
                 max_epochs=max_epochs,
                 eval_interval=1,
+                save_interval=1,
                 save_dir=tmpdir,
             )
 
-            final_lr = optimizer.param_groups[0]["lr"]
+            ckps = sorted(Path(tmpdir).glob("epoch*_step*.pt"))
+            assert ckps
+            saved = torch.load(ckps[-1], map_location="cpu", weights_only=True)
+            assert saved["optim_runtime_kind"] == "bound"
+            final_lr = saved["optimizer_state_dict"]["param_groups"][0]["lr"]
             # After some epochs, the LR should have been reduced due to plateau
             # Since patience is 1, and we run for 5 epochs, it should reduce multiple times.
             # Initial LR: 0.01
@@ -1859,13 +1878,7 @@ class TestWarmupAvgBankReset:
 
     def _build_agent_with_warmup(self, warmup_steps: int) -> RunningAgent:
         optimizer = optim.Adam(self.model.parameters(), lr=0.001)
-        main_scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=100)
-        scheduler = qWarmupScheduler(
-            optimizer=optimizer,
-            warmup_steps=warmup_steps,
-            warmup_factor=0.1,
-            main_scheduler=main_scheduler,
-        )
+        scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=100)
         config = RunConfig(
             run_mode=RunMode.STEP,
             max_steps=100,
@@ -1876,8 +1889,12 @@ class TestWarmupAvgBankReset:
             model=self.model,
             task=self.task,
             loss_fn=self.loss_fn,
-            optimizer=optimizer,
-            scheduler=scheduler,
+            optim_runtime=BoundRuntime(
+                optimizer=optimizer,
+                scheduler=scheduler,
+                step_on="optimizer_step",
+            ),
+            warmup_reset_step=warmup_steps if warmup_steps > 0 else None,
             config=config,
             device=self.device,
         )
@@ -1907,11 +1924,8 @@ class TestWarmupAvgBankReset:
     def test_warmup_reset_guard_disables_after_warmup_ends(self):
         agent = self._build_agent_with_warmup(warmup_steps=3)
 
-        # Simulate warmup steps by advancing scheduler
-        for _ in range(3):
-            agent.scheduler.step_after_optimizer_update()
-
-        assert agent.scheduler.current_step >= agent.scheduler.warmup_steps
+        # Simulate warmup steps by advancing completed optimizer step count
+        agent.state.global_step = 3
 
         agent._reset_avg_after_warmup()
         assert agent._should_reset_avg_after_warmup is False
@@ -1925,8 +1939,7 @@ class TestWarmupAvgBankReset:
         assert agent.train_avg_bank.avgMeters  # non-empty
 
         # Advance past warmup
-        for _ in range(2):
-            agent.scheduler.step_after_optimizer_update()
+        agent.state.global_step = 2
 
         agent._reset_avg_after_warmup()
 
@@ -1937,8 +1950,7 @@ class TestWarmupAvgBankReset:
         agent = self._build_agent_with_warmup(warmup_steps=5)
 
         # Only advance 2 steps — still in warmup
-        for _ in range(2):
-            agent.scheduler.step_after_optimizer_update()
+        agent.state.global_step = 2
 
         agent.train_avg_bank.add("loss", 1.0, 1.0)
 
@@ -1964,8 +1976,7 @@ class TestWarmupAvgBankReset:
         agent.interval_avg_bank.add("mae", 3.0, 4.0)
         agent.train_tensor_bank.add({"pred": torch.tensor([[1.0], [2.0]])})
 
-        for _ in range(2):
-            agent.scheduler.step_after_optimizer_update()
+        agent.state.global_step = 2
 
         agent._reset_avg_after_warmup()
 

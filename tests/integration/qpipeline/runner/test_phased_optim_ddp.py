@@ -17,12 +17,12 @@ from torch.nn.parallel import DistributedDataParallel
 
 import qqtools as qt
 from qqtools.plugins.qpipeline import BatchContext
-from qqtools.plugins.qpipeline.entry_utils.phased_optim import OptimPhaseController
+from qqtools.plugins.qpipeline.entry_utils.no_decay import unwrap_logical_model
+from qqtools.plugins.qpipeline.entry_utils.optim_plan import OptimController
 from qqtools.plugins.qpipeline.entry_utils.qema import qEMA
 from qqtools.plugins.qpipeline.runner.agent import RunningAgent
 from qqtools.plugins.qpipeline.runner.contracts import BoundaryDispatchError
 from qqtools.plugins.qpipeline.runner.runner import train_runner
-from qqtools.plugins.qpipeline.runner.runner_utils.optim_setup import unwrap_logical_model
 from tests.helpers.qpipeline import TinyTask
 
 pytestmark = pytest.mark.integration
@@ -88,13 +88,10 @@ _RESUMED_TRACE = _LOSS_SCHEMA + _LAST_TWO_STEPS
 _FOUR_STEP_TRACE = _LOSS_SCHEMA + _LOSS_COUNTS * 2 + _SAVE_COLLECTIVES + _LAST_TWO_STEPS
 
 
-def _assert_startup_descriptor(descriptor, *, expected_mode: str) -> None:
-    assert descriptor[0] == expected_mode
-    assert descriptor[-2] is None
-    if expected_mode == "phased":
-        assert isinstance(descriptor[-3], bool)
-    else:
-        assert descriptor[-3] is None
+def _assert_startup_descriptor(descriptor, *, expected_mode: str = "plan") -> None:
+    assert isinstance(descriptor[0], tuple) and descriptor[0][0] == expected_mode
+    if expected_mode == "plan":
+        assert isinstance(descriptor[0][3], bool)
     runner_controls = descriptor[-1]
     assert isinstance(runner_controls, dict)
     assert set(runner_controls) == {"clip_grad", "print_freq", "ddp_eval_dedup", "task_cache", "best", "early_stop"}
@@ -157,6 +154,7 @@ def _check_failures(rank, root, model):
             options["eval_interval"] = "1epoch" if rank else 3
         if case == "scheduler_suffix":
             options = {"max_epochs": 2}
+            args.optim.scheduler = "cosine"
             args.optim.scheduler_params = qt.qDict({"T_max": "1epoch" if rank else 3})
         if case == "phase_suffix":
             assert len(task.train_loader) == 3
@@ -164,9 +162,12 @@ def _check_failures(rank, root, model):
         if case == "profiler" and rank:
             options["use_profiler"] = True
         if case == "ema_offload":
+            args.optim.ema_params = qt.qDict({"ema": True, "ema_decay": 0.99})
             options.update(ema_model=qEMA(unwrap_logical_model(model)), auto_offload=bool(rank))
         if case == "ema_decay":
-            options.update(ema_model=qEMA(unwrap_logical_model(model), decay=0.9 if rank else 0.5))
+            decay = 0.9 if rank else 0.5
+            args.optim.ema_params = qt.qDict({"ema": True, "ema_decay": decay})
+            options.update(ema_model=qEMA(unwrap_logical_model(model), decay=decay))
         if case == "clip_grad":
             options["clip_grad"] = 10.0 if rank else 0.01
         if case == "print_freq" and rank:
@@ -181,7 +182,7 @@ def _check_failures(rank, root, model):
             args.runner.early_stop = qt.qDict({"enabled": True, "patience": 3, "target": "val_metric"})
         if case == "standard_progress":
             args.ckp_file = str(root / "standard" / ("epoch1_step4.pt" if rank else "epoch0_step2.pt"))
-            match = "standard_restore"
+            match = "restore_descriptor"
         if case == "observation":
             error, match = BoundaryDispatchError, "training observation setup failed on rank 1"
             if rank:
@@ -243,7 +244,7 @@ def _check_profiler_failure(rank, root, model):
 
 
 def _check_save_failure(rank, root, model):
-    original = OptimPhaseController.phase_state_dict
+    original = OptimController.plan_state_dict
 
     def mismatched_groups(controller):
         if rank == 1:
@@ -251,11 +252,11 @@ def _check_save_failure(rank, root, model):
         return original(controller)
 
     with (
-        patch.object(OptimPhaseController, "phase_state_dict", mismatched_groups),
+        patch.object(OptimController, "plan_state_dict", mismatched_groups),
         patch.object(dist, "broadcast_object_list", side_effect=AssertionError("unexpected save broadcast")),
     ):
         with pytest.raises(
-            RuntimeError, match="phase validation failed on rank 1: RuntimeError: Optimizer param_groups count mismatch"
+            RuntimeError, match="plan validation failed on rank 1: RuntimeError: Optimizer param_groups count mismatch"
         ):
             _run(root, _args(rank), model, _Task(32), max_steps=4)
     assert not list(root.glob("*.pt"))
@@ -311,16 +312,14 @@ def _trajectory(rank, root, phased, restore=None, phases=None):
     def gather(output, value, *a, **kw):
         if (
             isinstance(value, tuple)
-            and len(value) == 2
-            and isinstance(value[0], tuple)
-            and len(value[0]) == 11
-            and isinstance(value[1], dict)
+            and len(value) == 7
+            and value[0] in ("fresh", "resume", "fork")
+            and isinstance(value[5], tuple)
+            and value[5][0] in ("plan", "bound")
         ):
-            assert "best_metric" in value[1]
-            descriptors.append(value[0])
-        elif isinstance(value, tuple) and value and value[0] in ("phased", "standard"):
+            assert isinstance(value[6], dict) and "best_metric" in value[6]
             descriptors.append(value)
-        elif isinstance(value, tuple) and len(value) == 11:
+        elif isinstance(value, tuple) and value and isinstance(value[0], tuple) and value[0][0] in ("plan", "bound"):
             descriptors.append(value)
         return original_gather(output, value, *a, **kw)
 
@@ -331,13 +330,12 @@ def _trajectory(rank, root, phased, restore=None, phases=None):
     with patch.object(RunningAgent, "_training_loop", traced_loop), patch.object(dist, "all_gather_object", gather):
         result = _run(root, args, model, task, max_steps=4)
     assert result["final_step"] == 4
-    assert len(descriptors) == (2 if phased else 1)
-    _assert_startup_descriptor(descriptors[0], expected_mode="phased" if phased else "standard")
-    if phased:
-        assert len(descriptors[1]) == 11
-        assert descriptors[1][0] == ("resume" if restore else "fresh")
-        if restore:
-            assert descriptors[1][3:7] == (0, 2, 2, 1)
+    assert len(descriptors) == 2
+    _assert_startup_descriptor(descriptors[0], expected_mode="plan")
+    assert descriptors[1][0] == ("resume" if restore else "fresh")
+    if restore:
+        assert descriptors[1][2:5] == (0, 2, 2)
+        assert descriptors[1][5][2] == 1
     return model, task.steps, calls
 
 
@@ -348,12 +346,12 @@ def _check_standard_suffix_restore_retry(rank, root):
     seed_args = _args(rank, phased=False)
     seed_args.optim.scheduler = "cosine"
     seed_args.optim.scheduler_params = qt.qDict({"T_max": "1epoch"})
-    assert _run(seed_dir, seed_args, seed_model, _Task(32), max_steps=2, save_interval=2)["final_step"] == 2
+    assert _run(seed_dir, seed_args, seed_model, _Task(32), max_steps=4, save_interval=2)["final_step"] == 4
     valid_ckp = seed_dir / "epoch0_step2.pt"
     corrupt_ckp = root / "suffix_corrupt.pt"
     if rank == 0:
         payload = torch.load(valid_ckp, map_location="cpu", weights_only=True)
-        payload.pop("scheduler_state_dict")
+        payload.pop("optim_plan_state")
         torch.save(payload, corrupt_ckp)
     dist.barrier()
 
@@ -372,7 +370,7 @@ def _check_standard_suffix_restore_retry(rank, root):
         root / "suffix_retry_ok", retry_args, DistributedDataParallel(nn.Linear(6, 1)), _Task(32), max_steps=4
     )
     assert result["final_step"] == 4
-    assert retry_args.optim.scheduler_params["T_max"] == 3
+    assert retry_args.optim.scheduler_params["T_max"] == "1epoch"
 
 
 def _worker(rank, directory):
@@ -402,14 +400,14 @@ def _worker(rank, directory):
             final = read(root / "epoch1_step4.pt")
             restored = read(root / "resumed" / "epoch1_step4.pt")
             torch.testing.assert_close(final["optimizer_state_dict"], restored["optimizer_state_dict"], rtol=0, atol=0)
-            assert final["optim_phase_state"] == restored["optim_phase_state"]
+            assert final["optim_plan_state"] == restored["optim_plan_state"]
             metric = read(boundary)
             metric["best_model_state_dict"]["best_metric"] = 0.125
             metric["state"]["best_monitored_metric"] = 0.125
             metric["state"]["best_monitored_key"] = metric["best_model_state_dict"]["target"]
             torch.save(metric, root / "metric.pt")
             parent = read(boundary)
-            parent["optim_phase_state"]["plan"]["phases"][1]["end_lr"] = 0.001
+            parent["optim_plan_state"]["plan"]["phases"][1]["end_lr"] = 0.001
             torch.save(parent, root / "different.pt")
         dist.barrier()
         _check_failures(rank, root, model)
@@ -523,11 +521,8 @@ def test_two_rank_one_minus_sqrt_expr_and_runtime_failure(tmp_path):
 
 
 def _standard_warmup_and_restore_worker(rank, directory):
-    from qqtools.plugins.qpipeline.entry_utils.scheduler import get_cosine_annealing_lr, get_step_lr, qWarmupScheduler
-    from qqtools.plugins.qpipeline.runner.runner_utils.optim_setup import (
-        build_standard_restore_scheduler_descriptor,
-        verify_ddp_standard_restore_agreement,
-    )
+    from qqtools.plugins.qpipeline.entry_utils.scheduler import PlateauPolicy, PlateauSpec
+    from qqtools.plugins.qpipeline.runner.runner_utils.optim_runtime import BoundRuntime, verify_ddp_restore_agreement
     from qqtools.plugins.qpipeline.runner.runner_utils.types import RunningState
 
     root = Path(directory)
@@ -554,86 +549,92 @@ def _standard_warmup_and_restore_worker(rank, directory):
         assert len(task.train_loader) == n_batches
         args = _args(rank, phased=False)
         args.optim.scheduler = "cosine"
-        args.optim.scheduler_params = qt.qDict({"T_max": 10})
-        args.optim.warmup_params = qt.qDict({"warmup_epochs": 2, "warmup_factor": 0.5})
+        args.optim.scheduler_params = qt.qDict({"T_max": 4})
+        args.optim.warmup_params = qt.qDict({"warmup_epochs": 1, "warmup_factor": 0.5})
         with pytest.raises(RuntimeError, match="startup_descriptor mismatch"):
-            _run(root / "warmup_len_mismatch", args, model, task, max_steps=4)
+            _run(root / "warmup_len_mismatch", args, model, task, max_steps=10)
 
-        # 2. Standard restore agreement catches divergent scheduler type, warmup progress
-        #    (including current_step==1 with LinearLR.last_epoch 1 vs 0), step_on, and group LRs.
+        # 2. Polymorphic restore agreement catches divergent plateau spec digest, dynamic state,
+        #    group LR, bound scheduler type, step_on, target, and parameter-group layout hash.
         base_state = RunningState(epoch=1, global_step=1, batch_idx_in_epoch=1)
         best_state = {"best_metric": 1.0}
 
-        def _make_sched(lr=0.01, kind="cosine", warmup_steps=2, step_on="optimizer_step"):
+        def _make_bound_runtime(
+            *,
+            use_plateau: bool = False,
+            sched_kind: str = "step",
+            step_on: str | None = "optimizer_step",
+            target: str = "val_metric",
+            patience: int = 2,
+            reverse_params: bool = False,
+        ) -> tuple[nn.Module, BoundRuntime]:
             m = nn.Linear(4, 1)
-            opt = torch.optim.SGD(m.parameters(), lr=lr)
-            main = (
-                get_cosine_annealing_lr({"T_max": 10}, opt)
-                if kind == "cosine"
-                else get_step_lr({"step_size": 2, "gamma": 0.5}, opt)
+            params = list(reversed(list(m.parameters()))) if reverse_params else list(m.parameters())
+            opt = torch.optim.SGD(params, lr=0.01)
+            if use_plateau:
+                spec = PlateauSpec(base_lr=0.01, patience=patience, target=target)
+                return m, BoundRuntime(opt, PlateauPolicy(opt, spec), step_on="valid_end", target=target)
+            sched = (
+                torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=10)
+                if sched_kind == "cosine"
+                else torch.optim.lr_scheduler.StepLR(opt, step_size=2, gamma=0.5)
             )
-            return opt, qWarmupScheduler(
-                opt, warmup_steps=warmup_steps, warmup_factor=0.5, main_scheduler=main, step_on=step_on
-            )
+            return m, BoundRuntime(opt, sched, step_on=step_on, target=target)
 
         # 2a. Scheduler type mismatch
-        _, s_type = _make_sched(kind="cosine" if rank == 0 else "step")
-        with pytest.raises(RuntimeError, match="standard_restore mismatch"):
-            verify_ddp_standard_restore_agreement(
-                "resume", base_state, best_state, True, build_standard_restore_scheduler_descriptor(s_type)
+        m_type, rt_type = _make_bound_runtime(sched_kind="cosine" if rank == 0 else "step")
+        with pytest.raises(RuntimeError, match="restore_descriptor mismatch"):
+            verify_ddp_restore_agreement(
+                rt_type, base_state, m_type, resume_mode="resume", best_model_state=best_state, distributed=True
             )
 
-        # 2b. Historical current_step==1 with LinearLR.last_epoch 1 (rank 0) vs 0 (rank 1), identical group LR
-        opt_w, s_w = _make_sched(warmup_steps=2)
-        if rank == 0:
-            opt_w.step()
-            s_w.step_after_optimizer_update()  # current_step=1, warmup.last_epoch=1, lr=0.0075
-        else:
-            s_w.current_step = 1  # current_step=1, warmup.last_epoch=0
-            opt_w.param_groups[0]["lr"] = 0.0075  # match rank 0 LR so ONLY warmup_last_epoch differs
-        desc_w = build_standard_restore_scheduler_descriptor(s_w)
-        assert desc_w[-1] == (0.0075,)
-        assert desc_w[3] == 1
-        assert desc_w[4] == (1 if rank == 0 else 0)
-        with pytest.raises(RuntimeError, match="standard_restore mismatch"):
-            verify_ddp_standard_restore_agreement("resume", base_state, best_state, True, desc_w)
+        # 2b. PlateauSpec digest mismatch
+        m_plat, rt_plat = _make_bound_runtime(use_plateau=True, patience=2 if rank == 0 else 5)
+        with pytest.raises(RuntimeError, match="restore_descriptor mismatch"):
+            verify_ddp_restore_agreement(
+                rt_plat, base_state, m_plat, resume_mode="resume", best_model_state=best_state, distributed=True
+            )
+
+        # 2b2. Plateau dynamic state & group-LR disagreement across ranks
+        m_dyn, rt_plat_dyn = _make_bound_runtime(use_plateau=True, patience=2)
+        if rank == 1:
+            rt_plat_dyn.scheduler._bad_epochs = 1
+        with pytest.raises(RuntimeError, match="restore_descriptor mismatch"):
+            verify_ddp_restore_agreement(
+                rt_plat_dyn, base_state, m_dyn, resume_mode="resume", best_model_state=best_state, distributed=True
+            )
+
+        m_lr, rt_plat_lr = _make_bound_runtime(use_plateau=True, patience=2)
+        if rank == 1:
+            for grp in rt_plat_lr.optimizer.param_groups:
+                grp["lr"] = 0.005
+        with pytest.raises(RuntimeError, match="restore_descriptor mismatch"):
+            verify_ddp_restore_agreement(
+                rt_plat_lr, base_state, m_lr, resume_mode="resume", best_model_state=best_state, distributed=True
+            )
 
         # 2c. step_on mismatch
-        _, s_step_on = _make_sched(step_on="optimizer_step" if rank == 0 else "valid_end")
-        with pytest.raises(RuntimeError, match="standard_restore mismatch"):
-            verify_ddp_standard_restore_agreement(
-                "resume", base_state, best_state, True, build_standard_restore_scheduler_descriptor(s_step_on)
+        m_so, rt_step_on = _make_bound_runtime(step_on="optimizer_step" if rank == 0 else "valid_end")
+        with pytest.raises(RuntimeError, match="restore_descriptor mismatch"):
+            verify_ddp_restore_agreement(
+                rt_step_on, base_state, m_so, resume_mode="resume", best_model_state=best_state, distributed=True
             )
 
-        # 2d. Group LR mismatch
-        _, s_lr = _make_sched(lr=0.01 if rank == 0 else 0.02)
-        with pytest.raises(RuntimeError, match="standard_restore mismatch"):
-            verify_ddp_standard_restore_agreement(
-                "resume", base_state, best_state, True, build_standard_restore_scheduler_descriptor(s_lr)
+        # 2d. scheduler_target mismatch
+        m_tgt, rt_target = _make_bound_runtime(
+            step_on="valid_end",
+            target="val_metric" if rank == 0 else "val_loss",
+        )
+        with pytest.raises(RuntimeError, match="restore_descriptor mismatch"):
+            verify_ddp_restore_agreement(
+                rt_target, base_state, m_tgt, resume_mode="resume", best_model_state=best_state, distributed=True
             )
 
-        # 2e. Main-scheduler last_epoch mismatch with identical group LR (e.g. valid_end StepLR 0 vs 1)
-        opt_m, s_m = _make_sched(lr=0.1, kind="step", warmup_steps=0, step_on="valid_end")
-        if rank == 1:
-            opt_m.step()
-            s_m.step_main()  # step_size=2 -> LR stays 0.1, last_epoch advances 0 -> 1
-        desc_m = build_standard_restore_scheduler_descriptor(s_m)
-        assert desc_m[-1] == (0.1,)
-        assert desc_m[5] == (0 if rank == 0 else 1)
-        with pytest.raises(RuntimeError, match="standard_restore mismatch"):
-            verify_ddp_standard_restore_agreement("resume", base_state, best_state, True, desc_m)
-
-        # 2f. Standard optimizer parameter-group layout hash mismatch across ranks
-        _, s_same = _make_sched(lr=0.01, kind="step", warmup_steps=0, step_on="optimizer_step")
-        desc_same = build_standard_restore_scheduler_descriptor(s_same)
-        with pytest.raises(RuntimeError, match="standard_restore mismatch"):
-            verify_ddp_standard_restore_agreement(
-                "resume",
-                base_state,
-                best_state,
-                True,
-                desc_same,
-                "hash_rank_0" if rank == 0 else "hash_rank_1",
+        # 2e. optimizer parameter-group layout hash mismatch across ranks
+        m_ord, rt_ord = _make_bound_runtime(reverse_params=(rank == 1))
+        with pytest.raises(RuntimeError, match="restore_descriptor mismatch"):
+            verify_ddp_restore_agreement(
+                rt_ord, base_state, m_ord, resume_mode="resume", best_model_state=best_state, distributed=True
             )
     finally:
         dist.destroy_process_group()
@@ -733,7 +734,7 @@ def _ctx_ddp_worker(rank, directory):
         original_all_gather_object = dist.all_gather_object
 
         def capture_descriptor(output, obj, *a, **kw):
-            if isinstance(obj, tuple) and obj and obj[0] in ("phased", "standard"):
+            if isinstance(obj, tuple) and obj and isinstance(obj[0], tuple) and obj[0][0] in ("plan", "bound"):
                 captured_descriptors.append(obj)
             return original_all_gather_object(output, obj, *a, **kw)
 
@@ -744,7 +745,7 @@ def _ctx_ddp_worker(rank, directory):
                 _run(root / "plain_rename_ok", _renamed_args(), plain_model, _Task(32), max_steps=4)["final_step"] == 4
             )
         assert len(captured_descriptors) == 1
-        _assert_startup_descriptor(captured_descriptors[0], expected_mode="phased")
+        _assert_startup_descriptor(captured_descriptors[0], expected_mode="plan")
 
         # 3. Opt-in tasks reject mismatched phase names across ranks even when plan_digest matches.
         with pytest.raises(RuntimeError, match="startup_descriptor mismatch"):
@@ -1119,7 +1120,7 @@ def test_two_rank_eval_cleanup_ddp_behaviors(tmp_path):
             process.join(timeout=5)
 
 
-def _p2_control_and_accum_worker(rank, directory):
+def _control_and_accum_worker(rank, directory):
     from qqtools.plugins.qpipeline.entry_utils.loss import DDPMeanReducedLoss, bind_training_loss
     from qqtools.plugins.qpipeline.runner.contracts import TaskValidationContext
     from qqtools.plugins.qpipeline.runner.hooks import LoopDirective, RunnerHooks
@@ -1241,15 +1242,15 @@ def _p2_control_and_accum_worker(rank, directory):
         # 4. Fresh standard scheduler mismatch caught at setup agreement (warmup and schedule params).
         sched_args = _args(rank, phased=False)
         sched_args.optim.scheduler = "cosine"
-        sched_args.optim.scheduler_params = qt.qDict({"T_max": 10})
+        sched_args.optim.scheduler_params = qt.qDict({"T_max": 2})
         sched_args.optim.warmup_params = qt.qDict({"warmup_steps": 1 if rank == 0 else 2})
-        with pytest.raises(RuntimeError, match="standard_scheduler mismatch"):
+        with pytest.raises(RuntimeError, match="startup_descriptor mismatch"):
             _run(root / "sched_mismatch", sched_args, DistributedDataParallel(nn.Linear(6, 1)), _Task(32), max_steps=4)
 
         tmax_args = _args(rank, phased=False)
         tmax_args.optim.scheduler = "cosine"
-        tmax_args.optim.scheduler_params = qt.qDict({"T_max": 10 if rank == 0 else 20, "step_on": "valid_end"})
-        with pytest.raises(RuntimeError, match="standard_scheduler mismatch"):
+        tmax_args.optim.scheduler_params = qt.qDict({"T_max": 3 if rank == 0 else 4})
+        with pytest.raises(RuntimeError, match="startup_descriptor mismatch"):
             _run(root / "tmax_mismatch", tmax_args, DistributedDataParallel(nn.Linear(6, 1)), _Task(32), max_steps=4)
 
         # 5. Non-terminal LoopDirective(end_epoch=True): matching rollover succeeds, divergent fails synchronously.
@@ -1314,7 +1315,7 @@ def _p2_control_and_accum_worker(rank, directory):
         with pytest.raises(BoundaryDispatchError, match="optimizer_step_end hook dispatch diverged across ranks"):
             div_roll_agent.run()
 
-        # 6. P2-D: DDP accum_grad > 1 exact gradient math against single-process global-sample reference.
+        # 6. DDP accum_grad > 1 exact gradient math against single-process global-sample reference.
         class VariableBatchTask(qTaskBase):
             def __init__(self, batches):
                 super().__init__()
@@ -1489,12 +1490,12 @@ def _p2_control_and_accum_worker(rank, directory):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux CPU/Gloo integration")
-def test_two_rank_p2_control_agreement_and_accum_grad(tmp_path):
-    processes = mp.spawn(_p2_control_and_accum_worker, args=(str(tmp_path),), nprocs=2, join=False)
+def test_two_rank_control_agreement_and_accum_grad(tmp_path):
+    processes = mp.spawn(_control_and_accum_worker, args=(str(tmp_path),), nprocs=2, join=False)
     deadline = time.monotonic() + 120
     try:
         while not processes.join(timeout=1):
-            assert time.monotonic() < deadline, "Two-rank P2 control/accum DDP test exceeded its deadline"
+            assert time.monotonic() < deadline, "Two-rank control/accum DDP test exceeded its deadline"
     finally:
         for process in processes.processes:
             if process.is_alive():
@@ -1512,7 +1513,10 @@ def _stage_dsl_epoch_suffix_worker(rank: int, root_str: str) -> None:
         timeout=timedelta(seconds=30),
     )
     try:
-        from qqtools.plugins.qpipeline.runner.runner_utils.optim_setup import OptimSetup, verify_ddp_startup_agreement
+        from qqtools.plugins.qpipeline.runner.runner_utils.optim_runtime import (
+            OptimSession,
+            verify_ddp_startup_agreement,
+        )
         from qqtools.plugins.qpipeline.runner.runner_utils.types import RunConfig, RunMode
 
         # Tiny 4-batch loader with accum_grad=1 => steps_per_epoch=4.
@@ -1543,7 +1547,7 @@ def _stage_dsl_epoch_suffix_worker(rank: int, root_str: str) -> None:
             rank=rank,
             device="cpu",
         )
-        setup = OptimSetup(args)
+        setup = OptimSession(args)
         desc = setup.startup_descriptor(
             config=cfg,
             task=task,
@@ -1555,8 +1559,8 @@ def _stage_dsl_epoch_suffix_worker(rank: int, root_str: str) -> None:
             inferred_steps=False,
         )
         assert setup.plan is not None
-        assert desc[-1] is None
-        assert desc[-2] is (rank == 0)
+        assert desc[0][0] == "plan"
+        assert desc[0][3] is (rank == 0)
         with pytest.raises(RuntimeError, match="startup_descriptor mismatch"):
             verify_ddp_startup_agreement(desc, distributed=True)
 
@@ -1587,7 +1591,7 @@ def _stage_dsl_epoch_suffix_worker(rank: int, root_str: str) -> None:
                 }
             }
         )
-        agree_setup = OptimSetup(compact_args if rank == 0 else flat_args)
+        agree_setup = OptimSession(compact_args if rank == 0 else flat_args)
         agree_desc = agree_setup.startup_descriptor(
             config=cfg,
             task=task,
@@ -1611,6 +1615,118 @@ def test_stage_dsl_epoch_suffix_and_batch_ctx_ddp_agreement(tmp_path):
     try:
         while not processes.join(timeout=1):
             assert time.monotonic() < deadline, "Stage DSL DDP agreement test exceeded its deadline"
+    finally:
+        for process in processes.processes:
+            if process.is_alive():
+                process.kill()
+            process.join(timeout=5)
+
+
+def _injected_scheduler_settlement_and_digest_worker(rank: int, root_str: str) -> None:
+    from qqtools.plugins.qpipeline.entry_utils.scheduler import PlanScheduler, prepare_scheduler
+    from qqtools.plugins.qpipeline.runner.runner_utils.optim_runtime import OptimSession, verify_ddp_startup_agreement
+    from qqtools.plugins.qpipeline.runner.runner_utils.types import RunConfig, RunMode
+
+    root = Path(root_str)
+    dist.init_process_group(
+        "gloo",
+        init_method=(root / "injected_sched_gloo").as_uri(),
+        world_size=2,
+        rank=rank,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        # 1. Divergent 3-line PlanScheduler (step_size=1 vs step_size=2) is adopted into "plan" and
+        #    caught by startup_descriptor agreement.
+        model_div = nn.Linear(6, 1)
+        opt_div = torch.optim.SGD(model_div.parameters(), lr=0.1)
+        sched_args = _args(rank, phased=False)
+        sched_args.optim.scheduler = "step"
+        sched_args.optim.scheduler_params = qt.qDict({"step_size": 1 if rank == 0 else 2, "gamma": 0.5})
+        sched_args.runner = qt.qDict({"run_mode": "step", "max_steps": 4})
+        sched_div = prepare_scheduler(sched_args, opt_div, batches_per_epoch=4)
+        assert isinstance(sched_div, PlanScheduler)
+
+        injected_session = OptimSession(sched_args, optimizer=opt_div, scheduler=sched_div)
+        injected_session.resolve_intervals(_Task(8), "step", 1, 1, None)
+        assert injected_session.runtime_kind == "plan"
+        cfg = RunConfig(
+            run_mode=RunMode.STEP,
+            max_steps=4,
+            eval_interval=1,
+            accum_grad=1,
+            distributed=True,
+            rank=rank,
+            device="cpu",
+        )
+        desc = injected_session.startup_descriptor(
+            config=cfg,
+            task=_Task(8),
+            model=model_div,
+            restore_path=None,
+            save_interval=1,
+            completion_save=False,
+            uses_epoch_suffix=False,
+            inferred_steps=False,
+        )
+        with pytest.raises(RuntimeError, match="startup_descriptor mismatch"):
+            verify_ddp_startup_agreement(desc, distributed=True)
+
+        # 2. Rank-local exception raised inside a bound optimizer_step scheduler
+        #    settles cleanly across both ranks via 1-int all_reduce without hanging.
+        class _RankLocalFailScheduler:
+            step_on = "optimizer_step"
+
+            def __init__(self, optimizer: torch.optim.Optimizer, should_fail: bool) -> None:
+                self.optimizer = optimizer
+                self._should_fail = should_fail
+
+            def step(self) -> None:
+                if self._should_fail:
+                    raise RuntimeError("rank-local scheduler boom")
+
+            def state_dict(self) -> dict[str, object]:
+                return {}
+
+            def load_state_dict(self, state: dict[str, object]) -> None:
+                del state
+
+            def get_last_lr(self) -> list[float]:
+                return [float(g["lr"]) for g in self.optimizer.param_groups]
+
+        torch.manual_seed(7 + rank)
+        ddp_model = DistributedDataParallel(nn.Linear(6, 1))
+        opt_fail = torch.optim.SGD(ddp_model.parameters(), lr=0.05)
+        sched_fail = _RankLocalFailScheduler(opt_fail, should_fail=(rank == 1))
+        run_args = _args(rank, phased=False)
+        expected_msg = "rank-local scheduler boom" if rank == 1 else "DDP bound scheduler step failed on another rank"
+        with pytest.raises(RuntimeError, match=expected_msg):
+            _run(
+                root / "sched_fail_settle",
+                run_args,
+                ddp_model,
+                _Task(8),
+                max_steps=2,
+                optimizer=opt_fail,
+                scheduler=sched_fail,
+                scheduler_step_on="optimizer_step",
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux CPU/Gloo integration")
+def test_two_rank_injected_scheduler_settlement_and_plan_digest_mismatch(tmp_path):
+    processes = mp.spawn(
+        _injected_scheduler_settlement_and_digest_worker,
+        args=(str(tmp_path),),
+        nprocs=2,
+        join=False,
+    )
+    deadline = time.monotonic() + 60
+    try:
+        while not processes.join(timeout=1):
+            assert time.monotonic() < deadline, "Injected scheduler DDP test exceeded its deadline"
     finally:
         for process in processes.processes:
             if process.is_alive():

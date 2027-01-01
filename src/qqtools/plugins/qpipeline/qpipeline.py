@@ -1,3 +1,4 @@
+import copy
 import warnings
 from abc import abstractmethod
 from collections.abc import Mapping
@@ -17,7 +18,7 @@ from .runner.eval_runner import evaluate_runner, infer_runner
 from .runner.runner import train_runner
 from .runner.runner_utils.ckp_manager import _validate_resume_mode
 from .runner.runner_utils.evaluation import validate_eval_stage
-from .runner.runner_utils.optim_setup import validate_checkpoint_restore, verify_ddp_fork_env_agreement
+from .runner.runner_utils.optim_runtime import validate_checkpoint_restore, verify_ddp_fork_env_agreement
 from .task.qtask import qTaskBase
 from .types import Stage
 
@@ -115,7 +116,14 @@ class qPipeline:
         target_model = (
             self.model.module if isinstance(self.model, torch.nn.parallel.DistributedDataParallel) else self.model
         )
-        target_model.load_state_dict(state)
+        if isinstance(state, Mapping):
+            target_keys = set(target_model.state_dict().keys())
+            if set(state.keys()) != target_keys:
+                stripped_keys = {(k[7:] if isinstance(k, str) and k.startswith("module.") else k) for k in state}
+                if len(stripped_keys) == len(state) and stripped_keys == target_keys:
+                    state = copy.copy(state)
+                    torch.nn.modules.utils.consume_prefix_in_state_dict_if_present(state, "module.")
+        target_model.load_state_dict(state, strict=True)
         self.logger.info(f"[qPipeline] loaded {description} weights from {state_file}")
 
     def _place_model(self, model: torch.nn.Module) -> torch.nn.Module:

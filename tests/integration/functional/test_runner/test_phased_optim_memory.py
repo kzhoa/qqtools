@@ -12,11 +12,7 @@ from torch import nn
 from torch.nn.parallel import DistributedDataParallel
 
 import qqtools as qt
-from qqtools.plugins.qpipeline.entry_utils.phased_optim import (
-    OptimPhaseController,
-    ParamGroupLayout,
-    compile_optim_phase_plan,
-)
+from qqtools.plugins.qpipeline.entry_utils.optim_plan import OptimController, ParamGroupLayout, compile_optim_plan
 from qqtools.plugins.qpipeline.entry_utils.qema import qEMA
 
 from .test_phased_optim_runner import _args, _read, _run
@@ -53,13 +49,13 @@ def _compare(directory, resumed, reference, actual, step):
     torch.testing.assert_close(clone.state_dict(), model.state_dict(), rtol=0, atol=0)
     torch.testing.assert_close(shadow.state_dict(), ema.state_dict(), rtol=0, atol=0)
     final, restored = [_read(root / "epoch2_step6.pt") for root in (directory, resumed)]
-    assert final["optim_phase_state"] == restored["optim_phase_state"]
+    assert final["optim_plan_state"] == restored["optim_plan_state"]
     torch.testing.assert_close(final["optimizer_state_dict"], restored["optimizer_state_dict"], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("momentum", [0, 0.8])
 def test_runner_switch_release_and_direct_resume(tmp_path, monkeypatch, momentum):
-    rebuild = OptimPhaseController._rebuild_optimizer
+    rebuild = OptimController._rebuild_optimizer
     transitions = []
 
     def observe(self, phase):
@@ -74,7 +70,7 @@ def test_runner_switch_release_and_direct_resume(tmp_path, monkeypatch, momentum
         assert old() is None and moments and all(ref() is None for ref in moments)
         transitions.append(type(self.optimizer))
 
-    monkeypatch.setattr(OptimPhaseController, "_rebuild_optimizer", observe)
+    monkeypatch.setattr(OptimController, "_rebuild_optimizer", observe)
     reference = _run(tmp_path, _switch_args(momentum=momentum))
     assert transitions == [torch.optim.AdamW, torch.optim.SGD]
     reset = tmp_path / "best_epoch0_step2.pt"
@@ -99,7 +95,7 @@ def test_runner_switch_release_and_direct_resume(tmp_path, monkeypatch, momentum
 @pytest.mark.parametrize("target", ["adamw", "sgd"])
 def test_cuda_first_step_peak(target):
     model = nn.Linear(2048, 2048, bias=False, device="cuda")
-    plan = compile_optim_phase_plan(
+    plan = compile_optim_plan(
         {
             "optimizer": "adamw",
             "optimizer_params": {"lr": 0.01},
@@ -113,16 +109,16 @@ def test_cuda_first_step_peak(target):
                 },
             },
         },
-        effective_budget=2,
+        total_steps=2,
     )
-    c = OptimPhaseController.from_fresh(plan, ParamGroupLayout.from_model(model))
+    c = OptimController.from_fresh(plan, ParamGroupLayout.from_model(model))
     size = model.weight.numel() * model.weight.element_size()
     baseline = torch.cuda.memory_allocated()
     model.weight.grad = torch.ones_like(model.weight)
     c.step()
     assert torch.cuda.memory_allocated() >= baseline + 3 * size
     torch.cuda.reset_peak_memory_stats()
-    c.after_update()
+    c.after_update(1)
     assert torch.cuda.memory_allocated() < baseline + size // 4
     model.weight.grad = torch.ones_like(model.weight)
     c.step()
@@ -143,7 +139,7 @@ def _wrapped_resume(root, rank, wrap):
         args.rank = rank
         params = tuple(model.parameters())
         shadows = tuple(ema.module.parameters())
-        step = OptimPhaseController.step
+        step = OptimController.step
         seen = []
 
         def checked(self):
@@ -156,7 +152,7 @@ def _wrapped_resume(root, rank, wrap):
             seen.append(type(self.optimizer))
             return step(self)
 
-        with patch.object(OptimPhaseController, "step", checked):
+        with patch.object(OptimController, "step", checked):
             result = _run(dest, args, model=wrapped, ema=ema, distributed=dist.is_initialized())
         assert seen == ([] if restore else [torch.optim.AdamW] * 4) + [torch.optim.SGD] * 2
         return result

@@ -19,18 +19,9 @@ from torch.profiler import ProfilerActivity, profile
 from torch.utils.data import DataLoader
 
 import qqtools as qt
-from qqtools.torch.optim import HybridMuon
 
-from ..entry_utils.no_decay import compute_optimizer_param_group_names_hash, unwrap_logical_model
-from ..entry_utils.optimizer import log_hybrid_partition_summary
-from ..entry_utils.phased_optim import (
-    OptimPhaseController,
-    OptimPhasePlan,
-    format_plan_summary,
-    validate_phase_checkpoint_state,
-)
+from ..entry_utils.optim_plan import format_plan_summary
 from ..entry_utils.qema import qEMA
-from ..entry_utils.scheduler import qWarmupScheduler
 from ..entry_utils.type_qconfig import CheckpointConfig, EarlyStopConfig, qConfig
 from ..qlogger import ConsoleLogger, qLogger
 from ..task.qtask import TASK_LIFECYCLE_HOOKS, qTaskBase
@@ -52,19 +43,12 @@ from .runner_utils.eval_formatter import EvalSummaryObserver
 from .runner_utils.evaluation import EvaluationResult
 from .runner_utils.hook_binding import BatchContextUsage, resolve_batch_context_usage
 from .runner_utils.metrics_jsonl import MetricsJsonlLogger, MetricsJsonlObserver
-from .runner_utils.optim_setup import (
-    OptimSetup,
-    StandardHybridExpectation,
-    StandardOptimRuntime,
-    build_standard_optimizer_descriptor,
-    build_standard_restore_scheduler_descriptor,
-    build_validation_scheduler_step,
-    leftover_root_warning,
+from .runner_utils.optim_runtime import (
+    OptimRuntime,
+    OptimSession,
     validate_checkpoint_restore,
-    validate_phased_restore,
+    validate_restore_cursor,
     verify_ddp_restore_agreement,
-    verify_ddp_standard_restore_agreement,
-    verify_ddp_standard_scheduler_agreement,
     verify_ddp_startup_agreement,
 )
 from .runner_utils.progress import ProgressTracker
@@ -275,121 +259,61 @@ def _prepare_training_session(
     device: torch.device,
     checkpoint_manager: CheckpointManager,
     checkpoint_policy: CheckpointPolicy,
-    optim_setup: OptimSetup,
+    optim_session: OptimSession,
     ema_model: Optional[qEMA],
     early_stopper: EarlyStopper | None,
     best_model_tracker: BestModelTracker,
-) -> StandardOptimRuntime | OptimPhaseController:
-    runtime: StandardOptimRuntime | OptimPhaseController
+) -> OptimRuntime:
+    runtime: OptimRuntime
     saved_digest = None
-    standard_scheduler_descriptor = None
     resume_mode = checkpoint_policy.resume_mode
     fork = resume_mode == "fork"
+    is_plan = optim_session.runtime_kind == "plan"
 
     def restore_training_progress() -> None:
-        nonlocal runtime, saved_digest, standard_scheduler_descriptor
+        nonlocal runtime, saved_digest
         total_batches = len(task.train_loader)
         if total_batches <= 0:
             raise ValueError(f"Training requires a non-empty train_loader; len(train_loader)={total_batches}.")
         path = checkpoint_policy.restore_path
-        plan, groups = optim_setup.plan, optim_setup.groups
-        phased = plan is not None
-        is_restoring = optim_setup.restore_requested or fork
+        is_restoring = optim_session.restore_requested or fork
         checkpoint = checkpoint_manager.read_checkpoint(path, map_location="cpu") if is_restoring else None
-        optimizer = scheduler = None
+        step = 0
 
         if is_restoring:
-            if phased:
-                step = validate_phased_restore(
-                    checkpoint,
-                    total_batches=total_batches,
-                    accum_grad=config.accum_grad or 1,
-                    max_epochs=config.max_epochs,
-                    max_steps=config.max_steps,
-                    plan_budget=plan.budget,
-                )
+            assert checkpoint is not None
             checkpoint_manager.preflight_training_state(
                 checkpoint,
                 model=model,
                 ema_model=ema_model,
-                phased=phased,
+                expected_runtime_kind=optim_session.runtime_kind,
                 checkpoint_path=path,
                 best_model_tracker=best_model_tracker,
                 early_stopper=early_stopper,
                 resume_mode=resume_mode,
             )
+            step = validate_restore_cursor(
+                checkpoint,
+                total_batches=total_batches,
+                accum_grad=config.accum_grad or 1,
+                require_accum_boundary=(is_plan or fork),
+                max_epochs=config.max_epochs if is_plan else None,
+                max_steps=config.max_steps if is_plan else None,
+                plan_budget=optim_session.plan.budget if optim_session.plan is not None else None,
+            )
 
-        if phased:
-            if not is_restoring:
-                runtime = OptimPhaseController.from_fresh(
-                    plan, groups, set_ema_decay=None if ema_model is None else ema_model.set_decay
-                )
-            else:
-                phase_state = checkpoint["optim_phase_state"]
-                restore_groups = groups
-                saved_plan_preview = (
-                    OptimPhasePlan.from_dict(phase_state["plan"])
-                    if isinstance(phase_state, Mapping) and "plan" in phase_state
-                    else None
-                )
-                if (
-                    saved_plan_preview is not None
-                    and saved_plan_preview.has_hybrid_muon
-                    and restore_groups.hybrid is None
-                ):
-                    restore_groups = restore_groups.with_hybrid(unwrap_logical_model(model), optim_model=model)
-                validated_saved_plan = validate_phase_checkpoint_state(
-                    requested_plan=plan,
-                    param_group_names_hash=restore_groups.param_group_names_hash,
-                    phase_state=phase_state,
-                    global_step=step,
-                    allow_future_edit=fork,
-                    hybrid_layout_hash=restore_groups.hybrid_layout_hash,
-                    _saved_plan=saved_plan_preview,
-                )
-                if config.distributed:
-                    saved_digest = validated_saved_plan.plan_digest
-                runtime = OptimPhaseController.from_checkpoint(
-                    plan,
-                    restore_groups,
-                    optimizer_state=checkpoint["optimizer_state_dict"],
-                    phase_state=phase_state,
-                    global_step=step,
-                    allow_future_edit=fork,
-                    set_ema_decay=None if ema_model is None else ema_model.set_decay,
-                    _validated_saved_plan=validated_saved_plan,
-                )
-            if plan.has_hybrid_muon and groups.hybrid is not None:
-                first_hybrid_phase = next(p for p in plan.phases if p.optimizer == "hybrid_muon")
-                log_hybrid_partition_summary(groups.hybrid, first_hybrid_phase.optimizer_params, logger=logger)
-        else:
-            optimizer, scheduler = optim_setup.build_standard(model, logger)
-
-        standard_hybrid_expectation = (
-            StandardHybridExpectation.from_optimizer(optimizer, model=model)
-            if (not phased and isinstance(optimizer, HybridMuon))
-            else None
+        runtime, saved_digest = optim_session.build_runtime(
+            model=model,
+            logger=logger,
+            config=config,
+            ema_model=ema_model,
+            checkpoint=checkpoint if is_restoring else None,
+            saved_step=step,
+            resume_mode=resume_mode,
         )
 
         if is_restoring:
-            if not phased:
-                saved_state = checkpoint.get("state")
-                if isinstance(saved_state, Mapping) and "batch_idx_in_epoch" in saved_state:
-                    saved_cursor = saved_state["batch_idx_in_epoch"]
-                    if (
-                        isinstance(saved_cursor, bool)
-                        or not isinstance(saved_cursor, int)
-                        or not 0 <= saved_cursor <= total_batches
-                    ):
-                        raise ValueError(
-                            f"Invalid checkpoint batch cursor: batch_idx_in_epoch={saved_cursor!r}, "
-                            f"len(train_loader)={total_batches}."
-                        )
-                    if fork and saved_cursor != total_batches and saved_cursor % (config.accum_grad or 1):
-                        raise ValueError("Fork batch_idx_in_epoch is not on an accumulation boundary")
-            restore_kwargs: dict[str, Any] = {}
-            if standard_hybrid_expectation is not None:
-                restore_kwargs["hybrid_expectation"] = standard_hybrid_expectation
+            assert checkpoint is not None
             checkpoint_manager.restore_training_state(
                 checkpoint,
                 model=model,
@@ -397,12 +321,10 @@ def _prepare_training_session(
                 state=state,
                 ema_model=ema_model,
                 device=device,
-                optimizer=optimizer,
-                scheduler=scheduler,
+                optim_runtime=None if is_plan else runtime,
                 early_stopper=early_stopper,
                 best_model_tracker=best_model_tracker,
                 resume_mode=resume_mode,
-                **restore_kwargs,
             )
             _normalize_training_cursor(state, total_batches)
             if fork:
@@ -413,16 +335,6 @@ def _prepare_training_session(
                 logger.info(f"Loaded checkpoint from {path}")
             del checkpoint
 
-        if not phased:
-            runtime = StandardOptimRuntime(
-                optimizer,
-                scheduler,
-                hybrid_expectation=standard_hybrid_expectation,
-                model=model,
-            )
-            if config.distributed:
-                standard_scheduler_descriptor = build_standard_restore_scheduler_descriptor(scheduler)
-
     dispatch_protected_boundary(
         restore_training_progress,
         distributed=config.distributed,
@@ -430,34 +342,16 @@ def _prepare_training_session(
         boundary_name="training checkpoint restore",
     )
 
-    if config.distributed and optim_setup.plan is None:
-        standard_optimizer_descriptor = (
-            build_standard_optimizer_descriptor(model, runtime.optimizer)
-            if isinstance(runtime.optimizer, HybridMuon)
-            else None
-        )
-        if optim_setup.restore_requested:
-            verify_ddp_standard_restore_agreement(
-                resume_mode,
-                state,
-                best_model_tracker.state_dict(),
-                config.distributed,
-                standard_scheduler_descriptor,
-                compute_optimizer_param_group_names_hash(model, runtime.optimizer),
-                standard_optimizer_descriptor,
-            )
-        else:
-            verify_ddp_standard_scheduler_agreement(
-                standard_scheduler_descriptor,
-                optim_setup.scheduler_target,
-                config.distributed,
-                standard_optimizer_descriptor,
-            )
-    elif config.distributed and isinstance(runtime, OptimPhaseController):
+    if config.distributed:
         verify_ddp_restore_agreement(
-            optim_setup, state, runtime, saved_digest, config.distributed, best_model_tracker.state_dict(), resume_mode
+            runtime,
+            state,
+            model,
+            resume_mode=resume_mode if optim_session.restore_requested else "fresh",
+            best_model_state=best_model_tracker.state_dict(),
+            distributed=config.distributed,
+            saved_plan_digest=saved_digest,
         )
-    optim_setup.commit_suffixes()
     return runtime
 
 
@@ -585,7 +479,7 @@ def train_runner(
     task: qTaskBase,
     loss_fn: Callable,
     optimizer: Optional[torch.optim.Optimizer] = None,
-    scheduler: Optional[qWarmupScheduler] = None,
+    scheduler: Optional[Any] = None,
     args: Optional[qConfig] = None,
     logger: Optional[qLogger] = None,
     max_epochs: Optional[int] = None,
@@ -603,6 +497,8 @@ def train_runner(
     log_granularity: Optional[List[Literal["eval", "batch"]]] = ["eval"],
     auto_offload: bool = False,
     *,
+    scheduler_step_on: Optional[str] = None,
+    scheduler_target: Optional[str] = None,
     observation_plugins: Sequence[ObservationPluginFactory] | None = None,
 ) -> TrainRunnerResult:
     """
@@ -618,8 +514,6 @@ def train_runner(
         loss_fn: Loss function
         optimizer: Optimizer. If None, created from args.optim config.
         scheduler: Learning rate scheduler. If None, created from args.optim config.
-                   If a plain LRScheduler (non-qWarmupScheduler), it will be wrapped.
-                   If already a qWarmupScheduler, used directly without re-wrapping.
         args: Object containing command-line arguments and other configurations.
               It is the single source for settings like device, rank, checkpoint, etc.
         logger: Optional logger instance. If None, a new qLogger is created for save_dir.
@@ -640,7 +534,13 @@ def train_runner(
     Returns:
         Structured training result with terminal contract fields
     """
-    optim_setup = OptimSetup(args, optimizer, scheduler)
+    optim_session = OptimSession(
+        args,
+        optimizer,
+        scheduler,
+        scheduler_step_on=scheduler_step_on,
+        scheduler_target=scheduler_target,
+    )
     startup: _TrainingStartup
 
     def prepare_startup() -> None:
@@ -683,7 +583,7 @@ def train_runner(
         if completion_config is None:
             completion_config = {}
 
-        resolved_eval, resolved_save, epoch_suffix_logs = optim_setup.resolve_intervals(
+        resolved_eval, resolved_save, epoch_suffix_logs = optim_session.resolve_intervals(
             task, run_mode, eval_interval, save_interval, accum_grad
         )
 
@@ -770,7 +670,7 @@ def train_runner(
             ddp_eval_dedup=ddp_eval_dedup,
         )
         batch_ctx_usage = resolve_batch_context_usage(task, include_loss=True) if distributed else None
-        descriptor = optim_setup.startup_descriptor(
+        descriptor = optim_session.startup_descriptor(
             config=config,
             task=task,
             model=model,
@@ -788,13 +688,12 @@ def train_runner(
         EvaluationResult.validate_target(checkpoint_target)
         if early_stop_enabled:
             EvaluationResult.validate_target(early_stop_target)
-        if optim_setup.plan is None:
-            EvaluationResult.validate_target(optim_setup.scheduler_target)
+        if optim_session.plan is None:
+            if optim_session.scheduler_target is not None:
+                EvaluationResult.validate_target(optim_session.scheduler_target)
         else:
-            warning = leftover_root_warning(args.optim)
-            if warning:
-                boundary_policy_warnings.append(warning)
-            epoch_suffix_logs.append(format_plan_summary(optim_setup.plan))
+            boundary_policy_warnings.extend(optim_session.compile_warnings)
+            epoch_suffix_logs.append(format_plan_summary(optim_session.plan))
         checkpoint_manager = CheckpointManager(
             config.save_dir,
             config.rank if config.distributed else 0,
@@ -860,7 +759,7 @@ def train_runner(
     parent = str(Path(checkpoint_policy.restore_path).resolve()) if checkpoint_policy.resume_mode == "fork" else None
     batch_ctx_agreement = None
     if startup.batch_ctx_usage is not None and (startup.batch_ctx_usage.forward or startup.batch_ctx_usage.loss):
-        phase_names = tuple(phase.name for phase in optim_setup.plan.phases) if optim_setup.plan is not None else ()
+        phase_names = tuple(phase.name for phase in optim_session.plan.phases) if optim_session.plan is not None else ()
         batch_ctx_agreement = ((startup.batch_ctx_usage.forward, startup.batch_ctx_usage.loss), phase_names)
     verify_ddp_startup_agreement(
         startup.descriptor,
@@ -966,7 +865,7 @@ def train_runner(
             task=task,
             loss_fn=loss_fn,
             state=state,
-            optim_updates=runtime,
+            optim_runtime=runtime,
             config=config,
             device=device,
             ema_model=ema_model,
@@ -977,7 +876,6 @@ def train_runner(
             event_listeners=event_listeners,
             observers=observers,
             early_stop_controller=early_stop_controller,
-            validation_scheduler_step=build_validation_scheduler_step(runtime, optim_setup.scheduler_target, logger),
             node_aligned_output_keys=startup.node_aligned_output_keys,
             batch_context_usage=batch_ctx_usage,
         )
@@ -1034,7 +932,7 @@ def train_runner(
             device=device,
             checkpoint_manager=checkpoint_manager,
             checkpoint_policy=checkpoint_policy,
-            optim_setup=optim_setup,
+            optim_session=optim_session,
             ema_model=ema_model,
             early_stopper=early_stopper,
             best_model_tracker=best_model_tracker,

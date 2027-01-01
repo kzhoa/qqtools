@@ -7,12 +7,12 @@ from .entry_utils.loader import build_loader_trival as build_loader_trival
 from .entry_utils.loader import prepare_dataloder as prepare_dataloder
 from .entry_utils.loss import parse_loss_name as parse_loss_name
 from .entry_utils.loss import prepare_loss as prepare_loss
+from .entry_utils.optim_plan import OptimController as OptimController
+from .entry_utils.optim_plan import OptimPhase as OptimPhase
+from .entry_utils.optim_plan import OptimPlan as OptimPlan
+from .entry_utils.optim_plan import ParamGroupLayout as ParamGroupLayout
+from .entry_utils.optim_plan import compile_optim_plan as compile_optim_plan
 from .entry_utils.optimizer import prepare_optimizer as prepare_optimizer
-from .entry_utils.phased_optim import OptimPhase as OptimPhase
-from .entry_utils.phased_optim import OptimPhaseController as OptimPhaseController
-from .entry_utils.phased_optim import OptimPhasePlan as OptimPhasePlan
-from .entry_utils.phased_optim import ParamGroupLayout as ParamGroupLayout
-from .entry_utils.phased_optim import compile_optim_phase_plan as compile_optim_phase_plan
 from .entry_utils.scheduler import prepare_scheduler as prepare_scheduler
 from .qpipeline import qPipeline as qPipeline
 from .task.qtask import PotentialTaskBase as PotentialTaskBase

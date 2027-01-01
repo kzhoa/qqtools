@@ -694,3 +694,93 @@ class qEMA(AveragedModel):
         """Update EMA parameters using the reference model."""
         with torch.no_grad():
             self.update_parameters(self._cache_dict["reference_model"])
+
+
+def validate_and_classify_ema_placement(
+    ema_model: Optional[qEMA],
+    *,
+    train_device: Union[torch.device, str],
+    resolved_device: str,
+    auto_offload: bool,
+    distributed: bool,
+) -> Optional[tuple[str, Optional[str]]]:
+    """Validate EMA tensor/accumulator device placement and return a canonical DDP descriptor."""
+    if resolved_device == "model" and auto_offload:
+        raise ValueError(
+            "optim.ema_params.device='model' cannot be combined with auto_offload=True; "
+            "set auto_offload=False when keeping EMA on the model device, or use device='cpu'."
+        )
+    if ema_model is None or not isinstance(ema_model, torch.nn.Module):
+        return None
+
+    target_device = normalize_concrete_device(train_device)
+    proj = getattr(ema_model, "module", ema_model)
+    param_devices = {p.device for p in proj.parameters()} if isinstance(proj, torch.nn.Module) else set()
+    buffer_devices = {b.device for b in proj.buffers()} if isinstance(proj, torch.nn.Module) else set()
+    proj_devices = param_devices | buffer_devices
+    precision_state = getattr(ema_model, "_precision", None)
+    accum_device = None if precision_state is None else precision_state.device
+    n_averaged = getattr(ema_model, "n_averaged", None)
+    counter_device = n_averaged.device if isinstance(n_averaged, torch.Tensor) else None
+
+    if distributed:
+        checked_devices: list[tuple[str, torch.device]] = [("EMA module tensor", d) for d in proj_devices]
+        if accum_device is not None:
+            checked_devices.append(("EMA accumulator", accum_device))
+        if counter_device is not None:
+            checked_devices.append(("EMA n_averaged buffer", counter_device))
+        for label, dev in checked_devices:
+            if dev.type == "cuda" and dev != target_device:
+                raise ValueError(
+                    f"Distributed training requires local CUDA EMA placement: "
+                    f"{label} is on {dev}, expected {target_device} or cpu."
+                )
+
+    if auto_offload and proj_devices and proj_devices != {torch.device("cpu")}:
+        raise ValueError(
+            f"Cannot use auto_offload=True with non-CPU EMA weights ({sorted(str(d) for d in proj_devices)}). "
+            "Use auto_offload=False or place EMA on CPU."
+        )
+
+    cpu_device = torch.device("cpu")
+
+    def _logical_device(dev: torch.device) -> str:
+        if dev.type == "cpu":
+            return "cpu"
+        if dev == target_device:
+            return "model"
+        return str(dev)
+
+    if not proj_devices:
+        proj_placement = "empty"
+    elif proj_devices == {cpu_device}:
+        proj_placement = "cpu"
+    elif proj_devices == {target_device}:
+        proj_placement = "model"
+    elif param_devices == {target_device} and buffer_devices <= {target_device, cpu_device}:
+        proj_placement = "model_host_buffers"
+    elif len(proj_devices) == 1:
+        proj_placement = _logical_device(next(iter(proj_devices)))
+    else:
+        if distributed:
+            raise ValueError(
+                f"Distributed training does not support mixed-device EMA module placement "
+                f"({sorted(str(d) for d in proj_devices)})."
+            )
+        proj_placement = "mixed"
+
+    has_accum = precision_state is not None and bool(precision_state.accum)
+    accum_placement = None if not has_accum else _logical_device(accum_device)
+
+    if resolved_device == "model":
+        valid_proj = ("empty", "cpu") if target_device.type == "cpu" else ("empty", "model", "model_host_buffers")
+        valid_accum = (None, "cpu") if target_device.type == "cpu" else (None, "model")
+        if proj_placement not in valid_proj or accum_placement not in valid_accum:
+            detail = f"EMA module tensors on {sorted(str(d) for d in proj_devices)}"
+            if accum_device is not None:
+                detail += f", accumulator on {accum_device}"
+            raise ValueError(
+                f"Configured optim.ema_params.device='model' requires EMA on {target_device}, got {detail}."
+            )
+
+    return (proj_placement, accum_placement)

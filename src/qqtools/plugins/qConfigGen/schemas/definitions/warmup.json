@@ -12,7 +12,7 @@
                 },
                 {
                     "type": "string",
-                    "pattern": "^\\s*(?:0*[1-9][0-9]*(?:\\.[0-9]+)?|0+\\.0*[1-9][0-9]*)epoch\\s*$"
+                    "pattern": "^(?:[1-9][0-9]*(?:\\.[0-9]+)?|0\\.0*[1-9][0-9]*)epoch$"
                 }
             ],
             "description": "Absolute number of warmup steps or positive lowercase epoch-suffix string (e.g. '2epoch'). If > 0, overrides warmup_epochs. If <= 0 and warmup_epochs > 0, warmup_epochs is converted to steps."

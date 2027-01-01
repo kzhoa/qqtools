@@ -16,7 +16,6 @@ import torch.nn as nn
 import qqtools as qt
 from qqtools.plugins.qpipeline.entry_utils.optimizer import prepare_optimizer
 from qqtools.plugins.qpipeline.entry_utils.qema import qEMA
-from qqtools.plugins.qpipeline.entry_utils.scheduler import qWarmupScheduler
 from qqtools.plugins.qpipeline.runner.runner import train_runner
 from qqtools.plugins.qpipeline.runner.runner_utils.ckp_manager import CheckpointManager
 from qqtools.plugins.qpipeline.runner.runner_utils.types import RunningState
@@ -71,7 +70,7 @@ def _std_args(*, optimizer="hybrid_muon", lr=1e-2, ckp_file=None, resume_mode="r
                 "optimizer": optimizer,
                 "optimizer_params": opt_params,
                 "scheduler": "cosine",
-                "scheduler_params": {"T_max": 6, "eta_min": 1e-4},
+                "scheduler_params": {"T_max": 4, "eta_min": 1e-4},
                 "ema_params": {"ema": ema, "ema_decay": 0.9, "auto_offload": auto_offload},
             },
         }
@@ -118,17 +117,31 @@ def test_standard_hybrid_muon_with_qema_and_resume_parity(tmp_path):
         ema_model=ema_full,
     )
 
-    # Split 2 + 2 steps via checkpoint resume.
-    _run_train(
-        tmp_path / "part",
-        _std_args(ema=True, auto_offload=True),
-        m_part,
-        _VectorTask(),
-        max_steps=2,
-        eval_interval=2,
-        save_interval=2,
-        ema_model=ema_part,
-    )
+    # Split 2 + 2 steps via checkpoint resume under valid max_steps=4, T_max=4.
+    class _StopAfterStep2(RuntimeError):
+        pass
+
+    orig_save = CheckpointManager.save
+
+    def _save_and_stop(self, state, *a, **kw):
+        path = orig_save(self, state, *a, **kw)
+        if state.global_step == 2 and not kw.get("is_best", False):
+            raise _StopAfterStep2(path)
+        return path
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(CheckpointManager, "save", _save_and_stop)
+        with pytest.raises(_StopAfterStep2):
+            _run_train(
+                tmp_path / "part",
+                _std_args(ema=True, auto_offload=True),
+                m_part,
+                _VectorTask(),
+                max_steps=4,
+                eval_interval=2,
+                save_interval=2,
+                ema_model=ema_part,
+            )
     ckp_path = sorted((tmp_path / "part").glob("epoch*_step2.pt"))[0]
     m_resumed = _HybridModel()
     ema_resumed = qEMA(m_resumed, decay=0.9, device="cpu")
@@ -176,7 +189,7 @@ def test_standard_bidirectional_qqtools_kind_and_corrupt_restore_no_mutation(tmp
     # Direction 1: HybridMuon checkpoint into native AdamW -> REJECT before mutating model weights.
     target_native = _SingleMatrix()
     orig_native_w = target_native.w.detach().clone()
-    with pytest.raises(ValueError, match="qqtools_kind"):
+    with pytest.raises(ValueError, match="optimizer_kind|qqtools_kind"):
         mgr.load(
             hm_ckp,
             torch.device("cpu"),
@@ -189,7 +202,7 @@ def test_standard_bidirectional_qqtools_kind_and_corrupt_restore_no_mutation(tmp
     # Direction 2: Untagged native AdamW checkpoint into HybridMuon -> REJECT before mutating model weights.
     target_hm = _SingleMatrix()
     orig_hm_w = target_hm.w.detach().clone()
-    with pytest.raises(ValueError, match="qqtools_kind"):
+    with pytest.raises(ValueError, match="optimizer_kind|qqtools_kind"):
         mgr.load(
             native_ckp,
             torch.device("cpu"),
@@ -289,7 +302,7 @@ def test_phased_runner_hybrid_switch_and_parent_hybrid_to_native_fork(tmp_path):
     ckp_step2 = sorted((tmp_path / "parent").glob("epoch*_step2.pt"))[0]
     ckp_step4 = sorted((tmp_path / "parent").glob("epoch*_step4.pt"))[0]
     saved_2 = torch.load(ckp_step2, map_location="cpu")
-    assert "hybrid_layout_hash" in saved_2["optim_phase_state"]
+    assert "hybrid_layout_hash" in saved_2["optim_plan_state"]
 
     # Fork from hybrid parent at step 2 (inside 'warm', dormant future hybrid stage) into native-only child!
     native_child_args = copy.deepcopy(parent_args)
@@ -328,7 +341,7 @@ def test_phased_runner_hybrid_switch_and_parent_hybrid_to_native_fork(tmp_path):
         save_interval=2,
     )
     child_ckp = sorted((tmp_path / "fork_native").glob("epoch*_step4.pt"))[0]
-    child_ps = torch.load(child_ckp, map_location="cpu")["optim_phase_state"]
+    child_ps = torch.load(child_ckp, map_location="cpu")["optim_plan_state"]
     assert "hybrid_layout_hash" not in child_ps
 
     # Resume parent cleanly from step 4 (mid-hybrid_muon, crossing hybrid_muon -> adamw at step 5) to step 7.
@@ -353,7 +366,7 @@ def test_lazy_and_torch_free_root_imports_in_clean_interpreter():
     assert proc.returncode == 0, proc.stderr
 
 
-def test_closing_review_regressions_restore_save_scheduler_and_oneshot_hooks(tmp_path):
+def test_hybrid_muon_restore_save_scheduler_and_oneshot_hooks(tmp_path):
     from qqtools.plugins.qpipeline.entry_utils.scheduler import prepare_scheduler
 
     # 1. Standard resume rejects optimizer_state_dict=None for HybridMuon before mutating weights.
@@ -421,27 +434,15 @@ def test_closing_review_regressions_restore_save_scheduler_and_oneshot_hooks(tmp
     with pytest.raises(ValueError, match="not belonging to model"):
         mgr.save(RunningState(global_step=1), model, _VectorTask(), optimizer=foreign_opt)
 
-    # 4. Scheduler restore rejects divergent qSafeExprLR base_lrs, mismatched warmup clock, and non-int StepLR last_epoch.
-    expr_args = qt.qDict(
-        {
-            "optim": {
-                "optimizer": "hybrid_muon",
-                "optimizer_params": {"lr": 1e-2},
-                "scheduler": "expr",
-                "scheduler_params": {"expr": "1 / (1 + u)", "T_max": 10},
-                "warmup_params": {"warmup_steps": 4, "warmup_factor": 0.1},
-            }
-        }
-    )
-    expr_sched = prepare_scheduler(expr_args, opt)
+    # 4. Generic opaque scheduler restore rejects non-mapping and 'optimizer' key on injected schedulers.
+    expr_sched = torch.optim.lr_scheduler.StepLR(opt, step_size=2, gamma=0.5)
     expr_ckp = mgr.save(RunningState(global_step=0), model, _VectorTask(), optimizer=opt, scheduler=expr_sched)
     bad_expr = torch.load(expr_ckp, map_location="cpu")
-    bad_expr["scheduler_state_dict"]["main"]["base_lrs"] = [0.008, 0.04]
-    bad_expr["scheduler_state_dict"]["main"]["_last_lr"] = [0.008, 0.04]
+    bad_expr["scheduler_state_dict"] = "not-a-mapping"
     bad_expr_path = tmp_path / "bad_expr.pt"
     torch.save(bad_expr, bad_expr_path)
-    target_expr_sched = prepare_scheduler(expr_args, target_opt)
-    with pytest.raises(ValueError, match="base_lrs"):
+    target_expr_sched = torch.optim.lr_scheduler.StepLR(target_opt, step_size=2, gamma=0.5)
+    with pytest.raises(ValueError, match="mapping"):
         mgr.load(
             str(bad_expr_path),
             torch.device("cpu"),
@@ -451,17 +452,6 @@ def test_closing_review_regressions_restore_save_scheduler_and_oneshot_hooks(tmp
             scheduler=target_expr_sched,
         )
 
-    step_args = qt.qDict(
-        {
-            "optim": {
-                "optimizer": "hybrid_muon",
-                "optimizer_params": {"lr": 1e-2},
-                "scheduler": "step",
-                "scheduler_params": {"step_size": 2, "gamma": 0.5},
-                "warmup_params": {"warmup_steps": 4, "warmup_factor": 0.1},
-            }
-        }
-    )
     opt_step = HybridMuon(
         [
             {"params": [model.fc1.weight], "use_muon": True, "decay_exempt": False, "weight_decay": 0.1},
@@ -488,28 +478,15 @@ def test_closing_review_regressions_restore_save_scheduler_and_oneshot_hooks(tmp
         lr=1e-2,
         weight_decay=0.1,
     )
-    step_sched = prepare_scheduler(step_args, opt_step)
+    step_sched = torch.optim.lr_scheduler.StepLR(opt_step, step_size=2, gamma=0.5)
     step_ckp = mgr.save(RunningState(global_step=0), model, _VectorTask(), optimizer=opt_step, scheduler=step_sched)
-    bad_warmup = torch.load(step_ckp, map_location="cpu")
-    bad_warmup["scheduler_state_dict"]["current_step"] = 4  # contradicts warmup.last_epoch == 0
-    bad_warmup_path = tmp_path / "bad_warmup.pt"
-    torch.save(bad_warmup, bad_warmup_path)
-    target_step_sched = prepare_scheduler(step_args, target_opt_step)
-    with pytest.raises(ValueError, match="current_step"):
-        mgr.load(
-            str(bad_warmup_path),
-            torch.device("cpu"),
-            target,
-            _VectorTask(),
-            optimizer=target_opt_step,
-            scheduler=target_step_sched,
-        )
+    target_step_sched = torch.optim.lr_scheduler.StepLR(target_opt_step, step_size=2, gamma=0.5)
 
     bad_step_epoch = torch.load(step_ckp, map_location="cpu")
-    bad_step_epoch["scheduler_state_dict"]["main"]["last_epoch"] = "bad"
+    bad_step_epoch["scheduler_state_dict"]["optimizer"] = None
     bad_step_path = tmp_path / "bad_step.pt"
     torch.save(bad_step_epoch, bad_step_path)
-    with pytest.raises(ValueError, match="last_epoch"):
+    with pytest.raises(ValueError, match="optimizer"):
         mgr.load(
             str(bad_step_path),
             torch.device("cpu"),
@@ -553,11 +530,13 @@ def test_closing_review_regressions_restore_save_scheduler_and_oneshot_hooks(tmp
         def error(self, msg, **kwargs):
             pass
 
+    oneshot_args = _std_args()
+    oneshot_args.optim.scheduler_params.T_max = 1
     train_runner(
         oneshot_m,
         _VectorTask(),
         nn.MSELoss(),
-        args=_std_args(),
+        args=oneshot_args,
         logger=_CapLogger(),
         save_dir=str(tmp_path / "oneshot_std"),
         distributed=False,
@@ -613,133 +592,179 @@ def test_closing_review_regressions_restore_save_scheduler_and_oneshot_hooks(tmp
     )
     assert any("muon_coverage=0/" in line and "adamw_no_decay=2(" in line for line in phased_logs)
 
+    # One-shot hooks are NOT re-executed during bound plateau HybridMuon save or plan runtime save.
+    from qqtools.plugins.qpipeline.entry_utils.optim_plan import OptimController, ParamGroupLayout, compile_optim_plan
+    from qqtools.plugins.qpipeline.entry_utils.scheduler import PlateauPolicy, PlateauSpec
+    from qqtools.plugins.qpipeline.runner.runner_utils.optim_runtime import BoundRuntime, PlanRuntime
 
-def test_closing_review_v2_scheduler_save_restore_and_tuple_guards(tmp_path):
-    """Cover P1/P2 findings from closing review #2: clocks/LRs, pre-save parity, LambdaLR, tuple guard, guard membership."""
-    from qqtools.plugins.qpipeline.entry_utils.optimizer import prepare_optimizer
-    from qqtools.plugins.qpipeline.entry_utils.phased_optim import (
-        OptimPhaseController,
-        ParamGroupLayout,
-        compile_optim_phase_plan,
+    class _CountingOneShotModel(_OneShotModel):
+        def __init__(self):
+            super().__init__()
+            self.muon_calls = 0
+            self.decay_calls = 0
+
+        def no_muon(self):
+            self.muon_calls += 1
+            return self._muon_iter
+
+        def no_decay(self):
+            self.decay_calls += 1
+            return self._decay_iter
+
+    oneshot_plat_m = _CountingOneShotModel()
+    plat_args = qt.qDict(
+        {"optim": {"optimizer": "hybrid_muon", "optimizer_params": {"lr": 0.01, "weight_decay": 0.01}}}
     )
-    from qqtools.plugins.qpipeline.entry_utils.scheduler import prepare_scheduler
+    oneshot_plat_opt = prepare_optimizer(plat_args, oneshot_plat_m)
+    muon_calls_after_init = oneshot_plat_m.muon_calls
+    decay_calls_after_init = oneshot_plat_m.decay_calls
+    oneshot_plat_spec = PlateauSpec(base_lr=0.01, patience=2, target="val_metric")
+    oneshot_plat_policy = PlateauPolicy(oneshot_plat_opt, oneshot_plat_spec)
+    oneshot_plat_rt = BoundRuntime(
+        oneshot_plat_opt,
+        oneshot_plat_policy,
+        step_on="valid_end",
+        target="val_metric",
+    )
+    (oneshot_plat_m(torch.randn(4, 8)) ** 2).mean().backward()
+    oneshot_plat_rt.step()
+    oneshot_mgr = CheckpointManager(str(tmp_path / "oneshot_saves"))
+    oneshot_mgr.save(
+        RunningState(global_step=1),
+        oneshot_plat_m,
+        _VectorTask(),
+        optim_runtime=oneshot_plat_rt,
+    )
+    assert oneshot_plat_m.muon_calls == muon_calls_after_init
+    assert oneshot_plat_m.decay_calls == decay_calls_after_init
+
+    oneshot_plan_m = _CountingOneShotModel()
+    oneshot_plan = compile_optim_plan(
+        {"optimizer": "hybrid_muon", "optimizer_params": {"lr": 0.01, "weight_decay": 0.01}, "scheduler": "constant"},
+        total_steps=2,
+    )
+    oneshot_layout = ParamGroupLayout.from_model(oneshot_plan_m, include_hybrid=True)
+    plan_muon_calls = oneshot_plan_m.muon_calls
+    plan_decay_calls = oneshot_plan_m.decay_calls
+    oneshot_ctrl = OptimController.from_fresh(oneshot_plan, oneshot_layout)
+    (oneshot_plan_m(torch.randn(4, 8)) ** 2).mean().backward()
+    oneshot_ctrl.step()
+    oneshot_ctrl.after_update(1)
+    oneshot_mgr.save(
+        RunningState(global_step=1),
+        oneshot_plan_m,
+        _VectorTask(),
+        optim_runtime=PlanRuntime(oneshot_ctrl),
+    )
+    assert oneshot_plan_m.muon_calls == plan_muon_calls
+    assert oneshot_plan_m.decay_calls == plan_decay_calls
+
+
+def test_hybrid_muon_scheduler_save_restore_and_tuple_guards(tmp_path):
+    """Cover HybridMuon clocks/LRs, pre-save parity, LambdaLR, tuple guard, and membership checks."""
+    from qqtools.plugins.qpipeline.entry_utils.optim_plan import OptimController, ParamGroupLayout, compile_optim_plan
     from qqtools.plugins.qpipeline.runner.runner_utils.ckp_manager import CheckpointPlugin, CheckpointPolicy
-    from qqtools.plugins.qpipeline.runner.runner_utils.optim_setup import StandardOptimRuntime
+    from qqtools.plugins.qpipeline.runner.runner_utils.optim_runtime import BoundRuntime
 
     def _make_model_and_opt(lr: float = 1e-2):
         m = _HybridModel()
         args = qt.qDict({"optim": {"optimizer": "hybrid_muon", "optimizer_params": {"lr": lr, "weight_decay": 0.05}}})
         return m, prepare_optimizer(args, m)
 
-    mgr_step = CheckpointManager(str(tmp_path / "ckp_step"))
     mgr_plat = CheckpointManager(str(tmp_path / "ckp_plat"))
     mgr_dis = CheckpointManager(str(tmp_path / "ckp_dis"))
     mgr_nat = CheckpointManager(str(tmp_path / "ckp_nat"))
     mgr = CheckpointManager(str(tmp_path / "ckp_misc"))
 
-    # 1. Standard restore rejects StepLR clock drift (last_epoch=2 at global_step=1) before mutating model.
+    # 1. Standalone PlanScheduler load_state_dict rejects out-of-range completed_steps.
+    from qqtools.plugins.qpipeline.entry_utils.scheduler import PlanScheduler, prepare_scheduler
+
     m_step, opt_step = _make_model_and_opt()
-    step_args = qt.qDict(
+    sched_args = qt.qDict(
         {
+            "runner": {"max_steps": 4},
             "optim": {
                 "optimizer": "hybrid_muon",
-                "optimizer_params": {"lr": 1e-2},
-                "scheduler": "step",
-                "scheduler_params": {"step_size": 2, "gamma": 0.5},
-            }
+                "optimizer_params": {"lr": 1e-2, "weight_decay": 0.05},
+                "scheduler": "cosine",
+                "scheduler_params": {"T_max": 4},
+                "warmup_params": {},
+            },
         }
     )
-    sched_step = prepare_scheduler(step_args, opt_step)
+    sched_step = prepare_scheduler(sched_args, opt_step)
+    assert isinstance(sched_step, PlanScheduler)
     loss = m_step(torch.randn(4, 8)).pow(2).mean()
     loss.backward()
     opt_step.step()
-    sched_step.step_after_optimizer_update()
-    step_ckp = mgr_step.save(
-        RunningState(global_step=1), m_step, _VectorTask(), optimizer=opt_step, scheduler=sched_step
-    )
-
-    bad_clock = torch.load(step_ckp, map_location="cpu")
-    bad_clock["scheduler_state_dict"]["main"]["last_epoch"] = 2
-    bad_clock_path = tmp_path / "bad_clock.pt"
-    torch.save(bad_clock, bad_clock_path)
+    sched_step.step()
+    bad_sd = sched_step.state_dict()
+    bad_sd["completed_steps"] = 99
     tgt_m, tgt_opt = _make_model_and_opt()
-    tgt_sched = prepare_scheduler(step_args, tgt_opt)
-    w_before = tgt_m.fc1.weight.detach().clone()
-    with pytest.raises(ValueError, match="disagrees with completed global_step"):
-        mgr.load(str(bad_clock_path), torch.device("cpu"), tgt_m, _VectorTask(), optimizer=tgt_opt, scheduler=tgt_sched)
-    assert torch.equal(tgt_m.fc1.weight.detach(), w_before)
+    tgt_sched = prepare_scheduler(sched_args, tgt_opt)
+    with pytest.raises(ValueError, match="completed_steps"):
+        tgt_sched.load_state_dict(bad_sd)
 
-    # 2. Standard restore rejects Plateau and disabled-scheduler master LR tampering before mutating model.
+    # 2. Standard restore rejects invalid PlateauPolicy lr before mutating model.
+    from qqtools.plugins.qpipeline.entry_utils.scheduler import PlateauPolicy, PlateauSpec
+
     m_plat, opt_plat = _make_model_and_opt()
-    plat_args = qt.qDict(
-        {
-            "optim": {
-                "optimizer": "hybrid_muon",
-                "optimizer_params": {"lr": 1e-2},
-                "scheduler": "plateau",
-                "scheduler_params": {"factor": 0.5, "patience": 1},
-            }
-        }
-    )
-    sched_plat = prepare_scheduler(plat_args, opt_plat)
-    sched_plat.step_main(1.0)
+    plat_spec = PlateauSpec(base_lr=1e-2, mode="min", factor=0.5, patience=1, target="val_loss")
+    sched_plat = PlateauPolicy(opt_plat, plat_spec)
+    sched_plat.step(1.0)
     plat_ckp = mgr_plat.save(
         RunningState(global_step=1), m_plat, _VectorTask(), optimizer=opt_plat, scheduler=sched_plat
     )
     bad_plat = torch.load(plat_ckp, map_location="cpu")
-    for g in bad_plat["optimizer_state_dict"]["param_groups"]:
-        g["lr"] = 2.0
+    bad_plat["scheduler_state_dict"]["lr"] = -1.0
     bad_plat_path = tmp_path / "bad_plat.pt"
     torch.save(bad_plat, bad_plat_path)
     tgt_m2, tgt_opt2 = _make_model_and_opt()
-    tgt_plat = prepare_scheduler(plat_args, tgt_opt2)
+    tgt_plat = PlateauPolicy(tgt_opt2, plat_spec)
     w_before2 = tgt_m2.fc1.weight.detach().clone()
-    with pytest.raises(ValueError, match="disagrees with saved master lr"):
+    with pytest.raises(ValueError, match="lr"):
         mgr.load(str(bad_plat_path), torch.device("cpu"), tgt_m2, _VectorTask(), optimizer=tgt_opt2, scheduler=tgt_plat)
     assert torch.equal(tgt_m2.fc1.weight.detach(), w_before2)
 
     m_dis, opt_dis = _make_model_and_opt()
-    dis_args = qt.qDict({"optim": {"optimizer": "hybrid_muon", "optimizer_params": {"lr": 1e-2}, "scheduler": ""}})
-    sched_dis = prepare_scheduler(dis_args, opt_dis)
-    dis_ckp = mgr_dis.save(RunningState(global_step=1), m_dis, _VectorTask(), optimizer=opt_dis, scheduler=sched_dis)
-    bad_dis = torch.load(dis_ckp, map_location="cpu")
-    for g in bad_dis["optimizer_state_dict"]["param_groups"]:
-        g["lr"] = 2.0
-    bad_dis_path = tmp_path / "bad_dis.pt"
-    torch.save(bad_dis, bad_dis_path)
-    tgt_m3, tgt_opt3 = _make_model_and_opt()
-    tgt_dis = prepare_scheduler(dis_args, tgt_opt3)
-    w_before3 = tgt_m3.fc1.weight.detach().clone()
-    with pytest.raises(ValueError, match="disagrees with initial lr"):
-        mgr.load(str(bad_dis_path), torch.device("cpu"), tgt_m3, _VectorTask(), optimizer=tgt_opt3, scheduler=tgt_dis)
-    assert torch.equal(tgt_m3.fc1.weight.detach(), w_before3)
+    dis_ckp = mgr_dis.save(RunningState(global_step=1), m_dis, _VectorTask(), optimizer=opt_dis, scheduler=None)
 
-    # 3. Scheduler-family mismatch (StepLR checkpoint -> configured LambdaLR) rejects BEFORE mutating model.
+    # 3. Opaque non-mapping scheduler_state_dict or 'optimizer' key rejects BEFORE mutating model.
     tgt_m_lam, tgt_opt_lam = _make_model_and_opt()
-    tgt_lam = qWarmupScheduler(
-        tgt_opt_lam, 0, 1.0, torch.optim.lr_scheduler.LambdaLR(tgt_opt_lam, lr_lambda=lambda epoch: 0.5**epoch)
-    )
+    tgt_lam = torch.optim.lr_scheduler.LambdaLR(tgt_opt_lam, lr_lambda=lambda epoch: 0.5**epoch)
     w_before_lam = tgt_m_lam.fc1.weight.detach().clone()
-    with pytest.raises(ValueError, match="lr_lambdas"):
-        mgr.load(str(step_ckp), torch.device("cpu"), tgt_m_lam, _VectorTask(), optimizer=tgt_opt_lam, scheduler=tgt_lam)
+    bad_opaque_payload = torch.load(plat_ckp, map_location="cpu")
+    bad_opaque_payload["scheduler_state_dict"] = "not-a-mapping"
+    bad_opaque_path = tmp_path / "bad_opaque.pt"
+    torch.save(bad_opaque_payload, bad_opaque_path)
+    with pytest.raises(ValueError, match="mapping"):
+        mgr.load(
+            str(bad_opaque_path),
+            torch.device("cpu"),
+            tgt_m_lam,
+            _VectorTask(),
+            optimizer=tgt_opt_lam,
+            scheduler=tgt_lam,
+        )
     assert torch.equal(tgt_m_lam.fc1.weight.detach(), w_before_lam)
 
-    # Native AdamW StepLR -> LambdaLR also fails before mutating weights.
     m_nat_src = _HybridModel()
     opt_nat_src = torch.optim.AdamW(m_nat_src.parameters(), lr=1e-2)
-    sched_nat_step = prepare_scheduler(step_args, opt_nat_src)
+    sched_nat_step = torch.optim.lr_scheduler.StepLR(opt_nat_src, step_size=2, gamma=0.5)
     nat_step_ckp = mgr_nat.save(
         RunningState(global_step=0), m_nat_src, _VectorTask(), optimizer=opt_nat_src, scheduler=sched_nat_step
     )
+    bad_nat_payload = torch.load(nat_step_ckp, map_location="cpu")
+    bad_nat_payload["scheduler_state_dict"]["optimizer"] = None
+    bad_nat_path = tmp_path / "bad_nat_opt_key.pt"
+    torch.save(bad_nat_payload, bad_nat_path)
     m_nat_tgt = _HybridModel()
     opt_nat_tgt = torch.optim.AdamW(m_nat_tgt.parameters(), lr=1e-2)
-    sched_nat_lam = qWarmupScheduler(
-        opt_nat_tgt, 0, 1.0, torch.optim.lr_scheduler.LambdaLR(opt_nat_tgt, lr_lambda=lambda epoch: 0.5**epoch)
-    )
+    sched_nat_lam = torch.optim.lr_scheduler.LambdaLR(opt_nat_tgt, lr_lambda=lambda epoch: 0.5**epoch)
     w_nat_before = m_nat_tgt.fc1.weight.detach().clone()
-    with pytest.raises(ValueError, match="lr_lambdas"):
+    with pytest.raises(ValueError, match="optimizer"):
         mgr.load(
-            str(nat_step_ckp),
+            str(bad_nat_path),
             torch.device("cpu"),
             m_nat_tgt,
             _VectorTask(),
@@ -752,6 +777,7 @@ def test_closing_review_v2_scheduler_save_restore_and_tuple_guards(tmp_path):
     tuple_payload = torch.load(dis_ckp, map_location="cpu")
     tuple_payload["optimizer_state_dict"]["param_groups"] = tuple(tuple_payload["optimizer_state_dict"]["param_groups"])
     tuple_payload.pop("optimizer_param_group_names_hash", None)
+    tuple_payload.pop("optimizer_kind", None)
     tuple_path = tmp_path / "tuple_hybrid.pt"
     torch.save(tuple_payload, tuple_path)
     m_nat_tuple = _HybridModel()
@@ -771,7 +797,7 @@ def test_closing_review_v2_scheduler_save_restore_and_tuple_guards(tmp_path):
         lr=1e-2,
     )
     w_tuple_before = m_nat_tuple.fc1.weight.detach().clone()
-    with pytest.raises(ValueError, match="qqtools_kind"):
+    with pytest.raises(ValueError, match=r"optimizer_state_dict\['state'\] must be a mapping"):
         mgr.load(str(tuple_path), torch.device("cpu"), m_nat_tuple, _VectorTask(), optimizer=opt_nat_tuple)
     assert torch.equal(m_nat_tuple.fc1.weight.detach(), w_tuple_before)
 
@@ -787,31 +813,25 @@ def test_closing_review_v2_scheduler_save_restore_and_tuple_guards(tmp_path):
     with pytest.raises(ValueError, match="role mismatch"):
         mgr.save(RunningState(global_step=0), m_role, _VectorTask(), optimizer=opt_role)
 
-    m_base, opt_base = _make_model_and_opt()
-    sched_base = prepare_scheduler(step_args, opt_base)
-    sched_base.main_scheduler.base_lrs = [0.99] * len(opt_base.param_groups)
-    with pytest.raises(ValueError, match="base_lrs"):
-        mgr.save(RunningState(global_step=0), m_base, _VectorTask(), optimizer=opt_base, scheduler=sched_base)
-
     # Non-empty phased optimizer state at completed_steps == 0 rejected before save.
     m_phased = _HybridModel()
-    plan = compile_optim_phase_plan(
+    plan = compile_optim_plan(
         {
             "optimizer": "hybrid_muon",
             "optimizer_params": {"lr": 1e-2, "weight_decay": 0.01},
             "phases": {"p0": {"steps": 2, "scheduler": "constant"}},
         },
-        effective_budget=2,
+        total_steps=2,
     )
     layout = ParamGroupLayout.from_model(m_phased, include_hybrid=True)
-    controller = OptimPhaseController.from_fresh(plan, layout)
+    controller = OptimController.from_fresh(plan, layout)
     controller.optimizer.state[m_phased.fc1.weight] = {"momentum_buffer": torch.zeros_like(m_phased.fc1.weight)}
     with pytest.raises(RuntimeError, match="empty optimizer state"):
-        controller.phase_state_dict()
+        controller.plan_state_dict()
 
     # CheckpointPlugin._guard_save_nan rejects foreign optimizer parameters before gather/persistence.
     m_guard, opt_guard = _make_model_and_opt()
-    runtime = StandardOptimRuntime(opt_guard, None)
+    runtime = BoundRuntime(opt_guard, None)
     plugin = CheckpointPlugin.from_runtime(
         optim_runtime=runtime,
         checkpoint_manager=mgr,
@@ -824,27 +844,21 @@ def test_closing_review_v2_scheduler_save_restore_and_tuple_guards(tmp_path):
             completion_save=False,
             keep_only_latest_regular=False,
         ),
-        optimizer=opt_guard,
     )
     opt_guard.param_groups[0]["params"][0] = nn.Parameter(torch.randn_like(m_guard.fc1.weight))
     with pytest.raises(RuntimeError, match="not belonging to model"):
         plugin._guard_save_nan(0.5)
 
 
-def test_closing_review_v3_recovery_clocks_binding_expectations_and_schedulers(tmp_path):
-    """Cover P1/P2 findings from closing review #3 with unchanged-weight and parity assertions."""
-    from qqtools.plugins.qpipeline.entry_utils.phased_optim import (
-        OptimPhaseController,
-        ParamGroupLayout,
-        compile_optim_phase_plan,
-    )
-    from qqtools.plugins.qpipeline.entry_utils.scheduler import qWarmupScheduler
+def test_hybrid_muon_recovery_clocks_binding_and_schedulers(tmp_path):
+    """Cover HybridMuon recovery clocks, binding, and scheduler invariants with unchanged-weight assertions."""
+    from qqtools.plugins.qpipeline.entry_utils.optim_plan import OptimController, ParamGroupLayout, compile_optim_plan
     from qqtools.plugins.qpipeline.runner.runner_utils.ckp_manager import (
         CheckpointManager,
         CheckpointPlugin,
         CheckpointPolicy,
     )
-    from qqtools.plugins.qpipeline.runner.runner_utils.optim_setup import StandardOptimRuntime
+    from qqtools.plugins.qpipeline.runner.runner_utils.optim_runtime import PlanRuntime
 
     mgr = CheckpointManager(str(tmp_path))
 
@@ -853,40 +867,51 @@ def test_closing_review_v3_recovery_clocks_binding_expectations_and_schedulers(t
         args = qt.qDict({"optim": {"optimizer": "hybrid_muon", "optimizer_params": {"lr": 1e-2, "weight_decay": wd}}})
         return m, prepare_optimizer(args, m)
 
-    # P1 #1a: LambdaLR with invalid lr_lambdas=[42] is rejected before model or optimizer mutation.
+    # Corrupt PlateauPolicy state is rejected before model or optimizer mutation.
+    from qqtools.plugins.qpipeline.entry_utils.scheduler import PlateauPolicy, PlateauSpec
+
     m_lam, opt_lam = _make_model_and_opt()
-    lam_sched = qWarmupScheduler(
-        opt_lam, 0, 1.0, torch.optim.lr_scheduler.LambdaLR(opt_lam, lr_lambda=lambda e: 0.9**e)
-    )
+    lam_sched = torch.optim.lr_scheduler.LambdaLR(opt_lam, lr_lambda=lambda e: 0.9**e)
     loss = (m_lam(torch.randn(4, 8)) ** 2).mean()
     loss.backward()
     opt_lam.step()
-    lam_sched.step_after_optimizer_update()
+    lam_sched.step()
     lam_ckp = mgr.save(RunningState(global_step=1), m_lam, _VectorTask(), optimizer=opt_lam, scheduler=lam_sched)
 
-    bad_lam = torch.load(lam_ckp, map_location="cpu")
-    bad_lam["scheduler_state_dict"]["main"]["lr_lambdas"] = [42] * len(opt_lam.param_groups)
-    bad_lam_path = tmp_path / "bad_lambda_elem.pt"
-    torch.save(bad_lam, bad_lam_path)
+    m_plat_v3, opt_plat_v3 = _make_model_and_opt()
+    spec_v3 = PlateauSpec(base_lr=1e-2, mode="min", factor=0.5, patience=1, target="val_loss")
+    plat_v3 = PlateauPolicy(opt_plat_v3, spec_v3)
+    loss_p = (m_plat_v3(torch.randn(4, 8)) ** 2).mean()
+    loss_p.backward()
+    opt_plat_v3.step()
+    plat_v3.step(1.0)
+    plat_v3_ckp = CheckpointManager(str(tmp_path / "plat_v3")).save(
+        RunningState(global_step=1), m_plat_v3, _VectorTask(), optimizer=opt_plat_v3, scheduler=plat_v3
+    )
+    bad_plat_v3 = torch.load(plat_v3_ckp, map_location="cpu")
+    bad_plat_v3["scheduler_state_dict"]["bad_epochs"] = -1
+    bad_plat_v3_path = tmp_path / "bad_plateau_v3.pt"
+    torch.save(bad_plat_v3, bad_plat_v3_path)
+    m_tgt_p, opt_tgt_p = _make_model_and_opt()
+    tgt_plat_v3 = PlateauPolicy(opt_tgt_p, spec_v3)
+    w_before_p = m_tgt_p.fc1.weight.detach().clone()
+    with pytest.raises(ValueError, match="bad_epochs"):
+        mgr.load(
+            str(bad_plat_v3_path),
+            torch.device("cpu"),
+            m_tgt_p,
+            _VectorTask(),
+            optimizer=opt_tgt_p,
+            scheduler=tgt_plat_v3,
+        )
+    assert torch.equal(m_tgt_p.fc1.weight.detach(), w_before_p)
+    assert len(opt_tgt_p.state) == 0
+
     m_tgt, opt_tgt = _make_model_and_opt()
-    tgt_lam = qWarmupScheduler(opt_tgt, 0, 1.0, torch.optim.lr_scheduler.LambdaLR(opt_tgt, lr_lambda=lambda e: 0.9**e))
+    tgt_lam = torch.optim.lr_scheduler.LambdaLR(opt_tgt, lr_lambda=lambda e: 0.9**e)
     w_before = m_tgt.fc1.weight.detach().clone()
-    with pytest.raises(ValueError, match="lr_lambdas"):
-        mgr.load(str(bad_lam_path), torch.device("cpu"), m_tgt, _VectorTask(), optimizer=opt_tgt, scheduler=tgt_lam)
-    assert torch.equal(m_tgt.fc1.weight.detach(), w_before)
-    assert len(opt_tgt.state) == 0
 
-    # P1 #1b: Saved group initial_lr=None is rejected before model or optimizer mutation.
-    bad_init = torch.load(lam_ckp, map_location="cpu")
-    bad_init["optimizer_state_dict"]["param_groups"][0]["initial_lr"] = None
-    bad_init_path = tmp_path / "bad_init_none.pt"
-    torch.save(bad_init, bad_init_path)
-    with pytest.raises(ValueError, match="initial_lr"):
-        mgr.load(str(bad_init_path), torch.device("cpu"), m_tgt, _VectorTask(), optimizer=opt_tgt, scheduler=tgt_lam)
-    assert torch.equal(m_tgt.fc1.weight.detach(), w_before)
-    assert len(opt_tgt.state) == 0
-
-    # P1 #1c: Model shape mismatch on second parameter is rejected before copying the first parameter.
+    # Model shape mismatch on second parameter is rejected before copying the first parameter.
     bad_shape = torch.load(lam_ckp, map_location="cpu")
     bad_shape["model_state_dict"]["fc1.bias"] = torch.zeros(999)
     bad_shape_path = tmp_path / "bad_model_shape.pt"
@@ -896,7 +921,7 @@ def test_closing_review_v3_recovery_clocks_binding_expectations_and_schedulers(t
     assert torch.equal(m_tgt.fc1.weight.detach(), w_before)
     assert len(opt_tgt.state) == 0
 
-    # P1 #2: Missing state.global_step rejected even when top-level global_step exists; step-0 non-empty state rejected.
+    # Missing state.global_step rejected even when top-level global_step exists; step-0 non-empty state rejected.
     missing_nested_step = torch.load(lam_ckp, map_location="cpu")
     missing_nested_step["state"].pop("global_step")
     missing_nested_path = tmp_path / "missing_nested_step.pt"
@@ -907,11 +932,8 @@ def test_closing_review_v3_recovery_clocks_binding_expectations_and_schedulers(t
         )
     assert torch.equal(m_tgt.fc1.weight.detach(), w_before)
 
-    with pytest.raises(ValueError, match="empty optimizer state"):
-        mgr.save(RunningState(global_step=0), m_lam, _VectorTask(), optimizer=opt_lam)
-
+    # Step-0 populated HybridMuon state is rejected on restore before mutating model.
     step0_populated = torch.load(lam_ckp, map_location="cpu")
-    step0_populated["global_step"] = 0
     step0_populated["state"]["global_step"] = 0
     step0_populated["scheduler_state_dict"] = None
     step0_path = tmp_path / "step0_populated.pt"
@@ -919,24 +941,24 @@ def test_closing_review_v3_recovery_clocks_binding_expectations_and_schedulers(t
     with pytest.raises(ValueError, match="empty optimizer state"):
         mgr.load(str(step0_path), torch.device("cpu"), m_tgt, _VectorTask(), optimizer=opt_tgt)
 
-    # P1 #3: Phased checkpoint guard rejects replaced model weight even with identical shape and name.
+    # Phased checkpoint guard rejects replaced model weight even with identical shape and name.
     m_phased = _HybridModel()
-    plan = compile_optim_phase_plan(
+    plan = compile_optim_plan(
         {
             "optimizer": "hybrid_muon",
             "optimizer_params": {"lr": 1e-2, "weight_decay": 0.01},
             "phases": {"p0": {"steps": 4, "scheduler": "constant"}},
         },
-        effective_budget=4,
+        total_steps=4,
     )
     layout = ParamGroupLayout.from_model(m_phased, include_hybrid=True)
-    ctrl = OptimPhaseController.from_fresh(plan, layout)
+    ctrl = OptimController.from_fresh(plan, layout)
     (m_phased(torch.randn(4, 8)) ** 2).mean().backward()
     ctrl.step()
-    ctrl.after_update()
+    ctrl.after_update(1)
     m_phased.fc1.weight = nn.Parameter(m_phased.fc1.weight.detach().clone())
     phased_plugin = CheckpointPlugin.from_runtime(
-        optim_runtime=ctrl,
+        optim_runtime=PlanRuntime(ctrl),
         checkpoint_manager=mgr,
         model=m_phased,
         task=_VectorTask(),
@@ -947,119 +969,8 @@ def test_closing_review_v3_recovery_clocks_binding_expectations_and_schedulers(t
     )
     with pytest.raises(RuntimeError, match="no longer matches current model"):
         phased_plugin._guard_save_nan(0.5)
-    with pytest.raises(ValueError, match="not belonging to model"):
-        mgr.save(
-            RunningState(global_step=1),
-            m_phased,
-            _VectorTask(),
-            optimizer=ctrl.optimizer,
-            optim_phase_state=ctrl.phase_state_dict(),
-        )
-
-    # P1 #4: Standard runtime-backed pre-save rejects mutated weight_decay and reversed in-group param order.
-    m_drift, opt_drift = _make_model_and_opt(wd=0.01)
-    rt_drift = StandardOptimRuntime(opt_drift, None, model=m_drift)
-    plug_drift = CheckpointPlugin.from_runtime(
-        optim_runtime=rt_drift,
-        checkpoint_manager=mgr,
-        model=m_drift,
-        task=_VectorTask(),
-        state=RunningState(global_step=0),
-        policy=CheckpointPolicy(
-            save_interval=1, restore_path=None, completion_save=False, keep_only_latest_regular=False
-        ),
-    )
-    opt_drift.param_groups[0]["weight_decay"] = 0.5
-    with pytest.raises(RuntimeError, match="weight_decay drifted"):
-        plug_drift._guard_save_nan(0.5)
-    opt_drift.param_groups[0]["weight_decay"] = 0.01
-    aux_idx = next(i for i, g in enumerate(opt_drift.param_groups) if len(g["params"]) >= 2)
-    opt_drift.param_groups[aux_idx]["params"].reverse()
-    with pytest.raises(RuntimeError, match="drifted from construction"):
-        plug_drift._guard_save_nan(0.5)
-
-    # P2 #6: StandardOptimRuntime rejects divergent master LRs at binding and before step().
-    m_div, opt_div = _make_model_and_opt()
-    div_sched = qWarmupScheduler(
-        opt_div,
-        0,
-        1.0,
-        torch.optim.lr_scheduler.LambdaLR(
-            opt_div,
-            lr_lambda=[
-                lambda e, idx=i: (0.5 if idx == 0 else 1.0) ** (e + 1) for i in range(len(opt_div.param_groups))
-            ],
-        ),
-    )
-    with pytest.raises(ValueError, match="single shared master lr"):
-        StandardOptimRuntime(opt_div, div_sched, model=m_div)
-
-    m_div2, opt_div2 = _make_model_and_opt()
-    div_sched2 = qWarmupScheduler(
-        opt_div2,
-        0,
-        1.0,
-        torch.optim.lr_scheduler.LambdaLR(
-            opt_div2,
-            lr_lambda=[
-                lambda e, idx=i: 1.0 if e == 0 else (0.5 if idx == 0 else 1.0)
-                for i in range(len(opt_div2.param_groups))
-            ],
-        ),
-    )
-    rt_div2 = StandardOptimRuntime(opt_div2, div_sched2, model=m_div2)
-    (m_div2(torch.randn(4, 8)) ** 2).mean().backward()
-    rt_div2.step()
-    rt_div2.after_update()  # Diverges group LRs at epoch=1.
-    rt_div2.zero_grad()
-    (m_div2(torch.randn(4, 8)) ** 2).mean().backward()
-    with pytest.raises(ValueError, match="single shared master lr"):
-        rt_div2.step()
-
-    # P2 #7a: Valid LambdaLR(0.5 ** (e + 1)) with warmup_steps=2 saves and restores cleanly at warmup completion.
-    m_wlam, opt_wlam = _make_model_and_opt()
-    wlam_sched = qWarmupScheduler(
-        opt_wlam, 2, 0.1, torch.optim.lr_scheduler.LambdaLR(opt_wlam, lr_lambda=lambda e: 0.5 ** (e + 1))
-    )
-    for step_idx in range(1, 3):
-        opt_wlam.zero_grad()
-        (m_wlam(torch.randn(4, 8)) ** 2).mean().backward()
-        opt_wlam.step()
-        wlam_sched.step_after_optimizer_update()
-    wlam_ckp = mgr.save(RunningState(global_step=2), m_wlam, _VectorTask(), optimizer=opt_wlam, scheduler=wlam_sched)
-    m_wlam_r, opt_wlam_r = _make_model_and_opt()
-    wlam_sched_r = qWarmupScheduler(
-        opt_wlam_r, 2, 0.1, torch.optim.lr_scheduler.LambdaLR(opt_wlam_r, lr_lambda=lambda e: 0.5 ** (e + 1))
-    )
-    mgr.load(str(wlam_ckp), torch.device("cpu"), m_wlam_r, _VectorTask(), optimizer=opt_wlam_r, scheduler=wlam_sched_r)
-    assert math.isclose(opt_wlam_r.param_groups[0]["lr"], 0.005, rel_tol=1e-9)
-
-    # P2 #8: Native AdamW leaf inside a mixed phased plan rejects missing exp_avg in phase_state_dict().
-    m_mix = _HybridModel()
-    mix_plan = compile_optim_phase_plan(
-        {
-            "optimizer": "adamw",
-            "optimizer_params": {"lr": 1e-2, "weight_decay": 0.01},
-            "phases": {
-                "p0": {"steps": 2, "scheduler": "constant"},
-                "p1": {
-                    "steps": 2,
-                    "optimizer": "hybrid_muon",
-                    "optimizer_params": {"lr": 1e-2, "weight_decay": 0.01},
-                    "scheduler": "constant",
-                },
-            },
-        },
-        effective_budget=4,
-    )
-    mix_layout = ParamGroupLayout.from_model(m_mix, include_hybrid=True)
-    mix_ctrl = OptimPhaseController.from_fresh(mix_plan, mix_layout)
-    (m_mix(torch.randn(4, 8)) ** 2).mean().backward()
-    mix_ctrl.step()
-    mix_ctrl.after_update()
-    mix_ctrl.optimizer.state[m_mix.fc1.weight].pop("exp_avg")
-    with pytest.raises(RuntimeError, match="exp_avg"):
-        mix_ctrl.phase_state_dict()
+    with pytest.raises(RuntimeError, match="no longer matches current model"):
+        mgr.save(RunningState(global_step=1), m_phased, _VectorTask(), optim_runtime=PlanRuntime(ctrl))
 
 
 def test_torch_and_optim_package_exports_are_lazy():
@@ -1090,22 +1001,16 @@ def test_torch_and_optim_package_exports_are_lazy():
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
-def test_closing_review_v4_targeted_recovery_scheduler_and_step_guards(tmp_path):
-    """Regression coverage for all 9 targeted fixes from closing review #4."""
+def test_hybrid_muon_targeted_recovery_scheduler_and_step_guards(tmp_path):
+    """Regression coverage for HybridMuon recovery, scheduler composition, and step guards."""
     from torch.optim.lr_scheduler import ChainedScheduler, ConstantLR, LinearLR, ReduceLROnPlateau, SequentialLR, StepLR
 
-    from qqtools.plugins.qpipeline.entry_utils.phased_optim import (
-        OptimPhaseController,
-        ParamGroupLayout,
-        compile_optim_phase_plan,
-    )
-    from qqtools.plugins.qpipeline.entry_utils.scheduler import qWarmupScheduler
+    from qqtools.plugins.qpipeline.entry_utils.optim_plan import OptimController, ParamGroupLayout, compile_optim_plan
     from qqtools.plugins.qpipeline.runner.runner_utils.ckp_manager import (
         CheckpointManager,
         CheckpointPlugin,
         CheckpointPolicy,
     )
-    from qqtools.plugins.qpipeline.runner.runner_utils.optim_setup import StandardOptimRuntime
 
     mgr = CheckpointManager(str(tmp_path / "ckp"))
 
@@ -1114,94 +1019,83 @@ def test_closing_review_v4_targeted_recovery_scheduler_and_step_guards(tmp_path)
         args = qt.qDict({"optim": {"optimizer": "hybrid_muon", "optimizer_params": {"lr": 1e-2, "weight_decay": wd}}})
         return m, prepare_optimizer(args, m)
 
-    # P1 #1: Invalid Plateau threshold_mode='bad' / cooldown=-1 rejected before model or optimizer mutation.
+    # Invalid PlateauPolicy cooldown_counter > cooldown / bad_epochs rejected before mutation.
+    from qqtools.plugins.qpipeline.entry_utils.scheduler import PlateauPolicy, PlateauSpec
+
     m_plat, opt_plat = _make_model_and_opt()
-    plat_sched = qWarmupScheduler(opt_plat, 0, 1.0, ReduceLROnPlateau(opt_plat, mode="min", patience=1))
+    plat_spec = PlateauSpec(base_lr=1e-2, mode="min", factor=0.5, patience=1, cooldown=1, target="val_loss")
+    plat_sched = PlateauPolicy(opt_plat, plat_spec)
     (m_plat(torch.randn(4, 8)) ** 2).mean().backward()
     opt_plat.step()
-    plat_sched.step_main(1.0)
+    plat_sched.step(1.0)
     plat_ckp = mgr.save(RunningState(global_step=1), m_plat, _VectorTask(), optimizer=opt_plat, scheduler=plat_sched)
-    for field, bad_val in (("threshold_mode", "bad"), ("cooldown", -1)):
+    for field, bad_val in (("bad_epochs", -1), ("cooldown_counter", -1), ("cooldown_counter", 2)):
         bad_plat = torch.load(plat_ckp, map_location="cpu")
-        bad_plat["scheduler_state_dict"]["main"][field] = bad_val
-        bad_path = tmp_path / f"bad_plat_{field}.pt"
+        bad_plat["scheduler_state_dict"][field] = bad_val
+        bad_path = tmp_path / f"bad_plat_{field}_{bad_val}.pt"
         torch.save(bad_plat, bad_path)
         m_tgt, opt_tgt = _make_model_and_opt()
-        tgt_plat = qWarmupScheduler(opt_tgt, 0, 1.0, ReduceLROnPlateau(opt_tgt, mode="min", patience=1))
+        tgt_plat = PlateauPolicy(opt_tgt, plat_spec)
         w_before = m_tgt.fc1.weight.detach().clone()
         with pytest.raises(ValueError, match=field):
             mgr.load(str(bad_path), torch.device("cpu"), m_tgt, _VectorTask(), optimizer=opt_tgt, scheduler=tgt_plat)
         assert torch.equal(m_tgt.fc1.weight.detach(), w_before)
         assert len(opt_tgt.state) == 0
 
-    # P1 #1b: Plateau cooldown_counter > cooldown and warmup _step_count=None rejected before mutation.
+    # HybridMuon plateau rejects None scheduler_state_dict and mismatched PlateauSpec before mutation.
+    none_sched_plat = torch.load(plat_ckp, map_location="cpu")
+    none_sched_plat["scheduler_state_dict"] = None
+    none_sched_path = tmp_path / "bad_plat_none_sched.pt"
+    torch.save(none_sched_plat, none_sched_path)
+    m_ns, opt_ns = _make_model_and_opt()
+    sched_ns = PlateauPolicy(opt_ns, plat_spec)
+    w_ns_before = m_ns.fc1.weight.detach().clone()
+    with pytest.raises(ValueError, match="scheduler_state_dict"):
+        mgr.load(str(none_sched_path), torch.device("cpu"), m_ns, _VectorTask(), optimizer=opt_ns, scheduler=sched_ns)
+    assert torch.equal(m_ns.fc1.weight.detach(), w_ns_before)
+
+    # PlateauPolicy spec mismatch rejected before mutation.
     bad_cd = torch.load(plat_ckp, map_location="cpu")
-    bad_cd["scheduler_state_dict"]["main"]["cooldown_counter"] = 5
-    bad_cd_path = tmp_path / "bad_plat_cooldown_counter.pt"
+    bad_cd["scheduler_state_dict"]["spec"] = {**bad_cd["scheduler_state_dict"]["spec"], "patience": 99}
+    bad_cd_path = tmp_path / "bad_plat_spec.pt"
     torch.save(bad_cd, bad_cd_path)
     m_cd, opt_cd = _make_model_and_opt()
-    sched_cd = qWarmupScheduler(opt_cd, 0, 1.0, ReduceLROnPlateau(opt_cd, mode="min", patience=1))
+    sched_cd = PlateauPolicy(opt_cd, plat_spec)
     w_cd_before = m_cd.fc1.weight.detach().clone()
-    with pytest.raises(ValueError, match="cooldown_counter"):
+    with pytest.raises(ValueError, match="matching PlateauSpec"):
         mgr.load(str(bad_cd_path), torch.device("cpu"), m_cd, _VectorTask(), optimizer=opt_cd, scheduler=sched_cd)
     assert torch.equal(m_cd.fc1.weight.detach(), w_cd_before)
     assert len(opt_cd.state) == 0
 
-    m_wstep, opt_wstep = _make_model_and_opt()
-    sched_wstep = qWarmupScheduler(opt_wstep, 2, 0.1, StepLR(opt_wstep, step_size=2, gamma=0.5))
-    (m_wstep(torch.randn(4, 8)) ** 2).mean().backward()
-    opt_wstep.step()
-    sched_wstep.step_after_optimizer_update()
-    wstep_mgr = CheckpointManager(str(tmp_path / "wstep_ckp"))
-    wstep_ckp = wstep_mgr.save(
-        RunningState(global_step=1), m_wstep, _VectorTask(), optimizer=opt_wstep, scheduler=sched_wstep
-    )
-    bad_wstep = torch.load(wstep_ckp, map_location="cpu")
-    bad_wstep["scheduler_state_dict"]["warmup"]["_step_count"] = None
-    bad_wstep_path = tmp_path / "bad_warmup_step_count.pt"
-    torch.save(bad_wstep, bad_wstep_path)
-    m_wstep_t, opt_wstep_t = _make_model_and_opt()
-    sched_wstep_t = qWarmupScheduler(opt_wstep_t, 2, 0.1, StepLR(opt_wstep_t, step_size=2, gamma=0.5))
-    w_ws_before = m_wstep_t.fc1.weight.detach().clone()
-    with pytest.raises(ValueError, match="_step_count"):
-        mgr.load(
-            str(bad_wstep_path),
-            torch.device("cpu"),
-            m_wstep_t,
-            _VectorTask(),
-            optimizer=opt_wstep_t,
-            scheduler=sched_wstep_t,
-        )
-    assert torch.equal(m_wstep_t.fc1.weight.detach(), w_ws_before)
-    assert len(opt_wstep_t.state) == 0
-
-    # P2 #5 (v5): Missing batch_idx_in_epoch in standard HybridMuon checkpoint rejected before mutating weights.
+    # Missing batch_idx_in_epoch in standard HybridMuon checkpoint rejected before mutating weights.
     missing_cur = torch.load(plat_ckp, map_location="cpu")
     missing_cur["state"].pop("batch_idx_in_epoch")
     missing_cur_path = tmp_path / "missing_batch_idx.pt"
     torch.save(missing_cur, missing_cur_path)
     m_mc, opt_mc = _make_model_and_opt()
-    sched_mc = qWarmupScheduler(opt_mc, 0, 1.0, ReduceLROnPlateau(opt_mc, mode="min", patience=1))
+    sched_mc = PlateauPolicy(opt_mc, plat_spec)
     w_mc_before = m_mc.fc1.weight.detach().clone()
     with pytest.raises(ValueError, match="state.batch_idx_in_epoch"):
         mgr.load(str(missing_cur_path), torch.device("cpu"), m_mc, _VectorTask(), optimizer=opt_mc, scheduler=sched_mc)
     assert torch.equal(m_mc.fc1.weight.detach(), w_mc_before)
 
-    # P1 #4 (v5): Flipping target optimizer's construction role before restore fails BEFORE mutating weights.
+    # Flipping target optimizer's construction role before restore fails BEFORE mutating weights.
     m_flip, opt_flip = _make_model_and_opt()
-    sched_flip = qWarmupScheduler(opt_flip, 0, 1.0, ReduceLROnPlateau(opt_flip, mode="min", patience=1))
+    sched_flip = PlateauPolicy(opt_flip, plat_spec)
     opt_flip.param_groups[0]["use_muon"] = False
     w_flip_before = m_flip.fc1.weight.detach().clone()
     with pytest.raises(ValueError, match="role mismatch"):
         mgr.load(str(plat_ckp), torch.device("cpu"), m_flip, _VectorTask(), optimizer=opt_flip, scheduler=sched_flip)
     assert torch.equal(m_flip.fc1.weight.detach(), w_flip_before)
 
-    # P1 #2: Standard resume rejects out-of-range batch_idx_in_epoch before overwriting model weights.
+    # Standard resume rejects out-of-range batch_idx_in_epoch before overwriting model weights.
     m_cur = _HybridModel()
     log_dir = tmp_path / "cursor_run"
+    cur_args = _std_args()
+    cur_args.optim.scheduler_params.T_max = 1
     _run_train(
         log_dir,
-        _std_args(),
+        cur_args,
         m_cur,
         _VectorTask(num_samples=8),
         max_steps=1,
@@ -1215,10 +1109,12 @@ def test_closing_review_v4_targeted_recovery_scheduler_and_step_guards(tmp_path)
     torch.save(bad_cur, bad_cur_path)
     m_cur_tgt = _HybridModel()
     w_cur_before = m_cur_tgt.fc1.weight.detach().clone()
+    cur_resume_args = _std_args(ckp_file=bad_cur_path)
+    cur_resume_args.optim.scheduler_params.T_max = 2
     with pytest.raises(ValueError, match="batch_idx_in_epoch"):
         _run_train(
             log_dir,
-            _std_args(ckp_file=bad_cur_path),
+            cur_resume_args,
             m_cur_tgt,
             _VectorTask(num_samples=8),
             max_steps=2,
@@ -1227,79 +1123,32 @@ def test_closing_review_v4_targeted_recovery_scheduler_and_step_guards(tmp_path)
         )
     assert torch.equal(m_cur_tgt.fc1.weight.detach(), w_cur_before)
 
-    # P1 #3: Phased native AdamW leaf rejects NaN exp_avg_sq on both save and restore.
-    m_mix = _HybridModel()
-    mix_plan = compile_optim_phase_plan(
-        {
-            "optimizer": "adamw",
-            "optimizer_params": {"lr": 1e-2, "weight_decay": 0.01},
-            "phases": {
-                "p0": {"steps": 2, "scheduler": "constant"},
-                "p1": {
-                    "steps": 2,
-                    "optimizer": "hybrid_muon",
-                    "optimizer_params": {"lr": 1e-2, "weight_decay": 0.01},
-                    "scheduler": "constant",
-                },
-            },
-        },
-        effective_budget=4,
-    )
-    mix_layout = ParamGroupLayout.from_model(m_mix, include_hybrid=True)
-    mix_ctrl = OptimPhaseController.from_fresh(mix_plan, mix_layout)
-    (m_mix(torch.randn(4, 8)) ** 2).mean().backward()
-    mix_ctrl.step()
-    mix_ctrl.after_update()
-    valid_phase_state = mix_ctrl.phase_state_dict()
-    corrupt_opt_state = copy.deepcopy(mix_ctrl.optimizer.state_dict())
-    corrupt_opt_state["state"][0]["exp_avg_sq"].fill_(float("nan"))
-    with pytest.raises(ValueError, match="Non-finite"):
-        OptimPhaseController.from_checkpoint(
-            mix_plan,
-            mix_layout,
-            optimizer_state=corrupt_opt_state,
-            phase_state=valid_phase_state,
-            global_step=1,
-        )
-    mix_ctrl.optimizer.state[m_mix.fc1.weight]["exp_avg_sq"].fill_(float("nan"))
-    with pytest.raises(RuntimeError, match="Non-finite"):
-        mix_ctrl.phase_state_dict()
-    # Direct CheckpointManager.save with phased state also rejects corrupted native AdamW moments.
-    with pytest.raises(ValueError, match="Non-finite"):
-        mgr.save(
-            RunningState(global_step=1),
-            m_mix,
-            _VectorTask(),
-            optimizer=mix_ctrl.optimizer,
-            optim_phase_state=valid_phase_state,
-        )
-
-    # P1 #1 (v5): Native phased checkpoints preserve Complex64 AdamW and Sparse Embedding SGD compatibility.
+    # Native phased checkpoints preserve Complex64 AdamW and Sparse Embedding SGD compatibility.
     class _ComplexModel(nn.Module):
         def __init__(self):
             super().__init__()
             self.w = nn.Parameter(torch.randn(4, 4, dtype=torch.complex64))
 
     m_cplx = _ComplexModel()
-    cplx_plan = compile_optim_phase_plan(
+    cplx_plan = compile_optim_plan(
         {
             "optimizer": "adamw",
             "optimizer_params": {"lr": 1e-2, "weight_decay": 0.01},
             "phases": {"p0": {"steps": 4, "scheduler": "constant"}},
         },
-        effective_budget=4,
+        total_steps=4,
     )
     cplx_layout = ParamGroupLayout.from_model(m_cplx)
-    cplx_ctrl = OptimPhaseController.from_fresh(cplx_plan, cplx_layout)
+    cplx_ctrl = OptimController.from_fresh(cplx_plan, cplx_layout)
     m_cplx.w.grad = torch.randn_like(m_cplx.w)
     cplx_ctrl.step()
-    cplx_ctrl.after_update()
-    cplx_ps = cplx_ctrl.phase_state_dict()
-    cplx_restored = OptimPhaseController.from_checkpoint(
+    cplx_ctrl.after_update(1)
+    cplx_ps = cplx_ctrl.plan_state_dict()
+    cplx_restored = OptimController.from_checkpoint(
         cplx_plan,
         cplx_layout,
         optimizer_state=cplx_ctrl.optimizer.state_dict(),
-        phase_state=cplx_ps,
+        plan_state=cplx_ps,
         global_step=1,
     )
     assert cplx_restored.completed_steps == 1
@@ -1310,77 +1159,103 @@ def test_closing_review_v4_targeted_recovery_scheduler_and_step_guards(tmp_path)
             self.emb = nn.Embedding(8, 4, sparse=True)
 
     m_sp = _SparseEmbModel()
-    sp_plan = compile_optim_phase_plan(
+    sp_plan = compile_optim_plan(
         {
             "optimizer": "sgd",
             "optimizer_params": {"lr": 1e-2, "momentum": 0.9},
             "phases": {"p0": {"steps": 4, "scheduler": "constant"}},
         },
-        effective_budget=4,
+        total_steps=4,
     )
     sp_layout = ParamGroupLayout.from_model(m_sp)
-    sp_ctrl = OptimPhaseController.from_fresh(sp_plan, sp_layout)
+    sp_ctrl = OptimController.from_fresh(sp_plan, sp_layout)
     m_sp.emb(torch.tensor([1, 3])).sum().backward()
     sp_ctrl.step()
-    sp_ctrl.after_update()
-    sp_ps = sp_ctrl.phase_state_dict()
-    sp_restored = OptimPhaseController.from_checkpoint(
+    sp_ctrl.after_update(1)
+    sp_ps = sp_ctrl.plan_state_dict()
+    sp_restored = OptimController.from_checkpoint(
         sp_plan,
         sp_layout,
         optimizer_state=sp_ctrl.optimizer.state_dict(),
-        phase_state=sp_ps,
+        plan_state=sp_ps,
         global_step=1,
     )
     assert sp_restored.completed_steps == 1
 
-    # P2 #6: Direct CheckpointManager.save rejects group initial_lr=None.
-    m_init, opt_init = _make_model_and_opt()
-    opt_init.param_groups[0]["initial_lr"] = None
-    with pytest.raises(ValueError, match="initial_lr"):
-        mgr.save(RunningState(global_step=0), m_init, _VectorTask(), optimizer=opt_init)
-
-    # P2 #7: Injected composite schedulers (SequentialLR and ChainedScheduler) save and restore cleanly.
+    # Injected composite schedulers (SequentialLR and ChainedScheduler) save and restore cleanly.
     for kind in ("sequential", "chained"):
         m_comp, opt_comp = _make_model_and_opt()
         if kind == "sequential":
-            main_comp = SequentialLR(
+            sched_comp = SequentialLR(
                 opt_comp,
                 [LinearLR(opt_comp, start_factor=0.5, total_iters=2), StepLR(opt_comp, step_size=2, gamma=0.5)],
                 milestones=[2],
             )
         else:
-            main_comp = ChainedScheduler(
+            sched_comp = ChainedScheduler(
                 [ConstantLR(opt_comp, factor=0.5, total_iters=2), StepLR(opt_comp, step_size=2, gamma=0.5)],
                 optimizer=opt_comp,
             )
-        sched_comp = qWarmupScheduler(opt_comp, 0, 1.0, main_comp)
         (m_comp(torch.randn(4, 8)) ** 2).mean().backward()
         opt_comp.step()
-        sched_comp.step_after_optimizer_update()
+        sched_comp.step()
         comp_ckp = mgr.save(
             RunningState(global_step=1), m_comp, _VectorTask(), optimizer=opt_comp, scheduler=sched_comp
         )
         m_comp_r, opt_comp_r = _make_model_and_opt()
         if kind == "sequential":
-            main_comp_r = SequentialLR(
+            sched_comp_r = SequentialLR(
                 opt_comp_r,
                 [LinearLR(opt_comp_r, start_factor=0.5, total_iters=2), StepLR(opt_comp_r, step_size=2, gamma=0.5)],
                 milestones=[2],
             )
         else:
-            main_comp_r = ChainedScheduler(
+            sched_comp_r = ChainedScheduler(
                 [ConstantLR(opt_comp_r, factor=0.5, total_iters=2), StepLR(opt_comp_r, step_size=2, gamma=0.5)],
                 optimizer=opt_comp_r,
             )
-        sched_comp_r = qWarmupScheduler(opt_comp_r, 0, 1.0, main_comp_r)
         mgr.load(
             str(comp_ckp), torch.device("cpu"), m_comp_r, _VectorTask(), optimizer=opt_comp_r, scheduler=sched_comp_r
         )
         assert math.isclose(opt_comp_r.param_groups[0]["lr"], opt_comp.param_groups[0]["lr"], rel_tol=1e-12)
 
-    # P2 #9: Missing lr in multi-group StandardOptimRuntime raises ValueError (not KeyError).
+    # Missing lr in multi-group HybridMuon raises ValueError (not KeyError) inside HybridMuon.step().
+    from qqtools.plugins.qpipeline.runner.runner_utils.optim_runtime import BoundRuntime
+
     m_lr, opt_lr = _make_model_and_opt()
-    rt_lr = StandardOptimRuntime(opt_lr, None, model=m_lr)
+    rt_lr = BoundRuntime(opt_lr, None)
     opt_lr.param_groups[1].pop("lr")
-    with pytest.raises(ValueError, match="missing required HybridMuon option 'lr'"):
+    with pytest.raises(ValueError, match=r"missing required HybridMuon option\(s\): \['lr'\]"):
         rt_lr.step()
+
+
+def test_hybrid_muon_group_order_drift_save_guard(tmp_path):
+    """HybridMuon PlanRuntime rejects live group-order drift on save."""
+    from qqtools.plugins.qpipeline.entry_utils.optim_plan import OptimController, ParamGroupLayout, compile_optim_plan
+    from qqtools.plugins.qpipeline.runner.runner_utils.optim_runtime import PlanRuntime
+
+    mgr = CheckpointManager(str(tmp_path / "ckp"))
+
+    m_drift = _HybridModel()
+    plan = compile_optim_plan(
+        {
+            "optimizer": "hybrid_muon",
+            "optimizer_params": {"lr": 0.1, "weight_decay": 0.01},
+            "scheduler": "constant",
+        },
+        total_steps=4,
+    )
+    layout = ParamGroupLayout.from_model(m_drift, include_hybrid=True)
+    ctrl = OptimController.from_fresh(plan, layout)
+    assert len(ctrl.optimizer.param_groups) >= 2
+    (m_drift(torch.randn(4, 8)) ** 2).mean().backward()
+    ctrl.step()
+    ctrl.after_update(1)
+    ctrl.optimizer.param_groups[0], ctrl.optimizer.param_groups[1] = (
+        ctrl.optimizer.param_groups[1],
+        ctrl.optimizer.param_groups[0],
+    )
+    with pytest.raises((ValueError, RuntimeError), match="use_muon mismatch|no longer matches"):
+        ctrl.plan_state_dict()
+    with pytest.raises(RuntimeError, match="use_muon mismatch|no longer matches"):
+        mgr.save(RunningState(global_step=1), m_drift, _VectorTask(), optim_runtime=PlanRuntime(ctrl))

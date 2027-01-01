@@ -9,7 +9,7 @@ import torch.distributed as dist
 from torch import nn
 
 import qqtools as qt
-from qqtools.plugins.qpipeline.entry_utils.phased_optim import _compile_optim_phases
+from qqtools.plugins.qpipeline.entry_utils.optim_plan import compile_optim_plan
 from qqtools.plugins.qpipeline.entry_utils.qema import qEMA
 from qqtools.plugins.qpipeline.entry_utils.type_qconfig import EarlyStopConfig, RunnerConfig
 from qqtools.plugins.qpipeline.qpipeline import qPipeline
@@ -22,7 +22,7 @@ from qqtools.plugins.qpipeline.runner.runner_utils.ckp_manager import (
     CheckpointPolicy,
 )
 from qqtools.plugins.qpipeline.runner.runner_utils.earlystop import EarlyStopper
-from qqtools.plugins.qpipeline.runner.runner_utils.optim_setup import OptimSetup
+from qqtools.plugins.qpipeline.runner.runner_utils.optim_runtime import OptimSession
 from qqtools.plugins.qpipeline.runner.runner_utils.types import RunningState
 from tests.helpers.qpipeline import TinyTask
 
@@ -138,7 +138,11 @@ def test_fork_projects_only_cursor_and_preserves_training(tmp_path, phases, monk
         for module, key in ((plugin.model, "model"), (runtime.optimizer, "optimizer"), (plugin.ema_model, "ema")):
             torch.testing.assert_close(module.state_dict(), saved[f"{key}_state_dict"], atol=0, rtol=0)
         if phases is None:
-            assert runtime.scheduler.state_dict() == saved["scheduler_state_dict"]
+            actual_plan_state = runtime.controller.plan_state_dict()
+            assert runtime.controller.completed_steps == saved["state"]["global_step"]
+            assert len(actual_plan_state["plan"]["phases"]) == len(saved["optim_plan_state"]["plan"]["phases"]) == 1
+            assert actual_plan_state["plan"]["phases"][0]["end_step"] == 8
+            assert saved["optim_plan_state"]["plan"]["phases"][0]["end_step"] == 6
 
     _observe_start(monkeypatch, inspect)
     args = _args(phases, path)
@@ -242,13 +246,13 @@ def test_invalid_fork_directory(tmp_path, directory):
 
 def test_dsl_epoch_suffix_and_warning(tmp_path):
     args = _args()
-    args.optim.scheduler = "warmup(1EPOCH) -> stable(2)"
+    args.optim.scheduler = "warmup(1epoch) -> stable(2)"
     args.optim.scheduler_params = {"target": "unused"}
     with patch("qqtools.plugins.qpipeline.runner.runner.verify_ddp_startup_agreement") as agreement:
         _run(tmp_path, args, 6)
     descriptor = agreement.call_args.args[0]
     runner_controls = descriptor[-1]
-    assert descriptor[0] == "phased" and descriptor[8] is True and descriptor[-2] is None
+    assert descriptor[0][0] == "plan" and descriptor[0][3] is True and descriptor[7] is True and descriptor[-2] is True
     assert isinstance(runner_controls, dict)
     assert runner_controls["print_freq"] == 10
     assert runner_controls["ddp_eval_dedup"] is True
@@ -281,7 +285,7 @@ def test_wsd_truncated_fork(tmp_path, monkeypatch):
     seen = []
 
     def inspect(plugin, runtime):
-        seen.append(runtime.phase_index)
+        seen.append(runtime.controller.phase_index)
         assert runtime.optimizer.param_groups[0]["weight_decay"] == 0.001
         assert plugin.ema_model.avg_fn.keywords["decay"] == 0.99
         torch.testing.assert_close(runtime.optimizer.state_dict()["state"], saved["optimizer_state_dict"]["state"])
@@ -345,9 +349,8 @@ def test_zero_step_cross_type(tmp_path, monkeypatch):
             plugin.state,
             plugin.model,
             plugin.task,
-            runtime.optimizer,
             ema_model=plugin.ema_model,
-            optim_phase_state=runtime.phase_state_dict(),
+            optim_runtime=runtime,
         )
 
     with monkeypatch.context() as context:
@@ -412,20 +415,20 @@ def test_policy_and_typed_config(tmp_path):
 
 
 def test_arrow_mode_selection_and_exclusions():
+    from qqtools.plugins.qpipeline.entry_utils.optim_plan import _compile_optim_plan
+
     args = _args()
-    args.optim.scheduler = "warmup(1EPOCH) -> stable(5)"
-    assert (
-        OptimSetup(args).phased
-        and _compile_optim_phases(args.optim, effective_budget=6, steps_per_epoch=1).uses_phase_epoch_suffix
-    )
+    args.optim.scheduler = "warmup(1epoch) -> stable(5)"
+    compiled = _compile_optim_plan(args.optim, total_steps=6, steps_per_epoch=1)
     params = (FlatTask(), "step", 1, 1, None)
-    OptimSetup(args).resolve_intervals(*params)
-    for kwargs in ({"optimizer": object()}, {"scheduler": object()}):
-        with pytest.raises(ValueError, match="pre-built"):
-            OptimSetup(args, **kwargs).resolve_intervals(*params)
+    setup = OptimSession(args)
+    setup.resolve_intervals(*params)
+    assert setup.runtime_kind == "plan" and compiled.uses_phase_epoch_suffix and compiled.plan.plan_digest
+    with pytest.raises(ValueError, match="Cannot inject"):
+        OptimSession(args, scheduler=object()).resolve_intervals(*params)
     args.optim.phases = qt.qDict(CONSTANT)
     with pytest.raises(ValueError, match="optim.phases"):
-        OptimSetup(args).resolve_intervals(*params)
+        OptimSession(args).resolve_intervals(*params)
 
 
 def _rank_startup(rank, root):

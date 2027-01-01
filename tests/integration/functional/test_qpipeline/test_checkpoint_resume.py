@@ -8,7 +8,6 @@ import torch
 from torch.utils.data import DataLoader, SequentialSampler, TensorDataset
 
 import qqtools as qt
-from qqtools.plugins.qpipeline.entry_utils.scheduler import qWarmupScheduler
 from qqtools.plugins.qpipeline.runner.runner import train_runner
 from qqtools.plugins.qpipeline.runner.runner_utils.ckp_manager import CheckpointManager
 from qqtools.plugins.qpipeline.task.qtask import qTaskBase
@@ -105,13 +104,13 @@ def run_training(
     model = model if model is not None else torch.nn.Linear(1, 1)
     task = task if task is not None else ResumeTask()
     optimizer = torch.optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
-    main_scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.8)
-    scheduler = qWarmupScheduler(optimizer, 0, 1.0, main_scheduler, step_on="valid_end")
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.8)
     result = train_runner(
         model=model,
         task=task,
         optimizer=optimizer,
         scheduler=scheduler,
+        scheduler_step_on="valid_end",
         loss_fn=torch.nn.MSELoss(),
         args=args,
         run_mode=mode,
@@ -144,7 +143,8 @@ def test_epoch_end_round_trip(base_args, tmp_path, mode, accum_grad, completion,
     )
     checkpoint = source / f"epoch0_step{updates_per_epoch}.pt"
     payload = torch.load(checkpoint, weights_only=True)
-    assert payload["epoch"] == payload["state"]["epoch"] == 0
+    assert "epoch" not in payload and "global_step" not in payload
+    assert payload["state"]["epoch"] == 0
     assert payload["state"]["batch_idx_in_epoch"] == 7
     assert payload["task_state_dict"]["finalized"] == [0]
     assert result["final_epoch"] == 1
@@ -247,7 +247,8 @@ def test_best_survives_epoch_callback_failure(base_args, tmp_path):
     with pytest.raises(RuntimeError, match="task finalization failed"):
         run_training(base_args, tmp_path, task=ResumeTask(fail_finalization=True))
     best = torch.load(tmp_path / "best_epoch0_step7.pt", weights_only=True)
-    assert best["global_step"] == 7
+    assert "global_step" not in best
+    assert best["state"]["global_step"] == 7
     assert not list(tmp_path.glob("epoch*.pt"))
 
 
@@ -269,15 +270,23 @@ def test_regular_save_failure_does_not_advance_cursor(base_args, tmp_path, monke
     assert (state.epoch, state.batch_idx_in_epoch, state.global_step) == (0, 7, 7)
 
 
-@pytest.mark.parametrize("cursor", [-1, 8, True, 1.5])
-def test_invalid_restored_cursor_fails_before_epoch_start(base_args, tmp_path, cursor):
+@pytest.mark.parametrize(
+    ("cursor", "match"),
+    [
+        (-1, "state.batch_idx_in_epoch must be a non-negative integer"),
+        (8, "Invalid checkpoint batch cursor"),
+        (True, "state.batch_idx_in_epoch must be a non-negative integer"),
+        (1.5, "state.batch_idx_in_epoch must be a non-negative integer"),
+    ],
+)
+def test_invalid_restored_cursor_fails_before_epoch_start(base_args, tmp_path, cursor, match):
     run_training(base_args, tmp_path / "source")
     checkpoint = tmp_path / "invalid.pt"
     payload = torch.load(tmp_path / "source" / "epoch0_step7.pt", weights_only=True)
     payload["state"]["batch_idx_in_epoch"] = cursor
     torch.save(payload, checkpoint)
     task = ResumeTask()
-    with pytest.raises(ValueError, match="Invalid checkpoint batch cursor"):
+    with pytest.raises(ValueError, match=match):
         run_training(base_args, tmp_path / "restore", task=task, restore=checkpoint, epochs=2)
     assert task.starts == task.updates == []
 
@@ -416,6 +425,35 @@ def test_public_pipeline_fit_resumes_checkpoint(base_args, tmp_path):
         def prepare_loss(args):
             return torch.nn.MSELoss()
 
+    # 1. Same-budget qPipeline.fit() resume (resume_mode="resume") continues seamlessly.
+    same_budget_args = base_args.copy()
+    same_budget_args.optim = qt.qDict({"optimizer": "adam", "optimizer_params": {"lr": 0.01}, "scheduler": None})
+    same_budget_args.runner.max_epochs = 2
+    same_budget_args.runner.max_steps = None
+    same_budget_args.runner.clip_grad = None
+    same_budget_args.runner.eval_interval = 99
+    same_budget_args.runner.save_interval = 1
+    same_budget_args.runner.checkpoint = qt.qDict({"regular_latest_only": False})
+    same_budget_args.log_dir = str(tmp_path / "same_budget")
+    full_pipe = CpuPipeline(same_budget_args)
+    try:
+        assert full_pipe.fit()["final_step"] == 14
+    finally:
+        full_pipe.logger.close()
+
+    resume_args = same_budget_args.copy()
+    resume_args.ckp_file = str(tmp_path / "same_budget" / "epoch0_step7.pt")
+    resume_args.log_dir = str(tmp_path / "same_budget_resumed")
+    resume_args.runner.resume_mode = "resume"
+    resumed_pipe = CpuPipeline(resume_args)
+    try:
+        assert resumed_pipe.fit()["final_step"] == 14
+        assert resumed_pipe.task.starts == [(1, 7)]
+        assert resumed_pipe.task.finalized == [0, 1]
+    finally:
+        resumed_pipe.logger.close()
+
+    # 2. Extending max_epochs via fork also works through qPipeline.fit().
     args = base_args.copy()
     args.optim = qt.qDict({"optimizer": "adam", "optimizer_params": {"lr": 0.01}, "scheduler": None})
     args.runner.max_epochs = 1
@@ -432,6 +470,7 @@ def test_public_pipeline_fit_resumes_checkpoint(base_args, tmp_path):
     args.ckp_file = str(tmp_path / "first" / "epoch0_step7.pt")
     args.log_dir = str(tmp_path / "second")
     args.runner.max_epochs = 2
+    args.runner.resume_mode = "fork"
     second = CpuPipeline(args)
     try:
         assert second.fit()["final_step"] == 14
@@ -451,6 +490,7 @@ def test_explicitly_shortened_epoch_keeps_mid_epoch_recovery_rule(base_args, tmp
     task = ResumeTask()
     model = torch.nn.Linear(1, 1)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.8)
     listeners = EventListenerBindings()
     listeners.bind("epoch_end", task.on_epoch_end)
     listeners.freeze()
@@ -463,6 +503,7 @@ def test_explicitly_shortened_epoch_keeps_mid_epoch_recovery_rule(base_args, tmp
         task,
         torch.nn.MSELoss(),
         optimizer,
+        scheduler,
         config=RunConfig(run_mode="step", max_steps=3, eval_interval=99, device="cpu"),
         event_listeners=listeners,
         hooks=hooks,
@@ -474,6 +515,7 @@ def test_explicitly_shortened_epoch_keeps_mid_epoch_recovery_rule(base_args, tmp
         agent.state,
         CheckpointPolicy(3, None, False, False),
         optimizer=optimizer,
+        scheduler=scheduler,
     ).register(hooks)
     hooks.freeze()
     agent.run()

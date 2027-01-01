@@ -245,7 +245,7 @@ def _worker_non_owner_foreign_param_guard_blocks_save(rank: int, store_path: str
         CheckpointPlugin,
         CheckpointPolicy,
     )
-    from qqtools.plugins.qpipeline.runner.runner_utils.optim_setup import StandardOptimRuntime
+    from qqtools.plugins.qpipeline.runner.runner_utils.optim_runtime import BoundRuntime
     from qqtools.plugins.qpipeline.runner.runner_utils.types import RunningState
 
     dist.init_process_group(
@@ -262,7 +262,7 @@ def _worker_non_owner_foreign_param_guard_blocks_save(rank: int, store_path: str
         opt = prepare_optimizer(args, ddp_model)
         save_dir = Path(work_dir) / "foreign_guard"
         mgr = CheckpointManager(str(save_dir), rank=rank, distributed=True)
-        runtime = StandardOptimRuntime(opt, None)
+        runtime = BoundRuntime(opt, None)
         plugin = CheckpointPlugin.from_runtime(
             optim_runtime=runtime,
             checkpoint_manager=mgr,
@@ -275,7 +275,6 @@ def _worker_non_owner_foreign_param_guard_blocks_save(rank: int, store_path: str
                 completion_save=False,
                 keep_only_latest_regular=False,
             ),
-            optimizer=opt,
         )
         # Corrupt ONLY non-owner rank 1 with a foreign same-shaped parameter.
         if rank == 1:
@@ -313,7 +312,7 @@ def test_ddp_hybrid_muon_non_owner_foreign_param_blocks_checkpoint_save(tmp_path
 
 def test_ddp_hybrid_muon_phased_startup_descriptor_is_name_agnostic():
     """Renaming phases in an identical HybridMuon phased plan must preserve startup_descriptor agreement."""
-    from qqtools.plugins.qpipeline.runner.runner_utils.optim_setup import OptimSetup
+    from qqtools.plugins.qpipeline.runner.runner_utils.optim_runtime import OptimSession
     from qqtools.plugins.qpipeline.runner.runner_utils.types import RunConfig, RunMode
 
     model = _DDPHybridModel()
@@ -346,7 +345,7 @@ def test_ddp_hybrid_muon_phased_startup_descriptor_is_name_agnostic():
                 }
             }
         )
-        setup = OptimSetup(args=args)
+        setup = OptimSession(args=args)
         desc = setup.startup_descriptor(
             config=cfg,
             task=task,

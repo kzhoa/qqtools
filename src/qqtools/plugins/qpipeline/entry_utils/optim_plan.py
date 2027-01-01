@@ -1,48 +1,70 @@
-"""Compile ordered optimization patches into immutable completed-update intervals."""
+"""Unified declarative optimization plan compiler and runtime controller."""
 
 import copy
 import hashlib
 import json
 import math
 import re
-from collections.abc import Callable, Mapping, Sequence
+import warnings
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields, replace
 from decimal import Decimal
 from types import MappingProxyType
 from typing import Any, Literal, Self
 
-from torch import Tensor, nn, optim
+from torch import nn, optim
 
 from qqtools.torch.optim import HybridMuon
-from qqtools.torch.optim.hybrid_muon import HYBRID_MUON_KIND, _resolve_ns_dtype, validate_hybrid_state_entry
+from qqtools.torch.optim.hybrid_muon import HYBRID_MUON_KIND, _resolve_ns_dtype, validate_hybrid_checkpoint_state
 
-from ._curve_expr import EXPR_CANONICAL_MAX, compile_cached_expr, eval_expr_factor, parse_and_canonicalize_expr
+from ._curve_expr import EXPR_CANONICAL_MAX, compile_cached_expr, parse_and_canonicalize_expr
 from ._curve_expr import check_non_negative_finite as _float
+from ._lr_curves import (
+    DISCRETE_CURVES,
+    FORWARD_ONLY_CURVES,
+    CurveName,
+    compute_discrete_end_lr,
+    eval_curve_lr,
+    require_positive_gamma,
+)
+from ._lr_curves import normalize_milestones as _normalize_milestones
 from .no_decay import (
     HybridPartition,
     build_hybrid_param_groups,
     build_param_groups,
     collect_no_decay_params,
+    compute_optimizer_param_group_names_hash,
     hash_param_group_names,
     partition_hybrid_params,
     unwrap_logical_model,
 )
 from .optimizer import HYBRID_MUON_DEFAULTS, normalize_hybrid_muon_params
 from .qema import resolve_ema_params
-from .scheduler import SCHEDULER_GETTERS, is_disabled_scheduler_name
 
-OptimizerName = Literal["adamw", "adam", "sgd", "hybrid_muon"]
-CurveName = Literal["constant", "linear", "cosine", "one_minus_sqrt", "expr"]
+OptimizerName = Literal["adamw", "adam", "sgd", "rmsprop", "hybrid_muon"]
 
 _ADAM = {"weight_decay": 0.0, "betas": (0.9, 0.999), "eps": 1e-8, "amsgrad": False}
 _SGD = {"weight_decay": 0.0, "momentum": 0.0, "dampening": 0.0, "nesterov": False}
-_DEFAULTS = {"adamw": _ADAM, "adam": _ADAM, "sgd": _SGD, "hybrid_muon": HYBRID_MUON_DEFAULTS}
-_CURVES = {
+_RMSPROP = {"weight_decay": 0.0, "alpha": 0.99, "eps": 1e-8, "momentum": 0.0, "centered": False}
+_DEFAULTS: dict[str, dict[str, Any]] = {
+    "adamw": _ADAM,
+    "adam": _ADAM,
+    "sgd": _SGD,
+    "rmsprop": _RMSPROP,
+    "hybrid_muon": dict(HYBRID_MUON_DEFAULTS),
+}
+_CURVES: dict[str, set[str]] = {
     "constant": set(),
     "linear": {"start_factor", "end_factor", "eta_min"},
     "cosine": {"eta_min"},
     "one_minus_sqrt": {"eta_min"},
     "expr": {"expr"},
+    "step": {"step_size", "gamma"},
+    "multi_step": {"milestones", "gamma"},
+}
+_SHORTHAND_ALLOWED_EXTRA: dict[str, set[str]] = {
+    "cosine": {"T_max"},
+    "expr": {"T_max"},
 }
 _PHASE_KEYS = {
     "scheduler",
@@ -54,6 +76,7 @@ _PHASE_KEYS = {
     "reset_optimizer",
     "ema_decay",
 }
+_WARMUP_KEYS = {"warmup_steps", "warmup_epochs", "warmup_factor"}
 _DSL_FUNCTIONS: dict[str, tuple[CurveName, str | None]] = {
     "warmup": ("linear", "start_factor"),
     "stable": ("constant", None),
@@ -62,7 +85,32 @@ _DSL_FUNCTIONS: dict[str, tuple[CurveName, str | None]] = {
     "one_minus_sqrt": ("one_minus_sqrt", "eta_min"),
 }
 _STAGE_ENTRY_KEYS = ("optimizer", "optimizer_params", "reset_optimizer", "ema_decay")
+_OPTIONAL_PHASE_FIELDS = frozenset({"curve_expr", "step_size", "milestones", "gamma"})
 _NUMBER = r"((?:[1-9][0-9]*(?:\.[0-9]+)?|0\.0*[1-9][0-9]*))"
+_OPTIMIZERS: dict[str, type[optim.Optimizer]] = {
+    "adamw": optim.AdamW,
+    "adam": optim.Adam,
+    "sgd": optim.SGD,
+    "rmsprop": optim.RMSprop,
+    "hybrid_muon": HybridMuon,
+}
+_FACTORY = object()
+
+__all__ = [
+    "CurveName",
+    "OptimController",
+    "OptimPhase",
+    "OptimPlan",
+    "OptimizerName",
+    "ParamGroupLayout",
+    "compile_optim_plan",
+    "expected_plan_state_keys",
+    "format_plan_summary",
+    "is_declarative_scheduler_config",
+    "parse_step_literal",
+    "validate_live_optimizer_state",
+    "validate_plan_checkpoint_state",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,8 +160,28 @@ class _LeafSpec:
 
 @dataclass(frozen=True, slots=True)
 class _Compilation:
-    plan: "OptimPhasePlan"
+    plan: "OptimPlan"
     uses_phase_epoch_suffix: bool
+    warmup_reset_step: int | None
+    warnings: tuple[str, ...] = ()
+
+
+def _is_disabled_scheduler(name: object) -> bool:
+    return name is None or name == ""
+
+
+def is_declarative_scheduler_config(optim_config: Mapping[str, Any]) -> bool:
+    """Return True if ``optim_config`` belongs to declarative OptimPlan lowering."""
+    if not isinstance(optim_config, Mapping):
+        return False
+    if optim_config.get("phases") is not None:
+        return True
+    scheduler = optim_config.get("scheduler")
+    if _is_disabled_scheduler(scheduler):
+        return True
+    if isinstance(scheduler, str):
+        return "->" in scheduler or scheduler.lower() in _CURVES
+    return False
 
 
 def _mapping(value: Any, path: str) -> Mapping[str, Any]:
@@ -122,12 +190,12 @@ def _mapping(value: Any, path: str) -> Mapping[str, Any]:
     return value
 
 
-def _patch(config: Mapping, key: str, path: str) -> Mapping:
+def _patch(config: Mapping[str, Any], key: str, path: str) -> Mapping[str, Any]:
     value = config.get(key)
     return {} if value is None else _mapping(value, f"{path}.{key}")
 
 
-def _keys(data: Mapping, allowed: set[str], path: str, *, exact: bool = False) -> None:
+def _keys(data: Mapping[str, Any], allowed: set[str] | frozenset[str], path: str, *, exact: bool = False) -> None:
     for key in data:
         if key not in allowed:
             raise ValueError(f"{path}.{key} is unsupported")
@@ -150,37 +218,42 @@ def _bool(value: Any, path: str) -> bool:
 
 def _decay(value: Any, path: str) -> float:
     decay = _float(value, path)
-    if not 0 < decay < 1:
+    if not 0.0 < decay < 1.0:
         raise ValueError(f"{path} must be in (0, 1)")
     return decay
 
 
 def _optimizer(value: Any, path: str) -> OptimizerName:
     if not isinstance(value, str) or value.lower() not in _DEFAULTS:
-        raise ValueError(f"{path} must be adamw, adam, sgd or hybrid_muon")
-    return value.lower()
+        raise ValueError(f"{path} must be adamw, adam, sgd, rmsprop or hybrid_muon")
+    return value.lower()  # type: ignore[return-value]
 
 
-def _params(optimizer: OptimizerName, data: Mapping, path: str) -> dict[str, Any]:
+def _params(optimizer: OptimizerName, data: Mapping[str, Any], path: str) -> dict[str, Any]:
     _keys(data, set(_DEFAULTS[optimizer]) | {"lr"}, path, exact=True)
     if optimizer == "hybrid_muon":
         return normalize_hybrid_muon_params(data, path=path, require_min_root_lr=False)
-    params = {}
+    params: dict[str, Any] = {}
     for key, value in data.items():
         field = f"{path}.{key}"
-        if key in ("amsgrad", "nesterov"):
+        if key in ("amsgrad", "nesterov", "centered"):
             params[key] = _bool(value, field)
         elif key == "betas":
             if not isinstance(value, (list, tuple)) or len(value) != 2:
                 raise ValueError(f"{field} requires two coefficients")
             betas = tuple(_float(b, field) for b in value)
-            if max(betas) >= 1:
+            if max(betas) >= 1.0:
                 raise ValueError(f"{field} must be in [0, 1)")
             params[key] = betas
         else:
             params[key] = _float(value, field)
-    if optimizer == "sgd" and params.get("nesterov") and (params["momentum"] <= 0 or params["dampening"] != 0):
+    if optimizer == "sgd" and params.get("nesterov") and (params["momentum"] <= 0.0 or params["dampening"] != 0.0):
         raise ValueError(f"{path}.nesterov requires positive momentum and zero dampening")
+    if optimizer == "rmsprop":
+        if params["alpha"] >= 1.0:
+            raise ValueError(f"{path}.alpha must be in [0, 1)")
+        if params["eps"] <= 0.0:
+            raise ValueError(f"{path}.eps must be > 0")
     return params
 
 
@@ -192,12 +265,24 @@ def _phase_path(name: str) -> str:
 
 def _curve(value: Any, path: str) -> CurveName:
     if not isinstance(value, str) or value not in _CURVES:
-        raise ValueError(f"{path} must be constant, linear, cosine, one_minus_sqrt or expr")
-    return value
+        raise ValueError(f"{path} must be constant, linear, cosine, one_minus_sqrt, expr, step or multi_step")
+    return value  # type: ignore[return-value]
+
+
+def _extra_keys_for_curve(curve: str) -> frozenset[str]:
+    if curve == "expr":
+        return frozenset({"curve_expr"})
+    if curve == "step":
+        return frozenset({"step_size", "gamma"})
+    if curve == "multi_step":
+        return frozenset({"milestones", "gamma"})
+    return frozenset()
 
 
 @dataclass(frozen=True, slots=True)
 class OptimPhase:
+    """One immutable interval inside a compiled :class:`OptimPlan`."""
+
     name: str
     end_step: int
     optimizer: OptimizerName
@@ -208,6 +293,9 @@ class OptimPhase:
     start_lr: float
     end_lr: float
     curve_expr: str | None = None
+    step_size: int | None = None
+    milestones: tuple[int, ...] | None = None
+    gamma: float | None = None
 
     def __post_init__(self) -> None:
         path = _phase_path(self.name)
@@ -223,7 +311,12 @@ class OptimPhase:
         _curve(self.curve, f"{path}.curve")
         object.__setattr__(self, "start_lr", _float(self.start_lr, f"{path}.start_lr"))
         object.__setattr__(self, "end_lr", _float(self.end_lr, f"{path}.end_lr"))
+        self._validate_curve_fields(path, params)
+
+    def _validate_curve_fields(self, path: str, params: Mapping[str, Any]) -> None:
         if self.curve == "expr":
+            if self.step_size is not None or self.milestones is not None or self.gamma is not None:
+                raise ValueError(f"{path} step_size, milestones and gamma are forbidden when curve is expr")
             if not isinstance(self.curve_expr, str):
                 raise ValueError(f"{path}.curve_expr must be a string")
             if len(self.curve_expr) > EXPR_CANONICAL_MAX:
@@ -237,10 +330,28 @@ class OptimPhase:
             return
         if self.curve_expr is not None:
             raise ValueError(f"{path}.curve_expr is only allowed when curve is expr")
+        if self.curve == "step":
+            if self.milestones is not None:
+                raise ValueError(f"{path}.milestones is only allowed when curve is multi_step")
+            _positive(self.step_size, f"{path}.step_size")
+            object.__setattr__(self, "gamma", require_positive_gamma(self.gamma, f"{path}.gamma"))
+            if self.start_lr != params["lr"]:
+                raise ValueError(f"{path}.start_lr must match optimizer_params.lr")
+            return
+        if self.curve == "multi_step":
+            if self.step_size is not None:
+                raise ValueError(f"{path}.step_size is only allowed when curve is step")
+            object.__setattr__(self, "milestones", _normalize_milestones(self.milestones, f"{path}.milestones"))
+            object.__setattr__(self, "gamma", require_positive_gamma(self.gamma, f"{path}.gamma"))
+            if self.start_lr != params["lr"]:
+                raise ValueError(f"{path}.start_lr must match optimizer_params.lr")
+            return
+        if self.step_size is not None or self.milestones is not None or self.gamma is not None:
+            raise ValueError(f"{path} step_size, milestones and gamma are only allowed for discrete curves")
         if self.curve != "linear" and self.start_lr != params["lr"]:
             raise ValueError(f"{path}.start_lr must match optimizer_params.lr")
         if self.curve == "linear" and self.start_lr != 0.0:
-            if params["lr"] == 0.0 or not 0 < self.start_lr / params["lr"] < math.inf:
+            if params["lr"] == 0.0 or not 0.0 < self.start_lr / params["lr"] < math.inf:
                 raise ValueError(f"{path}.start_lr requires a finite start_factor")
         if self.curve == "constant" and self.start_lr != self.end_lr:
             raise ValueError(f"{path}.end_lr must equal start_lr")
@@ -248,20 +359,28 @@ class OptimPhase:
             raise ValueError(f"{path}.scheduler_params.eta_min exceeds start_lr")
 
 
+_BASE_PHASE_FIELD_NAMES = tuple(f.name for f in fields(OptimPhase) if f.name not in _OPTIONAL_PHASE_FIELDS)
+_BASE_PHASE_FIELDS = frozenset(_BASE_PHASE_FIELD_NAMES)
+
+
 def _validate_in_place(previous: OptimPhase, phase: OptimPhase) -> None:
     path = _phase_path(phase.name)
     if previous.optimizer != phase.optimizer:
         raise ValueError(f"{path} cannot reuse state across optimizer types")
     before, after = previous.optimizer_params, phase.optimizer_params
-    # PyTorch 2.8 retains bias correction history, AMSGrad maxima and dormant momentum buffers.
     for key in ("betas", "amsgrad"):
         if before.get(key) != after.get(key):
             raise ValueError(f"{path}.optimizer_params.{key} change requires reset_optimizer: true")
     if previous.optimizer == "hybrid_muon":
         if before["momentum"] != after["momentum"]:
             raise ValueError(f"{path}.optimizer_params.momentum change requires reset_optimizer: true")
-    elif previous.optimizer == "sgd" and before.get("momentum", 0) > 0 and after["momentum"] == 0:
+    elif previous.optimizer == "sgd" and before.get("momentum", 0.0) > 0.0 and after["momentum"] == 0.0:
         raise ValueError(f"{path}.optimizer_params.momentum removal requires reset_optimizer: true")
+    elif previous.optimizer == "rmsprop":
+        if (before["momentum"] == 0.0) != (after["momentum"] == 0.0):
+            raise ValueError(f"{path}.optimizer_params.momentum zero/positive toggle requires reset_optimizer: true")
+        if before["centered"] != after["centered"]:
+            raise ValueError(f"{path}.optimizer_params.centered change requires reset_optimizer: true")
 
 
 def _transition(previous: OptimPhase | None, phase: OptimPhase) -> None:
@@ -274,23 +393,40 @@ def _transition(previous: OptimPhase | None, phase: OptimPhase) -> None:
 
 
 @dataclass(frozen=True, slots=True)
-class OptimPhasePlan:
+class OptimPlan:
+    """Immutable compiled sequence of :class:`OptimPhase` intervals."""
+
     phases: tuple[OptimPhase, ...]
 
     def __post_init__(self) -> None:
         if not isinstance(self.phases, tuple) or not self.phases:
             raise ValueError("Expected a non-empty tuple of phases")
-        previous = None
-        names = set()
+        previous: OptimPhase | None = None
+        names: set[str] = set()
         for phase in self.phases:
             if not isinstance(phase, OptimPhase) or phase.name in names:
                 raise ValueError("Expected uniquely named phases")
             names.add(phase.name)
-            if previous:
+            start = 0 if previous is None else previous.end_step
+            if previous is not None:
                 if phase.end_step <= previous.end_step:
                     raise ValueError(f"optim.phases.{phase.name}.end_step must increase")
                 if (phase.ema_decay is None) != (previous.ema_decay is None):
                     raise ValueError(f"optim.phases.{phase.name}.ema_decay cannot toggle EMA")
+            if phase.curve in DISCRETE_CURVES:
+                expected_end = compute_discrete_end_lr(
+                    phase.curve,
+                    phase.start_lr,
+                    phase.end_step - start,
+                    step_size=phase.step_size,
+                    milestones=phase.milestones,
+                    gamma=phase.gamma,
+                )
+                if not math.isclose(phase.end_lr, expected_end, rel_tol=1e-12, abs_tol=1e-15):
+                    raise ValueError(
+                        f"optim.phases.{phase.name}.end_lr ({phase.end_lr!r}) does not match "
+                        f"discrete curve endpoint ({expected_end!r})"
+                    )
             _transition(previous, phase)
             previous = phase
 
@@ -304,6 +440,7 @@ class OptimPhasePlan:
 
     @property
     def plan_digest(self) -> str:
+        """SHA-256 digest of the canonical plan payload with phase names stripped."""
         data = self.to_dict()
         for phase in data["phases"]:
             del phase["name"]
@@ -333,56 +470,72 @@ class OptimPhasePlan:
             return phase.end_lr
         start = self.phases[index - 1].end_step if index else 0
         t, duration = completed_steps - start, phase.end_step - start
-        if not t or phase.curve == "constant":
-            return phase.start_lr
-        if phase.curve == "linear":
-            return phase.start_lr + (phase.end_lr - phase.start_lr) * (t / duration)
-        if phase.curve == "one_minus_sqrt":
-            return phase.end_lr + (phase.start_lr - phase.end_lr) * (1.0 - math.sqrt(t / duration))
+        context = f"optim.phases.{phase.name} completed_steps={completed_steps} duration={duration}"
         if phase.curve == "expr":
-            u = t / duration
-            tree, _, _, _ = compile_cached_expr(phase.curve_expr)
-            context = f"optim.phases.{phase.name} completed_steps={completed_steps} duration={duration} u={u!r}"
-            factor = eval_expr_factor(tree, u, context)
-            return _float(phase.optimizer_params["lr"] * factor, context)
-        return phase.end_lr + 0.5 * (phase.start_lr - phase.end_lr) * (1 + math.cos(math.pi * t / duration))
+            context = f"{context} u={t / duration!r}"
+        return eval_curve_lr(
+            phase.curve,
+            t=t,
+            duration=duration,
+            start_lr=phase.start_lr,
+            end_lr=phase.end_lr,
+            anchor_lr=phase.optimizer_params["lr"],
+            curve_expr=phase.curve_expr,
+            step_size=phase.step_size,
+            milestones=phase.milestones,
+            gamma=phase.gamma,
+            context=context,
+        )
 
     def lr_at(self, completed_steps: int) -> float:
         return self._lr_at_index(self.phase_index_at(completed_steps), completed_steps)
 
     def to_dict(self) -> dict[str, Any]:
-        phases = []
+        """Serialize the plan using curve-discriminated optional fields."""
+        phases: list[dict[str, Any]] = []
         for phase in self.phases:
-            item = {
-                field.name: getattr(phase, field.name)
-                for field in fields(phase)
-                if field.name != "curve_expr" or phase.curve_expr is not None
-            }
-            params = dict(phase.optimizer_params)
-            if "betas" in params:
-                params["betas"] = list(params["betas"])
-            item["optimizer_params"] = params
+            item: dict[str, Any] = {}
+            for field_name in _BASE_PHASE_FIELD_NAMES:
+                value = getattr(phase, field_name)
+                if field_name == "optimizer_params":
+                    params = dict(value)
+                    if "betas" in params:
+                        params["betas"] = list(params["betas"])
+                    value = params
+                item[field_name] = value
+            if phase.curve == "expr":
+                item["curve_expr"] = phase.curve_expr
+            elif phase.curve == "step":
+                item["step_size"] = phase.step_size
+                item["gamma"] = phase.gamma
+            elif phase.curve == "multi_step":
+                assert phase.milestones is not None
+                item["milestones"] = list(phase.milestones)
+                item["gamma"] = phase.gamma
             phases.append(item)
         return {"phases": phases}
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        """Deserialize and strictly validate a curve-discriminated plan dictionary."""
         _keys(_mapping(data, "plan"), {"phases"}, "plan", exact=True)
         if not isinstance(data["phases"], list):
             raise ValueError("plan.phases must be a list")
-        phases = []
-        base = {field.name for field in fields(OptimPhase) if field.name != "curve_expr"}
+        phases: list[OptimPhase] = []
         for i, item in enumerate(data["phases"]):
             path = f"plan.phases[{i}]"
             mapping = _mapping(item, path)
-            required = base | {"curve_expr"} if mapping.get("curve") == "expr" else base
+            curve = mapping.get("curve")
+            required = _BASE_PHASE_FIELDS | _extra_keys_for_curve(curve if isinstance(curve, str) else "")
             _keys(mapping, required, path, exact=True)
-            phases.append(OptimPhase(**item))
+            phases.append(OptimPhase(**mapping))
         return cls(tuple(phases))
 
 
 @dataclass(frozen=True, slots=True)
 class ParamGroupLayout:
+    """Frozen logical-to-optimizer parameter-group binding and layout hashes."""
+
     groups: tuple[tuple[nn.Parameter, ...], ...]
     group_names: tuple[tuple[str, ...], ...]
     decay_group_indices: tuple[int, ...]
@@ -445,9 +598,9 @@ def parse_step_literal(value: int | str) -> int:
 
 
 def _duration(value: Any, epoch: int | None, path: str) -> tuple[int, bool]:
-    if isinstance(value, str) and (match := re.fullmatch(_NUMBER + "epoch", value, re.I)):
+    if isinstance(value, str) and (match := re.fullmatch(_NUMBER + "epoch", value)):
         coeff = float(match[1])
-        if not math.isfinite(coeff) or coeff <= 0 or epoch is None:
+        if not math.isfinite(coeff) or coeff <= 0.0 or epoch is None:
             raise ValueError(f"{path} requires a positive epoch coefficient and steps_per_epoch")
         try:
             return max(1, int(coeff * epoch)), True
@@ -459,13 +612,42 @@ def _duration(value: Any, epoch: int | None, path: str) -> tuple[int, bool]:
         raise ValueError(f"{path} must be a positive whole step count") from exc
 
 
-def _resolve_curve(curve: CurveName, anchor: float, params: Mapping, path: str) -> tuple[float, float, str | None]:
+def _resolve_curve(
+    curve: CurveName,
+    anchor: float,
+    params: Mapping[str, Any],
+    duration: int,
+    steps_per_epoch: int | None,
+    path: str,
+) -> tuple[float, float, dict[str, Any], bool]:
     _keys(params, _CURVES[curve], path, exact=curve == "expr")
     if curve == "expr":
         expr_path = f"{path}.expr"
         curve_expr, _ = parse_and_canonicalize_expr(params["expr"], expr_path)
         _, f0, f1, _ = compile_cached_expr(curve_expr)
-        return _float(anchor * f0, expr_path), _float(anchor * f1, expr_path), curve_expr
+        return _float(anchor * f0, expr_path), _float(anchor * f1, expr_path), {"curve_expr": curve_expr}, False
+    if curve == "step":
+        raw_step = params.get("step_size", 30)
+        step_size, used_epoch = _duration(raw_step, steps_per_epoch, f"{path}.step_size")
+        gamma = require_positive_gamma(params.get("gamma", 0.1), f"{path}.gamma")
+        end_lr = compute_discrete_end_lr("step", anchor, duration, step_size=step_size, gamma=gamma)
+        return anchor, end_lr, {"step_size": step_size, "gamma": gamma}, used_epoch
+    if curve == "multi_step":
+        if "milestones" not in params:
+            raise ValueError(f"{path}.milestones is required")
+        raw_ms = params["milestones"]
+        if not isinstance(raw_ms, (list, tuple)) or not raw_ms:
+            raise ValueError(f"{path}.milestones must be a non-empty list or tuple")
+        resolved_ms: list[int] = []
+        used_epoch = False
+        for i, item in enumerate(raw_ms):
+            val, item_epoch = _duration(item, steps_per_epoch, f"{path}.milestones[{i}]")
+            resolved_ms.append(val)
+            used_epoch = used_epoch or item_epoch
+        milestones = tuple(sorted(resolved_ms))
+        gamma = require_positive_gamma(params.get("gamma", 0.1), f"{path}.gamma")
+        end_lr = compute_discrete_end_lr("multi_step", anchor, duration, milestones=milestones, gamma=gamma)
+        return anchor, end_lr, {"milestones": milestones, "gamma": gamma}, used_epoch
     if "eta_min" in params and "end_factor" in params:
         raise ValueError(f"{path}.eta_min and end_factor are mutually exclusive")
 
@@ -475,8 +657,8 @@ def _resolve_curve(curve: CurveName, anchor: float, params: Mapping, path: str) 
 
     start = scaled("start_factor")
     if "eta_min" in params or curve in ("cosine", "one_minus_sqrt"):
-        return start, _float(params.get("eta_min", 0), f"{path}.eta_min"), None
-    return start, scaled("end_factor"), None
+        return start, _float(params.get("eta_min", 0), f"{path}.eta_min"), {}, False
+    return start, scaled("end_factor"), {}, False
 
 
 def _parse_arrow_dsl(
@@ -547,10 +729,158 @@ def _infer_implicit_boundary(segments: tuple[_SegmentSpec, ...]) -> _Fixed | _Fi
     return _Fill()
 
 
-def _parse_stages(optim: Mapping[str, Any], *, steps_per_epoch: int | None) -> tuple[tuple[_StageSpec, ...], bool]:
-    """Pass 1: validate input surface and record immutable stage/segment specs."""
-    configs = optim.get("phases")
-    scheduler = optim.get("scheduler")
+def _resolve_warmup_params(
+    raw_warmup: Any, *, budget: int | None, steps_per_epoch: int | None
+) -> tuple[int, float, bool]:
+    if raw_warmup is None:
+        return 0, 0.1, False
+    wp = _mapping(raw_warmup, "optim.warmup_params")
+    _keys(wp, _WARMUP_KEYS, "optim.warmup_params")
+    raw_steps = wp.get("warmup_steps")
+    raw_epochs = wp.get("warmup_epochs")
+    raw_factor = wp.get("warmup_factor")
+
+    warmup_steps = 0
+    used_epoch = False
+    if raw_steps is not None and not (type(raw_steps) is int and raw_steps == 0):
+        warmup_steps, used_epoch = _duration(raw_steps, steps_per_epoch, "optim.warmup_params.warmup_steps")
+
+    has_positive_epochs = False
+    if raw_epochs is not None and not (type(raw_epochs) is int and raw_epochs == 0):
+        if type(raw_epochs) not in (int, float) or not math.isfinite(raw_epochs) or raw_epochs <= 0:
+            raise ValueError("optim.warmup_params.warmup_epochs must be 0 or a positive finite number")
+        has_positive_epochs = True
+
+    if warmup_steps == 0 and has_positive_epochs:
+        if steps_per_epoch is None:
+            raise ValueError("optim.warmup_params.warmup_epochs requires steps_per_epoch")
+        if type(raw_epochs) is int:
+            warmup_steps = raw_epochs * steps_per_epoch
+        else:
+            try:
+                warmup_steps = max(1, int(raw_epochs * steps_per_epoch))
+            except OverflowError as exc:
+                raise ValueError("optim.warmup_params.warmup_epochs overflow") from exc
+        used_epoch = True
+
+    factor = 0.1 if raw_factor is None else raw_factor
+    if type(factor) not in (int, float) or not math.isfinite(factor):
+        bound = "(0, 1]" if warmup_steps > 0 else "[0, 1]"
+        raise ValueError(f"optim.warmup_params.warmup_factor must be a finite number in {bound}")
+    factor_f = float(factor)
+    if warmup_steps > 0:
+        if not 0.0 < factor_f <= 1.0:
+            raise ValueError("optim.warmup_params.warmup_factor must be in (0, 1] when warmup is active")
+    elif not 0.0 <= factor_f <= 1.0:
+        raise ValueError("optim.warmup_params.warmup_factor must be in [0, 1]")
+
+    if budget is not None and warmup_steps >= budget:
+        raise ValueError(f"optim.warmup_params resolved warmup_steps ({warmup_steps}) must be < total_steps ({budget})")
+    return warmup_steps, factor_f, used_epoch
+
+
+def _lower_shorthand(
+    optim_config: Mapping[str, Any], *, budget: int, steps_per_epoch: int | None
+) -> tuple[list[_LeafSpec], bool, int | None, bool]:
+    raw_scheduler = optim_config.get("scheduler")
+    if isinstance(raw_scheduler, str) and raw_scheduler.lower() == "plateau":
+        raise ValueError("optim.scheduler='plateau' is a metric-driven policy; use PlateauPolicy instead")
+
+    raw_params = _patch(optim_config, "scheduler_params", "optim")
+    params = dict(raw_params)
+    step_on = params.pop("step_on", None)
+    if step_on not in (None, "optimizer_step"):
+        raise ValueError(
+            f"optim.scheduler_params.step_on must be 'optimizer_step' for declarative plans, got {step_on!r}"
+        )
+
+    if _is_disabled_scheduler(raw_scheduler):
+        curve: CurveName = "constant"
+    elif isinstance(raw_scheduler, str) and raw_scheduler.lower() in _CURVES:
+        curve = raw_scheduler.lower()  # type: ignore[assignment]
+    else:
+        raise ValueError(
+            f"optim.scheduler must be constant, linear, cosine, one_minus_sqrt, expr, step, multi_step "
+            f"or null/empty, got {raw_scheduler!r}"
+        )
+
+    warmup_steps, warmup_factor, warmup_used_epoch = _resolve_warmup_params(
+        optim_config.get("warmup_params"), budget=budget, steps_per_epoch=steps_per_epoch
+    )
+    used_epoch = warmup_used_epoch
+    remaining = budget - warmup_steps
+
+    allowed = _CURVES[curve] | _SHORTHAND_ALLOWED_EXTRA.get(curve, set())
+    _keys(params, allowed, "optim.scheduler_params")
+
+    leaves: list[_LeafSpec] = []
+    if warmup_steps > 0:
+        leaves.append(
+            _LeafSpec(
+                name="warmup",
+                end_step=warmup_steps,
+                curve="linear",
+                schedule=MappingProxyType({"start_factor": warmup_factor, "end_factor": 1.0}),
+                entry_patch={},
+            )
+        )
+
+    if curve in ("cosine", "expr"):
+        raw_t_max = params.pop("T_max", None)
+        if raw_t_max is None:
+            t_max = remaining
+        else:
+            t_max, t_epoch = _duration(raw_t_max, steps_per_epoch, "optim.scheduler_params.T_max")
+            used_epoch = used_epoch or t_epoch
+            if t_max > remaining:
+                raise ValueError(f"optim.scheduler_params.T_max ({t_max}) exceeds post-warmup budget ({remaining})")
+        if t_max < remaining and curve == "cosine":
+            eta_min = _float(params.get("eta_min", 0.0), "optim.scheduler_params.eta_min")
+            if eta_min == 0.0:
+                warnings.warn(
+                    f"optim.scheduler_params.T_max ({t_max}) is shorter than post-warmup budget ({remaining}) "
+                    "with eta_min=0.0; the trailing hold phase will keep lr=0.0.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+        leaves.append(
+            _LeafSpec(
+                name="main",
+                end_step=warmup_steps + t_max,
+                curve=curve,
+                schedule=MappingProxyType(params),
+                entry_patch={},
+            )
+        )
+        if t_max < remaining:
+            leaves.append(
+                _LeafSpec(
+                    name="hold",
+                    end_step=budget,
+                    curve="constant",
+                    schedule=MappingProxyType({}),
+                    entry_patch={},
+                )
+            )
+    else:
+        leaves.append(
+            _LeafSpec(
+                name="main",
+                end_step=budget,
+                curve=curve,
+                schedule=MappingProxyType(params),
+                entry_patch={},
+            )
+        )
+    warmup_reset_step = warmup_steps if warmup_steps > 0 else None
+    return leaves, used_epoch, warmup_reset_step, warmup_used_epoch
+
+
+def _parse_stages(
+    optim_config: Mapping[str, Any], *, steps_per_epoch: int | None
+) -> tuple[tuple[_StageSpec, ...], bool]:
+    configs = optim_config.get("phases")
+    scheduler = optim_config.get("scheduler")
     if configs is None:
         if isinstance(scheduler, str) and "->" in scheduler:
             segments, has_epoch = _parse_arrow_dsl(
@@ -564,17 +894,13 @@ def _parse_stages(optim: Mapping[str, Any], *, steps_per_epoch: int | None) -> t
                 kind="root_dsl",
             )
             return (stage,), has_epoch
-        if isinstance(scheduler, str):
-            raise ValueError("Expected optim.phases or at least two optim.scheduler stages separated by ->")
-        _mapping(configs, "optim.phases")
+        raise ValueError("Expected optim.phases or at least two optim.scheduler stages separated by ->")
 
     if isinstance(scheduler, str) and "->" in scheduler:
         raise ValueError("optim.scheduler with -> cannot be combined with optim.phases")
-    if not is_disabled_scheduler_name(scheduler) and (
-        not isinstance(scheduler, str) or scheduler.lower() not in SCHEDULER_GETTERS
-    ):
+    if not _is_disabled_scheduler(scheduler) and (not isinstance(scheduler, str) or scheduler.lower() not in _CURVES):
         raise ValueError(
-            f"optim.scheduler must be a supported scheduler name or empty/null when optim.phases is set, "
+            f"optim.scheduler must be a supported declarative curve or empty/null when optim.phases is set, "
             f"got {scheduler!r}"
         )
     configs = _mapping(configs, "optim.phases")
@@ -623,7 +949,6 @@ def _parse_stages(optim: Mapping[str, Any], *, steps_per_epoch: int | None) -> t
             kind = "single"
 
         boundary = outer_bound if outer_bound is not None else _infer_implicit_boundary(segments)
-
         entry_patch = {key: config[key] for key in _STAGE_ENTRY_KEYS if key in config}
         stages.append(
             _StageSpec(
@@ -638,7 +963,6 @@ def _parse_stages(optim: Mapping[str, Any], *, steps_per_epoch: int | None) -> t
 
 
 def _solve_outer_timeline(stages: tuple[_StageSpec, ...], budget: int) -> list[tuple[int, int]]:
-    """Pass 2: solve outer stage boundaries to exact [start, end) ranges."""
     durations: list[int] = []
     fill_index: int | None = None
     end = 0
@@ -675,7 +999,6 @@ def _solve_outer_timeline(stages: tuple[_StageSpec, ...], budget: int) -> list[t
 
 
 def _solve_inner_timeline(stage: _StageSpec, stage_start: int, stage_end: int) -> list[int]:
-    """Pass 3: solve segment durations inside one resolved stage [start, end)."""
     if stage.kind == "single":
         return [stage_end]
     stage_duration = stage_end - stage_start
@@ -703,7 +1026,6 @@ def _solve_inner_timeline(stage: _StageSpec, stage_start: int, stage_end: int) -
 
 
 def _lower_to_leaves(stages: tuple[_StageSpec, ...], inner_ends: list[list[int]]) -> list[_LeafSpec]:
-    """Pass 4: lower resolved stages into uniquely named flat leaves."""
     declared_stage_names = {stage.name for stage in stages if stage.kind != "root_dsl"}
     seen_leaves: dict[str, str] = {}
     leaves: list[_LeafSpec] = []
@@ -737,33 +1059,110 @@ def _lower_to_leaves(stages: tuple[_StageSpec, ...], inner_ends: list[list[int]]
     return leaves
 
 
-def _compile_optim_phases(
-    optim: Mapping[str, Any], *, effective_budget: int, steps_per_epoch: int | None = None
+def resolve_initial_optimizer_spec(optim_config: Mapping[str, Any]) -> tuple[Any, dict[str, Any]]:
+    """Resolve the phase-0 optimizer name and merged optimizer_params from an optim mapping."""
+    optimizer_name = optim_config.get("optimizer")
+    raw_root_params = optim_config.get("optimizer_params")
+    optimizer_params = dict(raw_root_params) if isinstance(raw_root_params, Mapping) else {}
+    phases = optim_config.get("phases")
+    if isinstance(phases, Mapping) and phases:
+        first_phase = next(iter(phases.values()))
+        if isinstance(first_phase, Mapping):
+            phase_opt = first_phase.get("optimizer")
+            phase_params = first_phase.get("optimizer_params")
+            phase_params_map = dict(phase_params) if isinstance(phase_params, Mapping) else {}
+            if (
+                phase_opt is not None
+                and isinstance(phase_opt, str)
+                and (not isinstance(optimizer_name, str) or phase_opt.lower() != optimizer_name.lower())
+            ):
+                optimizer_name = phase_opt
+                optimizer_params = phase_params_map
+            else:
+                optimizer_params.update(phase_params_map)
+    return optimizer_name, optimizer_params
+
+
+def _collect_compile_warnings(
+    optim_config: Mapping[str, Any], *, is_shorthand: bool, warmup_used_epoch: bool
+) -> tuple[str, ...]:
+    messages: list[str] = []
+    if not is_shorthand:
+        warmup = optim_config.get("warmup_params")
+        has_warmup = isinstance(warmup, Mapping) and bool(warmup.get("warmup_steps") or warmup.get("warmup_epochs"))
+        if optim_config.get("scheduler_params") or has_warmup:
+            messages.append("Phased optimization ignores root optim.scheduler_params and optim.warmup_params.")
+    elif warmup_used_epoch:
+        sched_params = optim_config.get("scheduler_params")
+        if isinstance(sched_params, Mapping):
+            has_epoch_sched = any(
+                isinstance(sched_params.get(key), str) and sched_params[key].endswith("epoch")
+                for key in ("T_max", "step_size")
+            )
+            milestones = sched_params.get("milestones")
+            if not has_epoch_sched and isinstance(milestones, (list, tuple)):
+                has_epoch_sched = any(isinstance(m, str) and m.endswith("epoch") for m in milestones)
+            if has_epoch_sched:
+                messages.append(
+                    "Both warmup and scheduler parameters use epoch suffixes; "
+                    "scheduler counting begins after warmup completes."
+                )
+    return tuple(messages)
+
+
+def _compile_optim_plan(
+    optim_config: Mapping[str, Any],
+    *,
+    total_steps: int | None = None,
+    steps_per_epoch: int | None = None,
+    ema_config: Mapping[str, Any] | None = None,
 ) -> _Compilation:
-    """Run the 5-pass ordered compilation pipeline and report epoch-suffix usage."""
-    _positive(effective_budget, "effective_budget")
+    """Compile any declarative config into an immutable :class:`OptimPlan`."""
+    _mapping(optim_config, "optim")
     if steps_per_epoch is not None:
         _positive(steps_per_epoch, "steps_per_epoch")
-    _mapping(optim, "optim")
 
-    stages, uses_phase_epoch_suffix = _parse_stages(optim, steps_per_epoch=steps_per_epoch)
-    stage_ranges = _solve_outer_timeline(stages, effective_budget)
-    inner_ends = [
-        _solve_inner_timeline(stage, stage_start, stage_end)
-        for stage, (stage_start, stage_end) in zip(stages, stage_ranges, strict=True)
-    ]
-    leaves = _lower_to_leaves(stages, inner_ends)
+    scheduler = optim_config.get("scheduler")
+    is_shorthand = optim_config.get("phases") is None and not (isinstance(scheduler, str) and "->" in scheduler)
 
-    optimizer = _optimizer(optim.get("optimizer"), "optim.optimizer")
-    root = _mapping(optim.get("optimizer_params"), "optim.optimizer_params")
+    warmup_used_epoch = False
+    if is_shorthand:
+        budget = _positive(total_steps, "total_steps")
+        leaves, uses_epoch_suffix, warmup_reset_step, warmup_used_epoch = _lower_shorthand(
+            optim_config, budget=budget, steps_per_epoch=steps_per_epoch
+        )
+    else:
+        if total_steps is None:
+            raise ValueError("total_steps is required to compile optim.phases or arrow DSL")
+        budget = _positive(total_steps, "total_steps")
+        stages, uses_epoch_suffix = _parse_stages(optim_config, steps_per_epoch=steps_per_epoch)
+        stage_ranges = _solve_outer_timeline(stages, budget)
+        inner_ends = [
+            _solve_inner_timeline(stage, stage_start, stage_end)
+            for stage, (stage_start, stage_end) in zip(stages, stage_ranges, strict=True)
+        ]
+        leaves = _lower_to_leaves(stages, inner_ends)
+        warmup_reset_step = None
+
+    compile_warnings = _collect_compile_warnings(
+        optim_config, is_shorthand=is_shorthand, warmup_used_epoch=warmup_used_epoch
+    )
+
+    optimizer = _optimizer(optim_config.get("optimizer"), "optim.optimizer")
+    root = _mapping(optim_config.get("optimizer_params"), "optim.optimizer_params")
     if optimizer == "hybrid_muon":
         params = normalize_hybrid_muon_params(root, path="optim.optimizer_params", require_min_root_lr=True)
     else:
         params = _params(optimizer, {**_DEFAULTS[optimizer], **root}, "optim.optimizer_params")
-    resolved_ema = resolve_ema_params(optim.get("ema_params"))
+        if optimizer == "rmsprop" and params["lr"] <= 0.0:
+            raise ValueError("optim.optimizer_params.lr must be > 0")
+
+    raw_ema = ema_config if ema_config is not None else optim_config.get("ema_params")
+    resolved_ema = resolve_ema_params(raw_ema)
     decay = resolved_ema.ema_decay if resolved_ema.ema else None
 
     phases: list[OptimPhase] = []
+    prev_end = 0
     for leaf in leaves:
         path = _phase_path(leaf.name)
         config = leaf.entry_patch
@@ -778,43 +1177,55 @@ def _compile_optim_phases(
         if "lr" not in params:
             raise ValueError(f"{path}.optimizer_params.lr is required on an optimizer switch")
         anchor = _float(params["lr"], f"{path}.optimizer_params.lr")
-        start_lr, end_lr, curve_expr = _resolve_curve(leaf.curve, anchor, leaf.schedule, f"{path}.scheduler_params")
+        duration = leaf.end_step - prev_end
+        start_lr, end_lr, extra, leaf_epoch = _resolve_curve(
+            leaf.curve, anchor, leaf.schedule, duration, steps_per_epoch, f"{path}.scheduler_params"
+        )
+        uses_epoch_suffix = uses_epoch_suffix or leaf_epoch
         if "ema_decay" in config:
             if decay is not None:
                 decay = _decay(config["ema_decay"], f"{path}.ema_decay")
             elif config["ema_decay"] is not None:
                 raise ValueError(f"{path}.ema_decay requires optim.ema_params.ema")
-        phase = OptimPhase(
-            leaf.name,
-            leaf.end_step,
-            current,
-            params,
-            config.get("reset_optimizer", False),
-            decay,
-            leaf.curve,
-            start_lr,
-            end_lr,
-            curve_expr=curve_expr,
+        phases.append(
+            OptimPhase(
+                name=leaf.name,
+                end_step=leaf.end_step,
+                optimizer=current,
+                optimizer_params=params,
+                reset_optimizer=config.get("reset_optimizer", False),
+                ema_decay=decay,
+                curve=leaf.curve,
+                start_lr=start_lr,
+                end_lr=end_lr,
+                **extra,
+            )
         )
-        phases.append(phase)
         optimizer = current
-    return _Compilation(plan=OptimPhasePlan(tuple(phases)), uses_phase_epoch_suffix=uses_phase_epoch_suffix)
+        prev_end = leaf.end_step
+
+    return _Compilation(
+        plan=OptimPlan(tuple(phases)),
+        uses_phase_epoch_suffix=uses_epoch_suffix,
+        warmup_reset_step=warmup_reset_step,
+        warnings=compile_warnings,
+    )
 
 
-def compile_optim_phase_plan(
-    optim: Mapping[str, Any], *, effective_budget: int, steps_per_epoch: int | None = None
-) -> OptimPhasePlan:
-    """Resolve ordered phase patches against a caller-supplied optimizer update budget.
-
-    Both top-level ``optim.scheduler`` (mutually exclusive with ``optim.phases``)
-    and individual ``optim.phases.<stage>.scheduler`` entries accept an
-    arrow-separated pipeline combining ``warmup(duration, start_factor=0.0)``,
-    ``stable(duration)``, ``linear(duration, eta_min=0.0)``,
-    ``cosine(duration, eta_min=0.0)`` and ``one_minus_sqrt(duration, eta_min=0.0)``.
-    Only ``stable()`` can fill the remaining stage or global budget. Warmup ramps
-    to the anchor learning rate.
-    """
-    return _compile_optim_phases(optim, effective_budget=effective_budget, steps_per_epoch=steps_per_epoch).plan
+def compile_optim_plan(
+    optim_config: Mapping[str, Any],
+    *,
+    total_steps: int | None = None,
+    steps_per_epoch: int | None = None,
+    ema_config: Mapping[str, Any] | None = None,
+) -> OptimPlan:
+    """Compile any declarative ``optim`` config into an immutable :class:`OptimPlan`."""
+    return _compile_optim_plan(
+        optim_config,
+        total_steps=total_steps,
+        steps_per_epoch=steps_per_epoch,
+        ema_config=ema_config,
+    ).plan
 
 
 def _format_entry(prev_end: float | None, curr_start: float) -> str:
@@ -830,12 +1241,20 @@ def _format_entry(prev_end: float | None, curr_start: float) -> str:
     return f"{'↑' if delta > 0 else '↓'} {delta:+g}"
 
 
-def format_plan_summary(plan: OptimPhasePlan) -> str:
+def format_plan_summary(plan: OptimPlan) -> str:
+    """Render a compact tabular summary of every phase in ``plan``."""
     lines = ["phase | steps | optimizer | curve | start LR | end LR | entry | EMA"]
     start = 0
     prev_end: float | None = None
     for phase in plan.phases:
-        curve_label = f"expr({phase.curve_expr})" if phase.curve == "expr" else phase.curve
+        if phase.curve == "expr":
+            curve_label = f"expr({phase.curve_expr})"
+        elif phase.curve == "step":
+            curve_label = f"step(step_size={phase.step_size}, gamma={phase.gamma:g})"
+        elif phase.curve == "multi_step":
+            curve_label = f"multi_step(milestones={list(phase.milestones or ())}, gamma={phase.gamma:g})"
+        else:
+            curve_label = phase.curve
         entry = _format_entry(prev_end, phase.start_lr)
         lines.append(
             f"{phase.name} | [{start}, {phase.end_step}) | {phase.optimizer} | {curve_label} | "
@@ -846,49 +1265,45 @@ def format_plan_summary(plan: OptimPhasePlan) -> str:
     return "\n".join(lines)
 
 
-def expected_phase_state_keys(plan: OptimPhasePlan) -> set[str]:
-    """Return the exact key set required in ``optim_phase_state`` for a plan."""
-    keys = {"version", "completed_steps", "param_group_names_hash", "plan"}
+def expected_plan_state_keys(plan: OptimPlan) -> set[str]:
+    """Return the exact key set required in ``optim_plan_state`` (no version or clock keys)."""
+    keys = {"param_group_names_hash", "plan"}
     if plan.has_hybrid_muon:
         keys.add("hybrid_layout_hash")
     return keys
 
 
-def validate_phase_checkpoint_state(
+def validate_plan_checkpoint_state(
     *,
-    requested_plan: OptimPhasePlan,
+    requested_plan: OptimPlan,
     param_group_names_hash: str,
-    phase_state: Mapping[str, Any],
+    plan_state: Mapping[str, Any],
     global_step: int,
     allow_future_edit: bool = False,
     hybrid_layout_hash: str | None = None,
-    _saved_plan: OptimPhasePlan | None = None,
-) -> OptimPhasePlan:
+    _saved_plan: OptimPlan | None = None,
+) -> OptimPlan:
     """Validate the saved plan and executed history before applying any checkpoint state."""
     _bool(allow_future_edit, "allow_future_edit")
-    phase_map = _mapping(phase_state, "phase_state")
-    if "plan" not in phase_map:
-        raise ValueError("phase_state.plan is required")
-    saved = _saved_plan if _saved_plan is not None else OptimPhasePlan.from_dict(phase_map["plan"])
-    _keys(phase_map, expected_phase_state_keys(saved), "phase_state", exact=True)
-    if type(phase_map["version"]) is not int or phase_map["version"] != 1:
-        raise ValueError("Unsupported phase_state.version")
+    state_map = _mapping(plan_state, "plan_state")
+    if "plan" not in state_map:
+        raise ValueError("plan_state.plan is required")
+    saved = _saved_plan if _saved_plan is not None else OptimPlan.from_dict(state_map["plan"])
+    _keys(state_map, expected_plan_state_keys(saved), "plan_state", exact=True)
     if type(global_step) is not int or global_step < 0:
         raise ValueError("global_step must be a non-negative integer")
-    if type(phase_map["completed_steps"]) is not int or phase_map["completed_steps"] != global_step:
-        raise ValueError("phase_state.completed_steps must equal global_step")
     if not isinstance(param_group_names_hash, str) or not param_group_names_hash:
         raise ValueError("Expected a non-empty param_group_names_hash")
-    if phase_map["param_group_names_hash"] != param_group_names_hash:
-        raise ValueError("phase_state.param_group_names_hash mismatch")
+    if state_map["param_group_names_hash"] != param_group_names_hash:
+        raise ValueError("plan_state.param_group_names_hash mismatch")
     if saved.has_hybrid_muon:
-        saved_hybrid_hash = phase_map["hybrid_layout_hash"]
+        saved_hybrid_hash = state_map["hybrid_layout_hash"]
         if not isinstance(saved_hybrid_hash, str) or not saved_hybrid_hash:
-            raise ValueError("Expected a non-empty phase_state.hybrid_layout_hash")
+            raise ValueError("Expected a non-empty plan_state.hybrid_layout_hash")
         if not isinstance(hybrid_layout_hash, str) or not hybrid_layout_hash:
             raise ValueError("Expected a non-empty live hybrid_layout_hash for a saved HybridMuon plan")
         if saved_hybrid_hash != hybrid_layout_hash:
-            raise ValueError("phase_state.hybrid_layout_hash mismatch")
+            raise ValueError("plan_state.hybrid_layout_hash mismatch")
     if global_step > min(saved.budget, requested_plan.budget):
         raise ValueError("global_step exceeds plan budget")
     if not allow_future_edit:
@@ -896,21 +1311,29 @@ def validate_phase_checkpoint_state(
             raise ValueError("Resume requires a matching optimization plan")
         return saved
 
-    # Matching every consumed end also fixes the start of the next phase.
     for i, phase in enumerate(saved.phases):
         if global_step == 0 or (i and saved.phases[i - 1].end_step >= global_step):
             break
+        if i >= len(requested_plan.phases):
+            raise ValueError(f"Fork drops executed phase {i}")
         child = requested_plan.phases[i]
         end = phase.end_step
-        if phase.curve == "constant" and end > global_step and child.end_step >= global_step:
+        expected_end_lr = phase.end_lr
+        can_adjust_end = (
+            phase.curve in FORWARD_ONLY_CURVES
+            and child.end_step >= global_step
+            and (
+                phase.end_step > global_step
+                or (phase.end_step == global_step and saved.action_at(global_step) == "keep")
+            )
+        )
+        if can_adjust_end:
             end = child.end_step
-        if replace(phase, name=child.name, end_step=end) != child:
+            if phase.curve in DISCRETE_CURVES:
+                expected_end_lr = child.end_lr
+        if replace(phase, name=child.name, end_step=end, end_lr=expected_end_lr) != child:
             raise ValueError(f"Fork changes executed history in phase {i}")
     return saved
-
-
-_OPTIMIZERS = {"adamw": optim.AdamW, "adam": optim.Adam, "sgd": optim.SGD, "hybrid_muon": HybridMuon}
-_FACTORY = object()
 
 
 def _active_param_groups(phase: OptimPhase, groups: ParamGroupLayout) -> tuple[tuple[nn.Parameter, ...], ...]:
@@ -929,102 +1352,50 @@ def _weight_decay(phase: OptimPhase, groups: ParamGroupLayout, index: int) -> fl
     return phase.optimizer_params["weight_decay"] if index in groups.decay_group_indices else 0.0
 
 
-def _native_tensor_is_finite(tensor: Tensor) -> bool:
-    """Check finiteness across dense, complex, and sparse native PyTorch state tensors."""
-    if tensor.is_sparse:
-        values = tensor._values()
-        return _native_tensor_is_finite(values) if values.numel() > 0 else True
-    if tensor.is_complex():
-        return bool(tensor.real.isfinite().all().item() and tensor.imag.isfinite().all().item())
-    if tensor.is_floating_point():
-        return bool(tensor.isfinite().all().item())
-    return True
-
-
-def _validate_native_state_entry(
-    entry: Any,
-    param: nn.Parameter,
+def resolve_effective_budget(
+    run_mode: str | None,
     *,
-    phase: OptimPhase,
-    pid: int | str,
-    fresh_expected: bool = False,
-) -> None:
-    """Validate one native (AdamW/Adam/SGD) optimizer state entry for save or restore."""
-    _mapping(entry, "optimizer_state.state entry")
-    if (
-        phase.optimizer == "sgd"
-        and phase.optimizer_params.get("momentum") == 0
-        and entry.get("momentum_buffer") is not None
-    ):
-        raise ValueError("Unexpected momentum_buffer for SGD without momentum")
-    if not entry:
-        return
-    if fresh_expected:
-        raise ValueError("Expected empty optimizer state at initialization or rebuild")
-    if phase.optimizer == "sgd":
-        keys: tuple[str, ...] = ("momentum_buffer",) if phase.optimizer_params["momentum"] > 0 else ()
-    else:
-        step = entry.get("step")
-        if isinstance(step, Tensor) and step.ndim == 0:
-            step = step.item()
-        if isinstance(step, bool) or not isinstance(step, (int, float)) or step < 0:
-            raise ValueError("Invalid Adam optimizer step")
-        if isinstance(step, float) and (not math.isfinite(step) or step != int(step)):
-            raise ValueError("Invalid Adam optimizer step")
-        keys = ("exp_avg", "exp_avg_sq")
-        if phase.optimizer_params["amsgrad"]:
-            keys += ("max_exp_avg_sq",)
-    tensors: dict[str, Tensor] = {}
-    for key in keys:
-        tensor = entry.get(key)
-        if not isinstance(tensor, Tensor) or tensor.shape != param.shape:
-            raise ValueError(f"Invalid optimizer state tensor {key} for parameter {pid}")
-        if not _native_tensor_is_finite(tensor):
-            raise ValueError(f"Non-finite optimizer state tensor {key} for parameter {pid}")
-        tensors[key] = tensor
-    if phase.optimizer in ("adam", "adamw"):
-        exp_avg_sq = tensors["exp_avg_sq"]
-        if not exp_avg_sq.is_sparse and not exp_avg_sq.is_complex():
-            if bool((exp_avg_sq < 0).any().item()):
-                raise ValueError(f"Negative optimizer state tensor exp_avg_sq for parameter {pid}")
-            if phase.optimizer_params["amsgrad"]:
-                max_sq = tensors["max_exp_avg_sq"]
-                if not max_sq.is_sparse and not max_sq.is_complex():
-                    if bool((max_sq < 0).any().item()):
-                        raise ValueError(f"Negative optimizer state tensor max_exp_avg_sq for parameter {pid}")
-                    if bool((max_sq < exp_avg_sq).any().item()):
-                        raise ValueError(f"Optimizer state max_exp_avg_sq < exp_avg_sq for parameter {pid}")
+    max_steps: int | None,
+    max_epochs: int | None,
+    steps_per_epoch: int | None,
+) -> int | None:
+    """Resolve effective optimizer-step budget matching runner stopping policy."""
+    if run_mode == "epoch":
+        return int(max_epochs) * steps_per_epoch if max_epochs is not None and steps_per_epoch is not None else None
+    limits = [int(max_steps)] if max_steps is not None else []
+    if max_epochs is not None and steps_per_epoch is not None:
+        limits.append(int(max_epochs) * steps_per_epoch)
+    return min(limits) if limits else None
 
 
-def validate_phased_live_optimizer_state(
+def validate_live_optimizer_state(
     optimizer: optim.Optimizer,
-    phase: OptimPhase,
     *,
     fresh_expected: bool = False,
 ) -> None:
-    """Validate live optimizer state integrity for either HybridMuon or native phased leaves."""
+    """Validate lean live optimizer boundary integrity without mirroring PyTorch internals."""
     if isinstance(optimizer, HybridMuon):
         optimizer.validate_live_integrity(fresh_expected=fresh_expected)
         return
     live_params = {p for group in optimizer.param_groups for p in group["params"]}
-    for idx, (param, entry) in enumerate(optimizer.state.items()):
+    for param, entry in optimizer.state.items():
         if param not in live_params:
             raise ValueError("Optimizer live state contains orphan parameter key")
-        _validate_native_state_entry(
-            entry,
-            param,
-            phase=phase,
-            pid=f"live:{idx}",
-            fresh_expected=fresh_expected,
-        )
+        _mapping(entry, "optimizer_state.state entry")
+        if fresh_expected and entry:
+            raise ValueError("Expected empty optimizer state at initialization or rebuild")
 
 
 def _validate_groups(
-    param_groups, groups: ParamGroupLayout, phase: OptimPhase, lr: float, *, require_decoupled_key: bool = False
+    param_groups: Any,
+    groups: ParamGroupLayout,
+    phase: OptimPhase,
+    lr: float | tuple[float, ...],
 ) -> None:
     active = _active_param_groups(phase, groups)
     if not isinstance(param_groups, list) or len(param_groups) != len(active):
         raise ValueError("Optimizer param_groups count mismatch")
+    allowed_lrs = (lr,) if isinstance(lr, (int, float)) else lr
     for i, group in enumerate(param_groups):
         path = f"param_groups[{i}]"
         params = _mapping(group, path).get("params")
@@ -1046,79 +1417,81 @@ def _validate_groups(
                 expected = _weight_decay(phase, groups, i)
             if key != "lr" and actual[key] != expected:
                 raise ValueError(f"{path}.{key} mismatch")
-        if not math.isclose(actual["lr"], lr, rel_tol=1e-12, abs_tol=1e-15):
+        if not any(math.isclose(actual["lr"], target_lr, rel_tol=1e-12, abs_tol=1e-15) for target_lr in allowed_lrs):
             raise ValueError(f"{path}.lr mismatch")
-        if phase.optimizer != "hybrid_muon" and (
-            (
-                (require_decoupled_key or "decoupled_weight_decay" in group)
-                and group.get("decoupled_weight_decay") is not (phase.optimizer == "adamw")
-            )
-            or any(group.get(key, False) is not False for key in ("maximize", "capturable", "differentiable"))
-            or group.get("foreach") is not None
-            or (group.get("fused") is not None and group["fused"] is not False)
-        ):
-            raise ValueError(f"{path} optimizer mode mismatch")
 
 
-def _validate_optimizer_state(payload, groups, phase, lr, *, fresh_expected=False) -> None:
+def _validate_optimizer_state(
+    payload: Any,
+    groups: ParamGroupLayout,
+    phase: OptimPhase,
+    lr: float,
+    *,
+    fresh_expected: bool = False,
+) -> None:
     _mapping(payload, "optimizer_state")
     state = _mapping(payload.get("state"), "optimizer_state.state")
     _validate_groups(payload.get("param_groups"), groups, phase, lr)
     ids = [pid for group in payload["param_groups"] for pid in group["params"]]
     if any(type(pid) is not int or pid != i for i, pid in enumerate(ids)):
         raise ValueError("Expected sequential integer parameter IDs starting at zero")
-    active = _active_param_groups(phase, groups)
-    flat_params = [p for group in active for p in group]
     if phase.optimizer == "hybrid_muon":
-        assert groups.hybrid is not None
-        flat_use_muon = [
-            use_muon for group, use_muon in zip(active, groups.hybrid.group_use_muon, strict=True) for _ in group
-        ]
-        amsgrad = phase.optimizer_params["amsgrad"]
-        for pid, entry in state.items():
+        # Full HybridMuon state tensor validation runs once against the live optimizer via
+        # validate_hybrid_checkpoint_state in OptimController.__init__.
+        for pid in state:
             if type(pid) is not int or not 0 <= pid < len(ids):
                 raise ValueError("Unknown optimizer state parameter ID")
-            validate_hybrid_state_entry(
-                entry,
-                flat_params[pid],
-                use_muon=flat_use_muon[pid],
-                amsgrad=amsgrad,
-                path=f"optimizer_state.state[{pid}]",
-                check_device=False,
-                check_finite=True,
-                fresh_expected=fresh_expected,
-            )
         return
 
     for pid, entry in state.items():
         if type(pid) is not int or not 0 <= pid < len(ids):
             raise ValueError("Unknown optimizer state parameter ID")
-        _validate_native_state_entry(
-            entry,
-            flat_params[pid],
-            phase=phase,
-            pid=pid,
-            fresh_expected=fresh_expected,
-        )
+        _mapping(entry, f"optimizer_state.state[{pid}]")
+        if fresh_expected and entry:
+            raise ValueError("Expected empty optimizer state at initialization or rebuild")
 
 
-class OptimPhaseController:
-    """Run optimizer updates and advance the plan after each completed update (including EMA)."""
+class OptimController:
+    """Execute an immutable :class:`OptimPlan` on a single authoritative ``completed_steps`` clock."""
 
-    def __init__(self, token=None, *, plan=None, groups=None, step=0, set_ema_decay=None, state=None):
+    def __init__(
+        self,
+        token=None,
+        *,
+        plan=None,
+        groups=None,
+        step=0,
+        set_ema_decay=None,
+        state=None,
+        fresh_state_expected: bool = False,
+        adopted_optimizer: optim.Optimizer | None = None,
+    ):
         if token is not _FACTORY:
-            raise TypeError("Use from_fresh() or from_checkpoint()")
-        self._plan = plan
-        self._groups = groups
-        self._completed_steps = step
-        self._phase_index = plan.phase_index_at(step)
+            raise TypeError("Use from_fresh(), adopt(), or from_checkpoint()")
+        self._plan: OptimPlan = plan
+        self._groups: ParamGroupLayout = groups
+        self._completed_steps: int = step
+        self._phase_index: int = plan.phase_index_at(step)
         self._set_ema_decay = set_ema_decay
         phase = plan.phases[self._phase_index]
         lr = plan._lr_at_index(self._phase_index, step)
-        self._optimizer = self._build_optimizer(phase, lr)
+        if adopted_optimizer is not None:
+            self._optimizer: optim.Optimizer | None = adopted_optimizer
+            for group in self._optimizer.param_groups:
+                group["lr"] = lr
+                group["initial_lr"] = lr
+        else:
+            self._optimizer = self._build_optimizer(phase, lr)
         if state is not None:
             if isinstance(self.optimizer, HybridMuon):
-                self.optimizer.load_state_dict(dict(state))
+                validated = validate_hybrid_checkpoint_state(
+                    self.optimizer,
+                    state,
+                    fresh_expected=fresh_state_expected,
+                    check_live_roles=True,
+                    require_uniform_lr=True,
+                )
+                self.optimizer._apply_validated_state_dict(state, validated)
             else:
                 self.optimizer.load_state_dict(copy.deepcopy(dict(state)))
             self._apply_phase(phase, lr)
@@ -1126,9 +1499,9 @@ class OptimPhaseController:
             set_ema_decay(phase.ema_decay)
 
     @staticmethod
-    def _validate_inputs(plan, groups, set_ema_decay) -> None:
-        if not isinstance(plan, OptimPhasePlan) or not isinstance(groups, ParamGroupLayout) or not any(groups.groups):
-            raise ValueError("Expected an OptimPhasePlan and non-empty ParamGroupLayout")
+    def _validate_inputs(plan: Any, groups: Any, set_ema_decay: Any) -> None:
+        if not isinstance(plan, OptimPlan) or not isinstance(groups, ParamGroupLayout) or not any(groups.groups):
+            raise ValueError("Expected an OptimPlan and non-empty ParamGroupLayout")
         if plan.has_hybrid_muon and groups.hybrid is None:
             raise ValueError("HybridMuon plan requires ParamGroupLayout built with include_hybrid=True")
         if plan.phases[0].ema_decay is None:
@@ -1139,33 +1512,77 @@ class OptimPhaseController:
 
     @classmethod
     def from_fresh(
-        cls, plan: OptimPhasePlan, groups: ParamGroupLayout, *, set_ema_decay: Callable[[float], None] | None = None
+        cls,
+        plan: OptimPlan,
+        groups: ParamGroupLayout,
+        *,
+        set_ema_decay: Callable[[float], None] | None = None,
     ) -> Self:
         cls._validate_inputs(plan, groups, set_ema_decay)
         return cls(_FACTORY, plan=plan, groups=groups, set_ema_decay=set_ema_decay)
 
     @classmethod
+    def adopt(
+        cls,
+        plan: OptimPlan,
+        groups: ParamGroupLayout,
+        optimizer: optim.Optimizer,
+        *,
+        set_ema_decay: Callable[[float], None] | None = None,
+    ) -> Self:
+        """Adopt a fresh pre-built optimizer matching phase 0 into an :class:`OptimController`."""
+        cls._validate_inputs(plan, groups, set_ema_decay)
+        phase = plan.phases[0]
+        expected_cls = _OPTIMIZERS[phase.optimizer]
+        if type(optimizer) is not expected_cls:
+            raise ValueError(
+                f"Cannot adopt {type(optimizer).__name__} into declarative OptimPlan expecting "
+                f"{expected_cls.__name__}; use prepare_optimizer() or pass an explicit PyTorch scheduler."
+            )
+        active = _active_param_groups(phase, groups)
+        _validate_groups(
+            optimizer.param_groups,
+            groups,
+            phase,
+            (phase.start_lr, float(phase.optimizer_params["lr"])),
+        )
+        for idx, (group, expected_params) in enumerate(zip(optimizer.param_groups, active, strict=True)):
+            if any(a is not b for a, b in zip(group["params"], expected_params, strict=True)):
+                raise ValueError(
+                    f"Cannot adopt optimizer: param_groups[{idx}] parameters do not match model layout; "
+                    "use prepare_optimizer() or pass an explicit PyTorch scheduler."
+                )
+        validate_live_optimizer_state(optimizer, fresh_expected=True)
+        return cls(
+            _FACTORY,
+            plan=plan,
+            groups=groups,
+            set_ema_decay=set_ema_decay,
+            adopted_optimizer=optimizer,
+        )
+
+    @classmethod
     def from_checkpoint(
         cls,
-        plan: OptimPhasePlan,
+        plan: OptimPlan,
         groups: ParamGroupLayout,
         *,
         optimizer_state: Mapping[str, Any],
-        phase_state: Mapping[str, Any],
+        plan_state: Mapping[str, Any],
         global_step: int,
         allow_future_edit: bool = False,
         set_ema_decay: Callable[[float], None] | None = None,
-        _validated_saved_plan: OptimPhasePlan | None = None,
+        _validated_saved_plan: OptimPlan | None = None,
     ) -> Self:
         _bool(allow_future_edit, "allow_future_edit")
         cls._validate_inputs(plan, groups, set_ema_decay)
         saved = (
             _validated_saved_plan
             if _validated_saved_plan is not None
-            else validate_phase_checkpoint_state(
+            else validate_plan_checkpoint_state(
                 requested_plan=plan,
                 param_group_names_hash=groups.param_group_names_hash,
-                phase_state=phase_state,
+                plan_state=plan_state,
                 global_step=global_step,
                 allow_future_edit=allow_future_edit,
                 hybrid_layout_hash=groups.hybrid_layout_hash,
@@ -1181,25 +1598,50 @@ class OptimPhaseController:
             saved.lr_at(global_step),
             fresh_expected=fresh,
         )
-        # At zero steps a fork has no optimizer history to carry across structural edits.
         child = plan.phases[plan.phase_index_at(global_step)]
         if allow_future_edit and global_step == 0:
             keys = _DEFAULTS[parent.optimizer].keys() - {"weight_decay"}
             if parent.optimizer != child.optimizer or any(
                 parent.optimizer_params[k] != child.optimizer_params[k] for k in keys
             ):
+                if parent.optimizer == "hybrid_muon":
+                    # Still validate HybridMuon checkpoint tensors against a fresh parent-type check before discarding.
+                    temp_opt = cls(_FACTORY, plan=saved, groups=groups, step=0).optimizer
+                    validate_hybrid_checkpoint_state(
+                        temp_opt,
+                        optimizer_state,
+                        fresh_expected=True,
+                        check_live_roles=True,
+                        require_uniform_lr=True,
+                    )
                 return cls.from_fresh(plan, groups, set_ema_decay=set_ema_decay)
-        state = optimizer_state
+        state: Mapping[str, Any] | None = optimizer_state
         if allow_future_edit and global_step > 0:
             child_action = plan.action_at(global_step)
             if parent_action != "keep" and child_action != parent_action:
                 raise ValueError(f"Fork cannot change committed optimizer action {parent_action}")
             if parent_action == "keep" and child_action != "keep":
-                # Discard validated CPU state before it can be copied to the training device.
+                if parent.optimizer == "hybrid_muon":
+                    temp_opt = cls(_FACTORY, plan=saved, groups=groups, step=global_step).optimizer
+                    validate_hybrid_checkpoint_state(
+                        temp_opt,
+                        optimizer_state,
+                        fresh_expected=fresh,
+                        check_live_roles=True,
+                        require_uniform_lr=True,
+                    )
                 state = None
             else:
                 _validate_in_place(parent, child)
-        return cls(_FACTORY, plan=plan, groups=groups, step=global_step, set_ema_decay=set_ema_decay, state=state)
+        return cls(
+            _FACTORY,
+            plan=plan,
+            groups=groups,
+            step=global_step,
+            set_ema_decay=set_ema_decay,
+            state=state,
+            fresh_state_expected=fresh,
+        )
 
     def _drop_optimizer(self, *, primary_error: BaseException | None = None) -> None:
         old = self._optimizer
@@ -1240,12 +1682,12 @@ class OptimPhaseController:
             )
             return HybridMuon(groups, **dict(phase.optimizer_params, lr=lr))
         groups = [
-            dict(
-                params=list(params),
-                lr=lr,
-                initial_lr=lr,
-                weight_decay=_weight_decay(phase, self._groups, i),
-            )
+            {
+                "params": list(params),
+                "lr": lr,
+                "initial_lr": lr,
+                "weight_decay": _weight_decay(phase, self._groups, i),
+            }
             for i, params in enumerate(self._groups.groups)
         ]
         return _OPTIMIZERS[phase.optimizer](groups, **dict(phase.optimizer_params, lr=lr))
@@ -1261,7 +1703,12 @@ class OptimPhaseController:
                 group.update(options)
                 group.update(lr=lr, initial_lr=lr, weight_decay=_weight_decay(phase, self._groups, i))
             return
-        keys = ("momentum", "dampening", "nesterov") if phase.optimizer == "sgd" else ("eps",)
+        if phase.optimizer == "sgd":
+            keys: tuple[str, ...] = ("momentum", "dampening", "nesterov")
+        elif phase.optimizer == "rmsprop":
+            keys = ("alpha", "eps", "momentum")
+        else:
+            keys = ("eps",)
         options = {key: phase.optimizer_params[key] for key in keys}
         for i, group in enumerate(self.optimizer.param_groups):
             group.update(options)
@@ -1294,14 +1741,21 @@ class OptimPhaseController:
     def current_lr(self) -> float:
         return self.optimizer.param_groups[0]["lr"]
 
-    def after_update(self) -> None:
-        self.optimizer  # Check availability before advancing, without retaining the old optimizer.
+    def step_once(self) -> None:
+        """Advance the controller by one update for standalone callers without a runner."""
+        self.after_update(self._completed_steps + 1)
+
+    def after_update(self, completed_steps: int) -> None:
+        """Advance plan state to the explicitly supplied consecutive ``completed_steps``."""
+        self.optimizer
+        if type(completed_steps) is not int or completed_steps != self._completed_steps + 1:
+            raise ValueError(f"completed_steps must equal {self._completed_steps + 1}, got {completed_steps!r}")
         if self._completed_steps >= self._plan.budget:
             raise RuntimeError("Optimization budget exhausted")
-        self._completed_steps += 1
+        self._completed_steps = completed_steps
         try:
-            index = self._plan.phase_index_at(self._completed_steps)
-            lr = self._plan._lr_at_index(index, self._completed_steps)
+            index = self._plan.phase_index_at(completed_steps)
+            lr = self._plan._lr_at_index(index, completed_steps)
             if index == self._phase_index:
                 for group in self.optimizer.param_groups:
                     group["lr"] = lr
@@ -1336,10 +1790,11 @@ class OptimPhaseController:
                 pid = id(param)
                 if pid not in optim_param_ids or logical_param_names.get(pid) != expected_name:
                     raise RuntimeError(
-                        f"Phased optimizer parameter {expected_name!r} no longer matches current model parameter."
+                        f"OptimController parameter {expected_name!r} no longer matches current model parameter."
                     )
 
-    def phase_state_dict(self) -> dict[str, Any]:
+    def plan_state_dict(self) -> dict[str, Any]:
+        """Serialize ``optim_plan_state`` (no internal version or duplicate clock fields)."""
         phase = self._plan.phases[self._phase_index]
         if type(self.optimizer) is not _OPTIMIZERS[phase.optimizer]:
             raise RuntimeError("Optimizer class mismatch")
@@ -1347,24 +1802,14 @@ class OptimPhaseController:
         fresh_expected = self._completed_steps == 0 or self._plan.action_at(self._completed_steps) != "keep"
         active = _active_param_groups(phase, self._groups)
         try:
-            _validate_groups(
-                live,
-                self._groups,
-                phase,
-                self._plan.lr_at(self._completed_steps),
-                require_decoupled_key=(
-                    phase.optimizer == "adamw" and "decoupled_weight_decay" in self.optimizer.defaults
-                ),
-            )
-            validate_phased_live_optimizer_state(self.optimizer, phase, fresh_expected=fresh_expected)
+            _validate_groups(live, self._groups, phase, self._plan.lr_at(self._completed_steps))
+            validate_live_optimizer_state(self.optimizer, fresh_expected=fresh_expected)
         except ValueError as exc:
             raise RuntimeError(str(exc)) from exc
         for group, expected in zip(live, active, strict=True):
             if any(a is not b for a, b in zip(group["params"], expected, strict=True)):
                 raise RuntimeError("Optimizer parameter identity or order mismatch")
         result: dict[str, Any] = {
-            "version": 1,
-            "completed_steps": self._completed_steps,
             "param_group_names_hash": self._groups.param_group_names_hash,
             "plan": self._plan.to_dict(),
         }

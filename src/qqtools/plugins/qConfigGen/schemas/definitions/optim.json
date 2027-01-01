@@ -229,8 +229,15 @@
                 ],
                 "properties": {
                     "scheduler": {
-                        "type": "string",
-                        "pattern": "->"
+                        "anyOf": [
+                            {
+                                "type": "string",
+                                "pattern": "->"
+                            },
+                            {
+                                "const": "plateau"
+                            }
+                        ]
                     }
                 }
             }
@@ -389,6 +396,7 @@
                             "dampening": false,
                             "nesterov": false,
                             "alpha": false,
+                            "centered": false,
                             "ns_steps": false,
                             "ns_dtype": false,
                             "adamw_lr_scale": false
@@ -416,6 +424,7 @@
                             "eps": false,
                             "amsgrad": false,
                             "alpha": false,
+                            "centered": false,
                             "ns_steps": false,
                             "ns_dtype": false,
                             "adamw_lr_scale": false
@@ -492,6 +501,7 @@
                         "properties": {
                             "dampening": false,
                             "alpha": false,
+                            "centered": false,
                             "momentum": {
                                 "minimum": 0,
                                 "exclusiveMaximum": 1
@@ -516,50 +526,6 @@
                                     "exclusiveMinimum": 0
                                 }
                             }
-                        }
-                    }
-                }
-            }
-        },
-        {
-            "if": {
-                "anyOf": [
-                    {
-                        "required": [
-                            "phases"
-                        ],
-                        "properties": {
-                            "phases": {
-                                "type": "object"
-                            }
-                        }
-                    },
-                    {
-                        "required": [
-                            "scheduler"
-                        ],
-                        "properties": {
-                            "scheduler": {
-                                "type": "string",
-                                "pattern": "->"
-                            }
-                        }
-                    }
-                ]
-            },
-            "then": {
-                "properties": {
-                    "optimizer": {
-                        "enum": [
-                            "adamw",
-                            "adam",
-                            "sgd",
-                            "hybrid_muon"
-                        ]
-                    },
-                    "optimizer_params": {
-                        "properties": {
-                            "alpha": false
                         }
                     }
                 }
@@ -642,6 +608,41 @@
                         "$ref": "#/definitions/not_phased_object"
                     },
                     {
+                        "properties": {
+                            "scheduler": {
+                                "enum": [
+                                    null,
+                                    ""
+                                ]
+                            }
+                        }
+                    }
+                ]
+            },
+            "then": {
+                "properties": {
+                    "scheduler_params": {
+                        "type": [
+                            "object",
+                            "null"
+                        ],
+                        "properties": {
+                            "step_on": {
+                                "$ref": "./scheduler.json#/definitions/step_on_non_plateau"
+                            }
+                        },
+                        "additionalProperties": false
+                    }
+                }
+            }
+        },
+        {
+            "if": {
+                "allOf": [
+                    {
+                        "$ref": "#/definitions/not_phased_object"
+                    },
+                    {
                         "required": [
                             "scheduler"
                         ],
@@ -654,12 +655,16 @@
                 ]
             },
             "then": {
-                "required": [
-                    "scheduler_params"
-                ],
                 "properties": {
                     "scheduler_params": {
-                        "$ref": "./scheduler.json#/definitions/step"
+                        "oneOf": [
+                            {
+                                "type": "null"
+                            },
+                            {
+                                "$ref": "./scheduler.json#/definitions/step"
+                            }
+                        ]
                     }
                 }
             }
@@ -705,6 +710,105 @@
                         ],
                         "properties": {
                             "scheduler": {
+                                "const": "constant"
+                            }
+                        }
+                    }
+                ]
+            },
+            "then": {
+                "properties": {
+                    "scheduler_params": {
+                        "oneOf": [
+                            {
+                                "type": "null"
+                            },
+                            {
+                                "$ref": "./scheduler.json#/definitions/constant"
+                            }
+                        ]
+                    }
+                }
+            }
+        },
+        {
+            "if": {
+                "allOf": [
+                    {
+                        "$ref": "#/definitions/not_phased_object"
+                    },
+                    {
+                        "required": [
+                            "scheduler"
+                        ],
+                        "properties": {
+                            "scheduler": {
+                                "const": "linear"
+                            }
+                        }
+                    }
+                ]
+            },
+            "then": {
+                "properties": {
+                    "scheduler_params": {
+                        "oneOf": [
+                            {
+                                "type": "null"
+                            },
+                            {
+                                "$ref": "./scheduler.json#/definitions/linear"
+                            }
+                        ]
+                    }
+                }
+            }
+        },
+        {
+            "if": {
+                "allOf": [
+                    {
+                        "$ref": "#/definitions/not_phased_object"
+                    },
+                    {
+                        "required": [
+                            "scheduler"
+                        ],
+                        "properties": {
+                            "scheduler": {
+                                "const": "one_minus_sqrt"
+                            }
+                        }
+                    }
+                ]
+            },
+            "then": {
+                "properties": {
+                    "scheduler_params": {
+                        "oneOf": [
+                            {
+                                "type": "null"
+                            },
+                            {
+                                "$ref": "./scheduler.json#/definitions/one_minus_sqrt"
+                            }
+                        ]
+                    }
+                }
+            }
+        },
+        {
+            "if": {
+                "allOf": [
+                    {
+                        "$ref": "#/definitions/not_phased_object"
+                    },
+                    {
+                        "required": [
+                            "scheduler"
+                        ],
+                        "properties": {
+                            "scheduler": {
                                 "const": "cosine"
                             }
                         }
@@ -712,12 +816,16 @@
                 ]
             },
             "then": {
-                "required": [
-                    "scheduler_params"
-                ],
                 "properties": {
                     "scheduler_params": {
-                        "$ref": "./scheduler.json#/definitions/cosine"
+                        "oneOf": [
+                            {
+                                "type": "null"
+                            },
+                            {
+                                "$ref": "./scheduler.json#/definitions/cosine"
+                            }
+                        ]
                     }
                 }
             }
@@ -872,7 +980,12 @@
                 "alpha": {
                     "type": "number",
                     "minimum": 0,
+                    "exclusiveMaximum": 1,
                     "description": "RMSprop smoothing constant"
+                },
+                "centered": {
+                    "type": "boolean",
+                    "description": "RMSprop centered variance normalization"
                 },
                 "amsgrad": {
                     "type": "boolean"
@@ -945,6 +1058,7 @@
                             "adamw",
                             "adam",
                             "sgd",
+                            "rmsprop",
                             "hybrid_muon"
                         ]
                     },
@@ -965,7 +1079,7 @@
                             },
                             "eps": {
                                 "type": "number",
-                                "minimum": 0
+                                "exclusiveMinimum": 0
                             },
                             "betas": {
                                 "type": "array",
@@ -989,6 +1103,14 @@
                                 "minimum": 0
                             },
                             "nesterov": {
+                                "type": "boolean"
+                            },
+                            "alpha": {
+                                "type": "number",
+                                "minimum": 0,
+                                "exclusiveMaximum": 1
+                            },
+                            "centered": {
                                 "type": "boolean"
                             },
                             "ns_steps": {
@@ -1039,7 +1161,9 @@
                                     "linear",
                                     "cosine",
                                     "one_minus_sqrt",
-                                    "expr"
+                                    "expr",
+                                    "step",
+                                    "multi_step"
                                 ]
                             },
                             {
@@ -1174,6 +1298,94 @@
                         "if": {
                             "properties": {
                                 "scheduler": {
+                                    "const": "step"
+                                }
+                            }
+                        },
+                        "then": {
+                            "properties": {
+                                "scheduler_params": {
+                                    "type": [
+                                        "object",
+                                        "null"
+                                    ],
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "step_size": {
+                                            "oneOf": [
+                                                {
+                                                    "type": "integer",
+                                                    "minimum": 1
+                                                },
+                                                {
+                                                    "$ref": "./scheduler.json#/definitions/step_literal"
+                                                },
+                                                {
+                                                    "$ref": "./scheduler.json#/definitions/epoch_suffix"
+                                                }
+                                            ]
+                                        },
+                                        "gamma": {
+                                            "type": "number",
+                                            "exclusiveMinimum": 0
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "if": {
+                            "properties": {
+                                "scheduler": {
+                                    "const": "multi_step"
+                                }
+                            }
+                        },
+                        "then": {
+                            "required": [
+                                "scheduler",
+                                "scheduler_params"
+                            ],
+                            "properties": {
+                                "scheduler_params": {
+                                    "type": "object",
+                                    "required": [
+                                        "milestones"
+                                    ],
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "milestones": {
+                                            "type": "array",
+                                            "items": {
+                                                "oneOf": [
+                                                    {
+                                                        "type": "integer",
+                                                        "minimum": 1
+                                                    },
+                                                    {
+                                                        "$ref": "./scheduler.json#/definitions/step_literal"
+                                                    },
+                                                    {
+                                                        "$ref": "./scheduler.json#/definitions/epoch_suffix"
+                                                    }
+                                                ]
+                                            },
+                                            "minItems": 1
+                                        },
+                                        "gamma": {
+                                            "type": "number",
+                                            "exclusiveMinimum": 0
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "if": {
+                            "properties": {
+                                "scheduler": {
                                     "const": "expr"
                                 }
                             }
@@ -1227,6 +1439,8 @@
                                         "momentum": false,
                                         "dampening": false,
                                         "nesterov": false,
+                                        "alpha": false,
+                                        "centered": false,
                                         "ns_steps": false,
                                         "ns_dtype": false,
                                         "adamw_lr_scale": false
@@ -1257,6 +1471,39 @@
                                         "betas": false,
                                         "eps": false,
                                         "amsgrad": false,
+                                        "alpha": false,
+                                        "centered": false,
+                                        "ns_steps": false,
+                                        "ns_dtype": false,
+                                        "adamw_lr_scale": false
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "if": {
+                            "required": [
+                                "optimizer"
+                            ],
+                            "properties": {
+                                "optimizer": {
+                                    "const": "rmsprop"
+                                }
+                            }
+                        },
+                        "then": {
+                            "properties": {
+                                "optimizer_params": {
+                                    "type": [
+                                        "object",
+                                        "null"
+                                    ],
+                                    "properties": {
+                                        "betas": false,
+                                        "amsgrad": false,
+                                        "dampening": false,
+                                        "nesterov": false,
                                         "ns_steps": false,
                                         "ns_dtype": false,
                                         "adamw_lr_scale": false
@@ -1285,6 +1532,8 @@
                                     ],
                                     "properties": {
                                         "dampening": false,
+                                        "alpha": false,
+                                        "centered": false,
                                         "momentum": {
                                             "minimum": 0,
                                             "exclusiveMaximum": 1
@@ -1324,6 +1573,9 @@
                     "enum": [
                         null,
                         "",
+                        "constant",
+                        "linear",
+                        "one_minus_sqrt",
                         "step",
                         "cosine",
                         "multi_step",

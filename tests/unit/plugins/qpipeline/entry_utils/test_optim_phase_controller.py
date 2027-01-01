@@ -10,12 +10,8 @@ import torch
 from torch import nn
 
 import qqtools.plugins.qpipeline as pipeline
-from qqtools.plugins.qpipeline.entry_utils import phased_optim
-from qqtools.plugins.qpipeline.entry_utils.phased_optim import (
-    OptimPhaseController,
-    ParamGroupLayout,
-    compile_optim_phase_plan,
-)
+from qqtools.plugins.qpipeline.entry_utils import optim_plan
+from qqtools.plugins.qpipeline.entry_utils.optim_plan import OptimController, ParamGroupLayout, compile_optim_plan
 from qqtools.plugins.qpipeline.entry_utils.qema import qEMA
 
 
@@ -25,7 +21,7 @@ class SplitLinear(nn.Linear):
 
 
 def schedule(ema=False):
-    return compile_optim_phase_plan(
+    return compile_optim_plan(
         {
             "optimizer": "adamw",
             "optimizer_params": {"lr": 0.1, "betas": [0.75, 0.95]},
@@ -41,7 +37,7 @@ def schedule(ema=False):
                 },
             },
         },
-        effective_budget=6,
+        total_steps=6,
     )
 
 
@@ -88,17 +84,17 @@ def test_all_exempt_keeps_empty_first_group_through_step():
     model.no_decay = lambda: ["weight", "bias"]
     layout = ParamGroupLayout.from_model(model)
     assert layout.group_names == ((), ("weight", "bias"))
-    controller = OptimPhaseController.from_fresh(schedule(), layout)
+    controller = OptimController.from_fresh(schedule(), layout)
     model(torch.ones(2)).sum().backward()
     controller.step()
-    controller.after_update()
+    controller.step_once()
     assert len(controller.optimizer.state) == 2
 
 
 def test_factory_and_callback_requirements():
     layout = ParamGroupLayout.from_model(nn.Linear(2, 1))
     with pytest.raises(TypeError, match="from_fresh"):
-        OptimPhaseController()
+        OptimController()
     for plan, groups, callback in [
         (None, layout, None),
         (schedule(), None, None),
@@ -108,7 +104,7 @@ def test_factory_and_callback_requirements():
         (schedule(), layout, list.append),
     ]:
         with pytest.raises(ValueError):
-            OptimPhaseController.from_fresh(plan, groups, set_ema_decay=callback)
+            OptimController.from_fresh(plan, groups, set_ema_decay=callback)
 
 
 def test_real_updates_rebind_ema_only_after_boundary_update():
@@ -120,9 +116,7 @@ def test_real_updates_rebind_ema_only_after_boundary_update():
         calls.append((ema.n_averaged.item(), decay))
         ema.set_decay(decay)
 
-    controller = OptimPhaseController.from_fresh(
-        schedule(True), ParamGroupLayout.from_model(model), set_ema_decay=rebind
-    )
+    controller = OptimController.from_fresh(schedule(True), ParamGroupLayout.from_model(model), set_ema_decay=rebind)
     assert controller.optimizer.defaults["betas"] == (0.75, 0.95)
     expected = None
     for s, lr in enumerate([0.05, 0.075, 0.1, 0.1, 0.04, 0.025, 0.01]):
@@ -143,18 +137,18 @@ def test_real_updates_rebind_ema_only_after_boundary_update():
         ema.update()
         weight = model.weight.detach()
         expected = weight.clone() if expected is None else expected.lerp(weight, 0.25 if s < 4 else 0.75)
-        controller.after_update()
+        controller.step_once()
         assert torch.equal(ema.module.weight, expected)
         assert ema.n_averaged.item() == s + 1
     assert calls == [(0, 0.75), (4, 0.25)]
     assert controller.current_lr() == 0.01
     assert controller.optimizer.state[model.weight]["step"].item() == 6
     with pytest.raises(RuntimeError, match="budget"):
-        controller.after_update()
+        controller.step_once()
 
 
 def test_standalone_import_boundaries():
-    tree = ast.parse(inspect.getsource(phased_optim))
+    tree = ast.parse(inspect.getsource(optim_plan))
     imports = set()
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -179,23 +173,23 @@ def test_standalone_import_boundaries():
 def test_lazy_public_exports():
     for name in (
         "OptimPhase",
-        "OptimPhasePlan",
+        "OptimPlan",
         "ParamGroupLayout",
-        "compile_optim_phase_plan",
-        "OptimPhaseController",
+        "compile_optim_plan",
+        "OptimController",
     ):
-        assert pipeline._lazy_exports[name] == (".entry_utils.phased_optim", name)
-        assert getattr(pipeline, name) is getattr(phased_optim, name)
+        assert pipeline._lazy_exports[name] == (".entry_utils.optim_plan", name)
+        assert getattr(pipeline, name) is getattr(optim_plan, name)
 
 
 def _controller(*patches, set_decay=None):
     model = SplitLinear(2, 1)
     phases = {f"p{i}": dict(scheduler="constant", steps=1, **patch) for i, patch in enumerate(({}, *patches))}
-    plan = compile_optim_phase_plan(
+    plan = compile_optim_plan(
         dict(optimizer="adamw", optimizer_params={"lr": 0.1}, phases=phases, ema_params={"ema": set_decay is not None}),
-        effective_budget=len(phases),
+        total_steps=len(phases),
     )
-    return model, OptimPhaseController.from_fresh(plan, ParamGroupLayout.from_model(model), set_ema_decay=set_decay)
+    return model, OptimController.from_fresh(plan, ParamGroupLayout.from_model(model), set_ema_decay=set_decay)
 
 
 def _update(model, controller):
@@ -218,9 +212,9 @@ def test_live_switch_and_in_place_options():
         _update(model, c)
         old = weakref.ref(c.optimizer)
         tensors = [weakref.ref(t) for entry in c.optimizer.state.values() for t in entry.values()]
-        c.after_update()
+        c.step_once()
         assert type(c.optimizer) is kind
-        c.phase_state_dict()
+        c.plan_state_dict()
         if i in (2, 5):
             assert old() is None and tensors and all(ref() is None for ref in tensors)
             assert not c.optimizer.state and all(p.grad is None for p in model.parameters())
@@ -250,28 +244,18 @@ def test_reset_drops_moments_before_construction(monkeypatch, fail):
     monkeypatch.setattr(c, "_build_optimizer", checked)
     if fail:
         with pytest.raises(RuntimeError, match="construction failed"):
-            c.after_update()
-        for operation in (lambda: c.optimizer, c.zero_grad, c.step, c.current_lr, c.after_update, c.phase_state_dict):
+            c.step_once()
+        for operation in (lambda: c.optimizer, c.zero_grad, c.step, c.current_lr, c.step_once, c.plan_state_dict):
             with pytest.raises(RuntimeError, match="Optimizer is unavailable after a failed rebuild"):
                 operation()
         assert c.completed_steps == 1
         assert decays == [0.99]
     else:
-        c.after_update()
+        c.step_once()
         assert decays == [0.99, 0.8]
         assert not c.optimizer.state
         _update(model, c)
         assert c.optimizer.state[model.weight]["step"] == 1
-
-
-def test_live_adamw_requires_decoupled_key_when_supported():
-    _, c = _controller()
-    if "decoupled_weight_decay" in c.optimizer.defaults:
-        del c.optimizer.param_groups[0]["decoupled_weight_decay"]
-        with pytest.raises(RuntimeError, match="optimizer mode"):
-            c.phase_state_dict()
-    else:
-        c.phase_state_dict()
 
 
 @pytest.mark.parametrize(
@@ -284,23 +268,23 @@ def test_live_adamw_requires_decoupled_key_when_supported():
 )
 def test_expr_unsampled_runtime_failure_detaches_optimizer(expr, anchor_lr):
     model = SplitLinear(2, 1)
-    plan = compile_optim_phase_plan(
+    plan = compile_optim_plan(
         {
             "optimizer": "adamw",
             "optimizer_params": {"lr": anchor_lr},
             "phases": {"cool": {"steps": 1000, "scheduler": "expr", "scheduler_params": {"expr": expr}}},
         },
-        effective_budget=1000,
+        total_steps=1000,
     )
-    c = OptimPhaseController.from_fresh(plan, ParamGroupLayout.from_model(model))
+    c = OptimController.from_fresh(plan, ParamGroupLayout.from_model(model))
     c._completed_steps = 500
     with pytest.raises(ValueError) as exc_info:
-        c.after_update()
+        c.step_once()
     msg = str(exc_info.value)
     assert "cool" in msg and "501" in msg and "1000" in msg and "0.501" in msg
     assert c._optimizer is None
     assert c.completed_steps == 501
-    for op in (lambda: c.optimizer, c.zero_grad, c.step, c.current_lr, c.after_update, c.phase_state_dict):
+    for op in (lambda: c.optimizer, c.zero_grad, c.step, c.current_lr, c.step_once, c.plan_state_dict):
         with pytest.raises(RuntimeError, match="Optimizer is unavailable"):
             op()
 
@@ -308,7 +292,7 @@ def test_expr_unsampled_runtime_failure_detaches_optimizer(expr, anchor_lr):
 @pytest.mark.parametrize(("fail_zero", "fail_clear"), [(True, False), (False, True), (True, True)])
 def test_drop_optimizer_detach_first_preserves_primary_error(monkeypatch, fail_zero, fail_clear):
     model = SplitLinear(2, 1)
-    plan = compile_optim_phase_plan(
+    plan = compile_optim_plan(
         {
             "optimizer": "adamw",
             "optimizer_params": {"lr": 0.1},
@@ -316,9 +300,9 @@ def test_drop_optimizer_detach_first_preserves_primary_error(monkeypatch, fail_z
                 "cool": {"steps": 1000, "scheduler": "expr", "scheduler_params": {"expr": "1 / abs(0.501 - u)"}}
             },
         },
-        effective_budget=1000,
+        total_steps=1000,
     )
-    c = OptimPhaseController.from_fresh(plan, ParamGroupLayout.from_model(model))
+    c = OptimController.from_fresh(plan, ParamGroupLayout.from_model(model))
     old = c.optimizer
     c._completed_steps = 500
     if fail_zero:
@@ -331,7 +315,7 @@ def test_drop_optimizer_detach_first_preserves_primary_error(monkeypatch, fail_z
 
         old.state = BrokenState()
     with pytest.raises(ValueError, match="cool") as exc_info:
-        c.after_update()
+        c.step_once()
     notes = "\n".join(getattr(exc_info.value, "__notes__", []))
     assert c._optimizer is None
     assert c.completed_steps == 501
@@ -362,10 +346,10 @@ def test_drop_optimizer_without_primary_error_raises_first_cleanup_error(monkeyp
 def test_exhausted_budget_precondition_is_non_destructive():
     model, c = _controller()
     _update(model, c)
-    c.after_update()
+    c.step_once()
     assert c.completed_steps == 1
     with pytest.raises(RuntimeError, match="budget"):
-        c.after_update()
+        c.step_once()
     assert c._optimizer is not None
     assert c.completed_steps == 1
     assert c.current_lr() == 0.1

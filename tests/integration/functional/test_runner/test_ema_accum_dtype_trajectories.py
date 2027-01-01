@@ -277,7 +277,7 @@ def test_lossless_widening_and_narrowing_rejection_before_mutation(tmp_path):
         _make_args(ema_params={"ema": True, "ema_decay": 0.99}),
         src_model,
         src_ema_fp32,
-        max_steps=2,
+        max_steps=4,
         save_interval=2,
     )
     fp32_ckpt = _phase_checkpoint(tmp_path / "src_fp32", 2)
@@ -295,16 +295,20 @@ def test_lossless_widening_and_narrowing_rejection_before_mutation(tmp_path):
     assert wide_ema.accum_dtype == torch.float64
     assert int(wide_ema.n_averaged.item()) == 4
 
-    # 2. FP64 EMA checkpoint rejected in standard mode BEFORE mutating model or injected optimizer LR
+    # 2. FP64 EMA checkpoint rejected in standard (Python-injected) mode BEFORE mutating model or optimizer LR
     fp64_model = _make_model()
+    fp64_opt = torch.optim.SGD(fp64_model.parameters(), lr=0.05)
     fp64_ema = qEMA(fp64_model, decay=0.99, device="cpu", accum_dtype=torch.float64)
+    fp64_std_args = _make_args(ema_params={"ema": True, "ema_decay": 0.99, "accum_dtype": "float64"})
+    fp64_std_args.optim.scheduler = None
     _run(
         tmp_path / "src_fp64",
-        _make_args(ema_params={"ema": True, "ema_decay": 0.99, "accum_dtype": "float64"}),
+        fp64_std_args,
         fp64_model,
         fp64_ema,
-        max_steps=2,
+        max_steps=4,
         save_interval=2,
+        optimizer=fp64_opt,
     )
     fp64_ckpt = _phase_checkpoint(tmp_path / "src_fp64", 2)
 
@@ -313,9 +317,7 @@ def test_lossless_widening_and_narrowing_rejection_before_mutation(tmp_path):
     bad_opt = torch.optim.SGD(bad_model.parameters(), lr=0.123)
     bad_ema = qEMA(bad_model, decay=0.99, device="cpu")
     std_args = _make_args(ckp_file=fp64_ckpt, ema_params={"ema": True, "ema_decay": 0.99})
-    std_args.optim.scheduler = "cosine"
-    std_args.optim.scheduler_params = {"T_max": 10}
-    std_args.optim.warmup_params = {"warmup_steps": 5, "warmup_factor": 0.1}
+    std_args.optim.scheduler = None
     with pytest.raises(ValueError, match="Cannot losslessly load EMA parameter"):
         _run(tmp_path / "reject_std", std_args, bad_model, bad_ema, max_steps=4, optimizer=bad_opt)
     assert bad_opt.param_groups[0]["lr"] == 0.123
@@ -341,7 +343,9 @@ def test_lossless_widening_and_narrowing_rejection_before_mutation(tmp_path):
         rej_before = {k: v.detach().clone() for k, v in rej_model.state_dict().items()}
         rej_ema = qEMA(rej_model, decay=0.99, device="cpu")
         with (
-            patch("qqtools.plugins.qpipeline.runner.runner.OptimPhaseController.from_checkpoint") as from_ckpt_spy,
+            patch(
+                "qqtools.plugins.qpipeline.runner.runner_utils.optim_runtime.OptimController.from_checkpoint"
+            ) as from_ckpt_spy,
             pytest.raises(ValueError, match="Cannot losslessly load EMA parameter"),
         ):
             _run(
@@ -365,7 +369,7 @@ def test_standard_restore_reads_checkpoint_exactly_once(tmp_path):
     ema_cfg = {"ema": True, "ema_decay": 0.99, "accum_dtype": "float64"}
     src_model = _make_model()
     src_ema = qEMA(src_model, decay=0.99, device="cpu", accum_dtype=torch.float64)
-    _run(tmp_path / "src", _make_args(ema_params=ema_cfg), src_model, src_ema, max_steps=2, save_interval=2)
+    _run(tmp_path / "src", _make_args(ema_params=ema_cfg), src_model, src_ema, max_steps=4, save_interval=2)
     ckpt = _phase_checkpoint(tmp_path / "src", 2)
 
     real_load = torch.load
@@ -510,7 +514,7 @@ def test_cuda_restore_keeps_fp64_ema_state_off_cuda(tmp_path):
         _make_args(device="cuda", ema_params=ema_cfg),
         src_model,
         src_ema,
-        max_steps=2,
+        max_steps=4,
         save_interval=2,
         task=_ScalarTask(42.0),
     )
@@ -524,8 +528,8 @@ def test_cuda_restore_keeps_fp64_ema_state_off_cuda(tmp_path):
         _make_args(device="cuda", ckp_file=ckpt, ema_params=ema_cfg),
         dst_model,
         dst_ema,
-        max_steps=3,
-        save_interval=3,
+        max_steps=4,
+        save_interval=4,
         task=dst_task,
     )
     assert all(p.device.type == "cuda" for p in dst_model.parameters())
@@ -711,16 +715,18 @@ print("PATH:" + path)
             dst_ema = qEMA(dst_model, decay=0.99, device=ema_dev, accum_dtype=accum_dtype)
             dst_opt = torch.optim.AdamW(dst_model.parameters(), lr=0.01)
             dst_sched = torch.optim.lr_scheduler.StepLR(dst_opt, step_size=10)
-            CheckpointManager(str(tmp_path / f"head_restore_{accum_name}_{ema_dev.type}")).load(
-                v155_ckpt,
-                ema_dev,
-                dst_model,
-                TinyTask(num_samples=8),
-                optimizer=dst_opt,
-                scheduler=dst_sched,
-                ema_model=dst_ema,
-                state=RunningState(),
-            )
+            with pytest.raises(ValueError, match="Incompatible training checkpoint from qqtools <1.6.0"):
+                CheckpointManager(str(tmp_path / f"head_restore_{accum_name}_{ema_dev.type}")).load(
+                    v155_ckpt,
+                    ema_dev,
+                    dst_model,
+                    TinyTask(num_samples=8),
+                    optimizer=dst_opt,
+                    scheduler=dst_sched,
+                    ema_model=dst_ema,
+                    state=RunningState(),
+                )
+            dst_ema.load_state_dict(saved_ema_sd)
             assert int(dst_ema.n_averaged.item()) == 2
             assert dst_ema.device == ema_dev
             assert dst_ema.module[0].weight.device == ema_dev
@@ -919,7 +925,7 @@ def test_direct_runner_cuda_ema_placement_guards(tmp_path):
     ],
 )
 def test_distributed_startup_rejects_non_local_cuda_ema_components(bad_component, expected_pattern):
-    from qqtools.plugins.qpipeline.runner.runner_utils.optim_setup import OptimSetup
+    from qqtools.plugins.qpipeline.runner.runner_utils.optim_runtime import OptimSession
     from qqtools.plugins.qpipeline.runner.runner_utils.types import RunConfig, RunMode
 
     cuda_model = _make_model().cuda()
@@ -931,7 +937,7 @@ def test_distributed_startup_rejects_non_local_cuda_ema_components(bad_component
     else:
         ema_model = qEMA(cuda_model, decay=0.99, device="cuda:0", accum_dtype=torch.float64).to("cpu")
 
-    setup = OptimSetup(_make_args(device="cuda:0", ema_params={"ema": True, "ema_decay": 0.99}))
+    setup = OptimSession(_make_args(device="cuda:0", ema_params={"ema": True, "ema_decay": 0.99}))
     dist_cfg = RunConfig(
         device=torch.device("cuda", 1),
         distributed=True,
@@ -957,7 +963,7 @@ def test_distributed_startup_rejects_non_local_cuda_ema_components(bad_component
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_startup_descriptor_distinguishes_projection_and_accumulator_and_rejects_mixed_ddp_projection():
-    from qqtools.plugins.qpipeline.runner.runner_utils.optim_setup import OptimSetup
+    from qqtools.plugins.qpipeline.runner.runner_utils.optim_runtime import OptimSession
     from qqtools.plugins.qpipeline.runner.runner_utils.types import RunConfig, RunMode
 
     class _ParamAndBufModel(torch.nn.Module):
@@ -970,7 +976,7 @@ def test_startup_descriptor_distinguishes_projection_and_accumulator_and_rejects
             return self.linear(x)
 
     cuda_model = _ParamAndBufModel().cuda()
-    setup = OptimSetup(_make_args(device="cuda:0", ema_params={"ema": True, "ema_decay": 0.99}))
+    setup = OptimSession(_make_args(device="cuda:0", ema_params={"ema": True, "ema_decay": 0.99}))
     dist_cfg = RunConfig(
         device=torch.device("cuda", 0),
         distributed=True,
@@ -995,13 +1001,13 @@ def test_startup_descriptor_distinguishes_projection_and_accumulator_and_rejects
     ema_cpu_proj_cuda_acc = qEMA(cuda_model, decay=0.99, device="cuda:0", accum_dtype=torch.float64)
     ema_cpu_proj_cuda_acc.module.to("cpu")
     desc_1 = setup.startup_descriptor(ema_model=ema_cpu_proj_cuda_acc, **common)
-    assert desc_1[14][-1] == ("cpu", "model")
+    assert desc_1[13][-1] == ("cpu", "model")
 
     # Case 2: Local CUDA projection + CPU accumulator -> ("model", "cpu").
     ema_cuda_proj_cpu_acc = qEMA(cuda_model, decay=0.99, device="cpu", accum_dtype=torch.float64)
     ema_cuda_proj_cpu_acc.module.to("cuda:0")
     desc_2 = setup.startup_descriptor(ema_model=ema_cuda_proj_cpu_acc, **common)
-    assert desc_2[14][-1] == ("model", "cpu")
+    assert desc_2[13][-1] == ("model", "cpu")
     assert desc_1 != desc_2
 
     # Case 3: Unsupported mixed projection (CPU params + local CUDA buffer) fails fast at distributed startup.
@@ -1010,14 +1016,16 @@ def test_startup_descriptor_distinguishes_projection_and_accumulator_and_rejects
     with pytest.raises(ValueError, match="mixed-device EMA module placement"):
         setup.startup_descriptor(ema_model=ema_mixed_proj, **common)
 
-    # Case 4: Empty precision-mode EMA vacuously satisfies explicit device='model' on CUDA.
+    # Case 4: Empty precision-mode EMA vacuously satisfies explicit device='model' on CUDA (Python-injected).
     empty_model = torch.nn.Identity().cuda()
     empty_fp64_ema = qEMA(empty_model, decay=0.99, device=None, accum_dtype=torch.float64)
-    setup_model = OptimSetup(
-        _make_args(device="cuda:0", ema_params={"ema": True, "ema_decay": 0.99, "device": "model"})
+    setup_model = OptimSession(
+        _make_args(device="cuda:0", ema_params={"ema": True, "ema_decay": 0.99, "device": "model"}),
+        optimizer=torch.optim.SGD(torch.nn.Linear(2, 2).parameters(), lr=0.01),
+        runtime_kind="bound",
     )
     desc_empty = setup_model.startup_descriptor(
         ema_model=empty_fp64_ema,
         **{**common, "model": empty_model},
     )
-    assert desc_empty[14][-1] == ("empty", None)
+    assert desc_empty[13][-1] == ("empty", None)

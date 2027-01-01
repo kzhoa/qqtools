@@ -1,1241 +1,788 @@
+"""Metric-driven plateau policy and declarative plan scheduler facade."""
+
+import hashlib
+import json
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Literal, Optional, Self
 
-import torch
+from torch import nn
 from torch.optim import Optimizer
-from torch.optim.lr_scheduler import LambdaLR, LinearLR, LRScheduler, ReduceLROnPlateau
 
-import qqtools as qt
-from qqtools.torch.nn import DoNothing
-
-from ._curve_expr import (
-    EXPR_CANONICAL_MAX,
-    check_non_negative_finite,
-    compile_cached_expr,
-    eval_expr_factor,
-    parse_and_canonicalize_expr,
+from .no_decay import unwrap_logical_model
+from .optim_plan import (
+    _DEFAULTS,
+    _OPTIMIZERS,
+    OptimController,
+    OptimPlan,
+    ParamGroupLayout,
+    _compile_optim_plan,
+    _resolve_warmup_params,
+    is_declarative_scheduler_config,
+    resolve_effective_budget,
 )
-
-__all__ = [
-    "prepare_scheduler",
-    "WarmupConfig",
-    "SchedulerConfig",
-    "resolve_scheduler_step_on",
-    "is_disabled_scheduler_name",
-]
-
-
-def is_disabled_scheduler_name(scheduler_name: object) -> bool:
-    """Return True only for the specified disabled scheduler values (None or '')."""
-    return scheduler_name is None or scheduler_name == ""
-
-
-def _normalize_warmup_count(value: object, name: str) -> int:
-    if isinstance(value, bool):
-        raise ValueError(f"{name} must be an integer, got {value!r}")
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
-        return int(value)
-    raise ValueError(f"{name} must be an integer, got {value!r}")
-
-
-def _validate_nested_scheduler_state(state: object, path: str, scheduler: object = None) -> None:
-    if isinstance(scheduler, qSafeExprLR):
-        scheduler._validate_state_dict(state)
-        return
-    if not isinstance(state, dict):
-        raise ValueError(f"{path} must be a dict")
-    if "optimizer" in state:
-        raise ValueError(f"{path} must not contain 'optimizer'")
-    if isinstance(scheduler, LambdaLR):
-        lr_lambdas = state.get("lr_lambdas")
-        if not isinstance(lr_lambdas, list) or len(lr_lambdas) != len(scheduler.optimizer.param_groups):
-            raise ValueError(f"{path}.lr_lambdas must be a list of length {len(scheduler.optimizer.param_groups)}")
-        for idx, item in enumerate(lr_lambdas):
-            if item is None:
-                continue
-            if not isinstance(item, dict):
-                raise ValueError(f"{path}.lr_lambdas[{idx}] must be None or a dict, got {type(item).__name__}")
-            if not hasattr(scheduler.lr_lambdas[idx], "__dict__"):
-                raise ValueError(f"{path}.lr_lambdas[{idx}] cannot update callable without __dict__")
-    live_children = getattr(scheduler, "_schedulers", None) if scheduler is not None else None
-    if isinstance(live_children, (list, tuple)):
-        if "_schedulers" not in state:
-            raise ValueError(f"{path} is missing required '_schedulers' key")
-        children = state["_schedulers"]
-        if not isinstance(children, (list, tuple)) or len(children) != len(live_children):
-            raise ValueError(
-                f"{path}._schedulers must be a list of length {len(live_children)}, "
-                f"got {type(children).__name__ if not isinstance(children, (list, tuple)) else len(children)}"
-            )
-        for idx, (child_state, live_child) in enumerate(zip(children, live_children)):
-            _validate_nested_scheduler_state(child_state, f"{path}._schedulers[{idx}]", live_child)
-        return
-    children = state.get("_schedulers")
-    if children is not None:
-        if not isinstance(children, (list, tuple)):
-            raise ValueError(f"{path}._schedulers must be a list")
-        for idx, child in enumerate(children):
-            _validate_nested_scheduler_state(child, f"{path}._schedulers[{idx}]")
-
 
 SCHEDULER_STEP_ON_OPTIMIZER_STEP = "optimizer_step"
 SCHEDULER_STEP_ON_VALID_END = "valid_end"
+_VALID_STEP_ON = (SCHEDULER_STEP_ON_OPTIMIZER_STEP, SCHEDULER_STEP_ON_VALID_END)
 
-_LINEAR_LR_STATE_KEYS = frozenset(
-    {
-        "start_factor",
-        "end_factor",
-        "total_iters",
-        "base_lrs",
-        "last_epoch",
-        "_step_count",
-        "_is_initial",
-        "_last_lr",
-        "_get_lr_called_within_step",
-        "verbose",
-    }
+_PLATEAU_PARAM_KEYS = frozenset(
+    {"target", "mode", "factor", "patience", "threshold", "threshold_mode", "cooldown", "min_lr", "eps", "step_on"}
 )
+_PLATEAU_STATE_KEYS = frozenset({"spec", "lr", "best", "bad_epochs", "cooldown_counter"})
+_PLAN_SCHEDULER_STATE_KEYS = frozenset({"completed_steps", "plan"})
+_OPTIMIZER_CLASS_NAMES = {cls: name for name, cls in _OPTIMIZERS.items()}
+
+__all__ = [
+    "PlanScheduler",
+    "PlateauPolicy",
+    "PlateauSpec",
+    "SCHEDULER_STEP_ON_OPTIMIZER_STEP",
+    "SCHEDULER_STEP_ON_VALID_END",
+    "is_disabled_scheduler_name",
+    "prepare_scheduler",
+    "resolve_scheduler_step_on",
+]
 
 
-def _validate_warmup_factor(factor: float, *, active: bool, name: str = "warmup_factor") -> float:
-    if isinstance(factor, bool) or not isinstance(factor, (int, float)) or not math.isfinite(factor):
-        bound = "(0, 1]" if active else "[0, 1]"
-        raise ValueError(f"{name} must be a finite number in {bound}, got {factor!r}")
-    factor_f = float(factor)
-    if active:
-        if not (0.0 < factor_f <= 1.0):
-            raise ValueError(f"{name} must be in (0, 1] when warmup is active, got {factor}")
-    elif not (0.0 <= factor_f <= 1.0):
-        raise ValueError(f"{name} must be in [0, 1], got {factor}")
-    return factor_f
+def _get_field(obj: Any, key: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    return obj.get(key, default) if isinstance(obj, Mapping) else getattr(obj, key, default)
 
 
-# ============================================================================
-# Configuration Classes
-# ============================================================================
+def _to_mapping(value: Any, path: str) -> dict[str, Any]:
+    if value is None:
+        return {}
+    if callable(getattr(value, "to_dict", None)):
+        value = value.to_dict()
+    if isinstance(value, Mapping):
+        return dict(value)
+    if hasattr(value, "__dict__"):
+        return {k: v for k, v in vars(value).items() if not k.startswith("_")}
+    raise ValueError(f"{path} must be a mapping, got {type(value).__name__}.")
 
 
-@dataclass
-class WarmupConfig:
-    """Configuration for linear warmup phase.
-
-    Attributes:
-        steps: Absolute number of warmup steps. If > 0, this overrides epochs-based calculation.
-               If <= 0, warmup_epochs will be used instead (if set).
-        epochs: Number of warmup epochs. Only used when steps <= 0.
-        initial_factor: Starting learning rate factor in [0, 1].
-                       Typically 0.1 means start from 0.1x of base lr.
-    """
-
-    steps: int = 0
-    epochs: int = 0
-    initial_factor: float = 0.1
-
-    def __post_init__(self) -> None:
-        """Validate configuration."""
-        self.steps = _normalize_warmup_count(self.steps, "warmup_steps")
-        self.epochs = _normalize_warmup_count(self.epochs, "warmup_epochs")
-        active = (self.steps > 0) or (self.epochs > 0)
-        _validate_warmup_factor(self.initial_factor, active=active, name="initial_factor")
-
-    @classmethod
-    def from_dict(cls, config_dict: Optional[Dict]) -> "WarmupConfig":
-        """Create WarmupConfig from dictionary.
-
-        Args:
-            config_dict: Dictionary with 'steps', 'epochs', and 'initial_factor' keys.
-                        If None, returns a default config with warmup disabled.
-
-        Returns:
-            WarmupConfig instance.
-        """
-        if config_dict is None:
-            return cls(steps=0, epochs=0)
-        return cls(**config_dict)
+def _require_non_negative_int(value: Any, path: str) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{path} must be a non-negative integer, got {value!r}.")
+    return value
 
 
-@dataclass
-class SchedulerConfig:
-    """Configuration for scheduler with optional warmup.
+def _require_finite_float(value: Any, path: str, *, minimum: float = 0.0, strict_min: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{path} must be a finite number, got {value!r}.")
+    out = float(value)
+    if not math.isfinite(out) or (out <= minimum if strict_min else out < minimum):
+        op = ">" if strict_min else ">="
+        raise ValueError(f"{path} must be finite and {op} {minimum}, got {value!r}.")
+    return out
 
-    Attributes:
-        name: Scheduler name. Supported values: 'cosine', 'step', 'multi_step', 'plateau', 'expr'.
 
-        params: Dictionary of scheduler-specific parameters. Structure depends on the scheduler:
-            - 'cosine' (CosineAnnealingLR):
-                T_max: Period of learning rate annealing.
-                eta_min: Minimum learning rate.
+def is_disabled_scheduler_name(scheduler_name: object) -> bool:
+    """Return True when a scheduler config explicitly disables LR scheduling."""
+    return scheduler_name is None or scheduler_name == ""
 
-            - 'step' (StepLR):
-                step_size: Period of learning rate decay.
-                gamma: Multiplicative factor of learning rate decay (default: 0.1).
 
-            - 'multi_step' (MultiStepLR):
-                milestones: List of epoch indices where learning rate will decrease.
-                gamma: Multiplicative factor of learning rate decay (default: 0.1).
-
-            - 'plateau' (ReduceLROnPlateau):
-                factor: Factor by which learning rate will be reduced (default: 0.1).
-                patience: Number of checks with no improvement after which lr will be reduced.
-                mode: One of {'min', 'max'}. Default: 'min'.
-                min_lr: A threshold value for learning rate (default: 0).
-
-            - 'expr' (qSafeExprLR):
-                expr: Safe normalized curve expression in u in [0, 1].
-                T_max: Positive integer number of steps mapping u from 0 to 1.
-
-        warmup: Optional WarmupConfig. If None, no warmup is applied.
-        step_on: Scheduler stepping trigger. `None` means resolve by scheduler type.
-    """
-
-    name: str
-    params: Optional[Dict] = None
-    warmup: Optional[WarmupConfig] = None
-    step_on: Optional[str] = None
-
-    def __post_init__(self) -> None:
-        """Validate configuration."""
-        if not isinstance(self.name, str) or self.name.lower() not in SCHEDULER_GETTERS:
-            raise ValueError(f"Unsupported scheduler: {self.name!r}. Supported: {list(SCHEDULER_GETTERS.keys())}")
-        if self.params is None:
-            self.params = {}
-        if self.warmup is None:
-            self.warmup = WarmupConfig(steps=0)
-        elif isinstance(self.warmup, dict):
-            self.warmup = WarmupConfig.from_dict(self.warmup)
-
-    @classmethod
-    def from_dict(cls, config_dict: Dict) -> "SchedulerConfig":
-        """Create SchedulerConfig from dictionary.
-
-        Args:
-            config_dict: Dictionary with 'name', 'params', and optional 'warmup' keys.
-
-        Returns:
-            SchedulerConfig instance.
-
-        Raises:
-            ValueError: If scheduler name is invalid.
-        """
-        config_dict = config_dict.copy()
-        warmup_data = config_dict.pop("warmup", None)
-        warmup = WarmupConfig.from_dict(warmup_data) if warmup_data else WarmupConfig(steps=0)
-
-        name = config_dict.pop("name")
-        params = config_dict.pop("params", {})
-
-        step_on = config_dict.pop("step_on", None)
-
-        return cls(name=name, params=params, warmup=warmup, step_on=step_on)
+def _warmup_uses_epoch_units(raw_warmup: Any) -> bool:
+    """Return True when warmup_params relies on epoch-based duration (warmup_epochs or epoch-suffixed warmup_steps)."""
+    if raw_warmup is None:
+        return False
+    wp = _to_mapping(raw_warmup, "optim.warmup_params")
+    raw_steps = wp.get("warmup_steps")
+    if raw_steps is not None and not (type(raw_steps) is int and raw_steps == 0):
+        return isinstance(raw_steps, str) and "epoch" in raw_steps.lower()
+    raw_epochs = wp.get("warmup_epochs")
+    return raw_epochs is not None and raw_epochs != 0 and raw_epochs != 0.0
 
 
 def resolve_scheduler_step_on(scheduler_name: str, step_on: Optional[str]) -> str:
-    if not isinstance(scheduler_name, str):
-        raise ValueError(f"Unsupported scheduler: {scheduler_name!r}. Supported: {list(SCHEDULER_GETTERS.keys())}")
-    scheduler_name_lower = scheduler_name.lower()
-    if scheduler_name_lower == "plateau":
-        resolved_step_on = SCHEDULER_STEP_ON_VALID_END if step_on is None else step_on
-        if resolved_step_on != SCHEDULER_STEP_ON_VALID_END:
-            raise ValueError(
-                f"scheduler_params.step_on must be 'valid_end' for plateau scheduler, got {resolved_step_on!r}"
-            )
-        return resolved_step_on
-
-    resolved_step_on = SCHEDULER_STEP_ON_OPTIMIZER_STEP if step_on is None else step_on
-    if resolved_step_on not in (SCHEDULER_STEP_ON_OPTIMIZER_STEP, SCHEDULER_STEP_ON_VALID_END):
+    """Resolve and validate ``step_on`` for a scheduler name."""
+    normalized = scheduler_name.strip().lower() if isinstance(scheduler_name, str) else ""
+    if normalized == "plateau":
+        if step_on is None or step_on == SCHEDULER_STEP_ON_VALID_END:
+            return SCHEDULER_STEP_ON_VALID_END
         raise ValueError(
-            "scheduler_params.step_on must be one of "
-            f"{SCHEDULER_STEP_ON_OPTIMIZER_STEP!r}, {SCHEDULER_STEP_ON_VALID_END!r} "
-            f"for scheduler {scheduler_name!r}, got {resolved_step_on!r}"
+            f"scheduler='plateau' requires step_on={SCHEDULER_STEP_ON_VALID_END!r} (or omitted), got {step_on!r}."
         )
-    return resolved_step_on
+    if step_on is None or step_on == SCHEDULER_STEP_ON_OPTIMIZER_STEP:
+        return SCHEDULER_STEP_ON_OPTIMIZER_STEP
+    if step_on == SCHEDULER_STEP_ON_VALID_END:
+        raise ValueError(
+            f"Declarative scheduler {scheduler_name!r} steps strictly on {SCHEDULER_STEP_ON_OPTIMIZER_STEP!r}; "
+            "step_on='valid_end' is only supported for 'plateau' (use epoch suffixes like '10epoch' for epoch units)."
+        )
+    raise ValueError(f"Invalid step_on={step_on!r}. Expected one of {_VALID_STEP_ON}.")
 
 
-CANONICAL_SCHEDULER_NAMES: Dict[str, str] = {
-    "cosine": "CosineAnnealingLR",
-    "step": "StepLR",
-    "plateau": "ReduceLROnPlateau",
-    "multi_step": "MultiStepLR",
-    "expr": "qSafeExprLR",
-}
+@dataclass(frozen=True, slots=True)
+class PlateauSpec:
+    """Immutable specification for a metric-driven plateau LR policy."""
 
+    target: str = "val_metric"
+    mode: Literal["min", "max"] = "min"
+    factor: float = 0.1
+    patience: int = 10
+    threshold: float = 1e-4
+    threshold_mode: Literal["rel", "abs"] = "rel"
+    cooldown: int = 0
+    min_lr: float = 0.0
+    eps: float = 1e-8
+    base_lr: float = 1e-3
+    warmup_steps: int = 0
+    warmup_factor: float = 0.1
 
-class qSafeExprLR(LRScheduler):
-    """Learning rate scheduler driven by a safe normalized curve expression (u in [0, 1])."""
+    def __post_init__(self) -> None:
+        if not isinstance(self.target, str) or not self.target.strip():
+            raise ValueError(f"PlateauSpec.target must be a non-empty string, got {self.target!r}.")
+        if self.mode not in ("min", "max"):
+            raise ValueError(f"PlateauSpec.mode must be 'min' or 'max', got {self.mode!r}.")
+        factor = _require_finite_float(self.factor, "PlateauSpec.factor", minimum=0.0, strict_min=True)
+        if factor >= 1.0:
+            raise ValueError(f"PlateauSpec.factor must be in (0, 1), got {factor!r}.")
+        object.__setattr__(self, "factor", factor)
+        _require_non_negative_int(self.patience, "PlateauSpec.patience")
+        object.__setattr__(self, "threshold", _require_finite_float(self.threshold, "PlateauSpec.threshold"))
+        if self.threshold_mode not in ("rel", "abs"):
+            raise ValueError(f"PlateauSpec.threshold_mode must be 'rel' or 'abs', got {self.threshold_mode!r}.")
+        _require_non_negative_int(self.cooldown, "PlateauSpec.cooldown")
+        object.__setattr__(self, "min_lr", _require_finite_float(self.min_lr, "PlateauSpec.min_lr"))
+        object.__setattr__(self, "eps", _require_finite_float(self.eps, "PlateauSpec.eps"))
+        object.__setattr__(
+            self, "base_lr", _require_finite_float(self.base_lr, "PlateauSpec.base_lr", minimum=0.0, strict_min=True)
+        )
+        _require_non_negative_int(self.warmup_steps, "PlateauSpec.warmup_steps")
+        wf = _require_finite_float(
+            self.warmup_factor, "PlateauSpec.warmup_factor", minimum=0.0, strict_min=self.warmup_steps > 0
+        )
+        if wf > 1.0:
+            raise ValueError(f"PlateauSpec.warmup_factor must be <= 1.0, got {wf!r}.")
+        object.__setattr__(self, "warmup_factor", wf)
 
-    _ALLOWED_STATE_KEYS = frozenset(
-        {
-            "curve_expr",
-            "T_max",
-            "base_lrs",
-            "last_epoch",
-            "_step_count",
-            "_is_initial",
-            "_last_lr",
-            "_get_lr_called_within_step",
-            "verbose",
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "target": self.target,
+            "mode": self.mode,
+            "factor": self.factor,
+            "patience": self.patience,
+            "threshold": self.threshold,
+            "threshold_mode": self.threshold_mode,
+            "cooldown": self.cooldown,
+            "min_lr": self.min_lr,
+            "eps": self.eps,
+            "base_lr": self.base_lr,
+            "warmup_steps": self.warmup_steps,
+            "warmup_factor": self.warmup_factor,
         }
-    )
 
-    def _validate_base_lrs(self, base_lrs, f_max: float, path: str) -> List[float]:
-        if not isinstance(base_lrs, (list, tuple)) or len(base_lrs) != len(self.optimizer.param_groups):
-            raise ValueError(f"{path} length must match optimizer param_groups")
-        validated: List[float] = []
-        for lr in base_lrs:
-            base_lr = check_non_negative_finite(lr, path)
-            check_non_negative_finite(base_lr * f_max, path)
-            validated.append(base_lr)
-        return validated
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        if not isinstance(data, Mapping):
+            raise ValueError("PlateauSpec payload must be a mapping.")
+        expected = frozenset(cls.__dataclass_fields__)
+        if set(data) != expected:
+            missing = sorted(expected - set(data))
+            extra = sorted(set(data) - expected)
+            raise ValueError(f"Invalid PlateauSpec keys: missing={missing}, extra={extra}.")
+        return cls(**dict(data))
 
-    def __init__(self, optimizer: Optimizer, expr: str, T_max: int, last_epoch: int = -1) -> None:
-        if type(T_max) is not int or T_max <= 0:
-            raise ValueError("optim.scheduler_params.T_max must be a positive integer")
-        canonical, _ = parse_and_canonicalize_expr(expr, "optim.scheduler_params.expr")
-        _, _, _, f_max = compile_cached_expr(canonical)
-        self.optimizer = optimizer
-        self._validate_base_lrs(
-            [group.get("initial_lr", group["lr"]) for group in optimizer.param_groups],
-            f_max,
-            "optim.scheduler_params.expr",
+    @property
+    def spec_digest(self) -> str:
+        payload = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode()).hexdigest()
+
+    @classmethod
+    def from_optim_config(
+        cls,
+        optim_config: Any,
+        *,
+        steps_per_epoch: int | None = None,
+        default_target: str = "val_metric",
+        fallback_base_lr: float | None = None,
+        total_steps: int | None = None,
+    ) -> Self:
+        cfg = _to_mapping(optim_config, "optim")
+        raw_params = _to_mapping(cfg.get("scheduler_params"), "optim.scheduler_params")
+        unsupported = sorted(set(raw_params) - _PLATEAU_PARAM_KEYS)
+        if unsupported:
+            raise ValueError(f"Unsupported optim.scheduler_params key(s) for plateau: {unsupported}.")
+        resolve_scheduler_step_on("plateau", raw_params.get("step_on"))
+
+        opt_params = _to_mapping(cfg.get("optimizer_params"), "optim.optimizer_params")
+        raw_lr = opt_params.get("lr") if opt_params.get("lr") is not None else fallback_base_lr
+        if raw_lr is None:
+            raise ValueError("optim.optimizer_params.lr is required for plateau scheduler.")
+        base_lr = _require_finite_float(raw_lr, "optim.optimizer_params.lr", minimum=0.0, strict_min=True)
+        warmup_steps, warmup_factor, _ = _resolve_warmup_params(
+            cfg.get("warmup_params"),
+            budget=total_steps,
+            steps_per_epoch=steps_per_epoch,
         )
-        self.curve_expr = canonical
-        self.T_max = T_max
-        super().__init__(optimizer, last_epoch)
-
-    def get_lr(self) -> List[float]:
-        step = max(self.last_epoch, 0)
-        u = 1.0 if step >= self.T_max else step / self.T_max
-        tree, _, _, _ = compile_cached_expr(self.curve_expr)
-        context = f"optim.scheduler expr={self.curve_expr!r} step={step} T_max={self.T_max} u={u!r}"
-        factor = eval_expr_factor(tree, u, context)
-        return [check_non_negative_finite(base_lr * factor, context) for base_lr in self.base_lrs]
-
-    def _validate_state_dict(self, state_dict: Dict) -> None:
-        if not isinstance(state_dict, dict):
-            raise ValueError("qSafeExprLR state_dict must be a dict")
-        unexpected = sorted(set(state_dict) - self._ALLOWED_STATE_KEYS)
-        if unexpected:
-            raise ValueError(f"qSafeExprLR state_dict contains unexpected keys: {unexpected}")
-        curve_expr = state_dict.get("curve_expr")
-        if not isinstance(curve_expr, str):
-            raise ValueError("scheduler_state.curve_expr must be a string")
-        if len(curve_expr) > EXPR_CANONICAL_MAX:
-            raise ValueError(f"scheduler_state.curve_expr exceeds maximum length of {EXPR_CANONICAL_MAX} characters")
-        tree, _, _, f_max = compile_cached_expr(curve_expr)
-        T_max = state_dict.get("T_max")
-        if type(T_max) is not int or T_max <= 0:
-            raise ValueError("scheduler_state.T_max must be a positive integer")
-        last_epoch = state_dict.get("last_epoch")
-        if type(last_epoch) is not int or last_epoch < -1:
-            raise ValueError("scheduler_state.last_epoch must be an integer >= -1")
-        validated_base_lrs = self._validate_base_lrs(state_dict.get("base_lrs"), f_max, "scheduler_state.base_lrs")
-        step = max(last_epoch, 0)
-        u = 1.0 if step >= T_max else step / T_max
-        context = f"scheduler_state expr={curve_expr!r} step={step} T_max={T_max} u={u!r}"
-        factor = eval_expr_factor(tree, u, context)
-        expected_lrs = [check_non_negative_finite(base_lr * factor, context) for base_lr in validated_base_lrs]
-        if "_step_count" in state_dict:
-            step_count = state_dict["_step_count"]
-            if type(step_count) is not int or step_count < 0:
-                raise ValueError("scheduler_state._step_count must be a non-negative integer")
-        if "_last_lr" not in state_dict:
-            raise ValueError("scheduler_state._last_lr is required")
-        last_lr = state_dict["_last_lr"]
-        if not isinstance(last_lr, list) or len(last_lr) != len(self.optimizer.param_groups):
-            raise ValueError("scheduler_state._last_lr must be a list matching optimizer param_groups")
-        checked_last_lr = [check_non_negative_finite(lr, "scheduler_state._last_lr") for lr in last_lr]
-        if not all(
-            math.isclose(lr, exp, rel_tol=1e-12, abs_tol=1e-15) for lr, exp in zip(checked_last_lr, expected_lrs)
-        ):
-            raise ValueError(f"scheduler_state._last_lr {checked_last_lr} does not match expected LRs {expected_lrs}")
-        if "_is_initial" in state_dict:
-            if not isinstance(state_dict["_is_initial"], bool):
-                raise ValueError("scheduler_state._is_initial must be a bool")
-        if "_get_lr_called_within_step" in state_dict:
-            if not isinstance(state_dict["_get_lr_called_within_step"], bool):
-                raise ValueError("scheduler_state._get_lr_called_within_step must be a bool")
-        if "verbose" in state_dict:
-            if not isinstance(state_dict["verbose"], (bool, str)):
-                raise ValueError("scheduler_state.verbose must be a bool or str")
-
-    def _apply_validated_state_dict(self, state_dict: Dict) -> None:
-        super().load_state_dict(state_dict)
-
-    def load_state_dict(self, state_dict: Dict) -> None:
-        self._validate_state_dict(state_dict)
-        self._apply_validated_state_dict(state_dict)
-
-
-# ============================================================================
-# Scheduler Getter Functions
-# ============================================================================
-
-
-def get_cosine_annealing_lr(scheduler_params: dict, optimizer: Optimizer) -> LRScheduler:
-    """
-    Create a CosineAnnealingLR scheduler with specified parameters.
-
-    Args:
-        scheduler_params: Configuration dict containing 'T_max' and optional 'eta_min' (default: 0.0).
-        optimizer: The optimizer instance to be scheduled.
-
-    Returns:
-        A configured CosineAnnealingLR scheduler instance.
-    """
-    T_max = scheduler_params["T_max"]
-    eta_min = scheduler_params.get("eta_min", 0.0)
-
-    return torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=T_max, eta_min=eta_min)
-
-
-def get_step_lr(scheduler_params: dict, optimizer: Optimizer) -> LRScheduler:
-    """
-    Create a StepLR scheduler with specified parameters.
-
-    Args:
-        scheduler_params: Configuration dict with keys:
-            - step_size: Period of learning rate decay.
-            - gamma: Multiplicative factor of learning rate decay (default: 0.1).
-        optimizer: The optimizer instance to be scheduled.
-
-    Returns:
-        A configured StepLR scheduler instance.
-    """
-    step_size = scheduler_params["step_size"]
-    gamma = scheduler_params.get("gamma", 0.1)
-
-    return torch.optim.lr_scheduler.StepLR(optimizer, step_size=step_size, gamma=gamma)
-
-
-def get_multi_step_lr(scheduler_params: dict, optimizer: Optimizer) -> LRScheduler:
-    """
-    Create a MultiStepLR scheduler with specified parameters.
-
-    Args:
-        scheduler_params: Configuration dict with keys:
-            - milestones: List of epoch indices where learning rate will decrease.
-            - gamma: Multiplicative factor of learning rate decay (default: 0.1).
-        optimizer: The optimizer instance to be scheduled.
-
-    Returns:
-        A configured MultiStepLR scheduler instance.
-    """
-    milestones = scheduler_params["milestones"]
-    gamma = scheduler_params.get("gamma", 0.1)
-
-    return torch.optim.lr_scheduler.MultiStepLR(optimizer, milestones=milestones, gamma=gamma)
-
-
-def get_reduce_lr_on_plateau(scheduler_params: dict, optimizer: Optimizer) -> ReduceLROnPlateau:
-    """
-    Create a ReduceLROnPlateau scheduler with specified parameters.
-
-    Args:
-        scheduler_params: Configuration dict with common keys:
-            - factor: Factor by which learning rate will be reduced (default: 0.1).
-            - patience: Number of checks with no improvement after which lr will be reduced (default: 10).
-            - mode: One of {'min', 'max'}. Default: 'min'.
-            - threshold: Threshold for measuring the new optimum (default: 1e-4).
-            - min_lr: A lower bound on the learning rate (default: 0).
-        optimizer: The optimizer instance to be scheduled.
-
-    Returns:
-        A configured ReduceLROnPlateau scheduler instance.
-    """
-    factor = scheduler_params.get("factor", 0.1)
-    patience = scheduler_params.get("patience", 10)
-    mode = scheduler_params.get("mode", "min")
-    threshold = scheduler_params.get("threshold", 1e-4)
-    min_lr = scheduler_params.get("min_lr", 0)
-
-    return torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, factor=factor, patience=patience, mode=mode, threshold=threshold, min_lr=min_lr
-    )
-
-
-def get_expr_lr(scheduler_params: dict, optimizer: Optimizer) -> qSafeExprLR:
-    """Create a qSafeExprLR scheduler for normalized curve expressions."""
-    allowed = {"expr", "T_max"}
-    for key in scheduler_params:
-        if key not in allowed:
-            raise ValueError(f"optim.scheduler_params.{key} is unsupported")
-    for key in allowed:
-        if key not in scheduler_params:
-            raise ValueError(f"optim.scheduler_params.{key} is required")
-    return qSafeExprLR(optimizer, expr=scheduler_params["expr"], T_max=scheduler_params["T_max"])
-
-
-# Scheduler getter registry mapping scheduler names to their corresponding get functions
-SCHEDULER_GETTERS: Dict[str, callable] = {
-    "cosine": get_cosine_annealing_lr,
-    "step": get_step_lr,
-    "multi_step": get_multi_step_lr,
-    "plateau": get_reduce_lr_on_plateau,
-    "expr": get_expr_lr,
-}
-
-
-def prepare_scheduler(args: qt.qDict, optimizer: Optimizer, batches_per_epoch: int = 0) -> LRScheduler:
-    """
-    Prepare a learning rate scheduler with optional warmup support.
-
-    This is the main entry point for scheduler creation. It supports:
-    - CosineAnnealingLR (special handling)
-    - All PyTorch built-in schedulers (StepLR, MultiStepLR, etc.)
-    - Linear warmup phase with both absolute steps and epoch-based configuration
-    - Null scheduler (no scheduling) if not configured
-
-    Warmup logic:
-        - If warmup_steps > 0: Use it directly (ignores warmup_epochs)
-        - If warmup_steps <= 0 and warmup_epochs > 0: Convert warmup_epochs to steps
-          (requires batches_per_epoch parameter)
-        - If both warmup_steps and warmup_epochs <= 0: Warmup is disabled
-
-    Configuration structure:
-        args.optim.scheduler: Scheduler name (e.g., 'cosine', 'step')
-        args.optim.scheduler_params: Parameters for the scheduler
-        args.optim.warmup_params: Optional warmup configuration
-            - warmup_steps: Absolute number of warmup steps (overrides warmup_epochs)
-            - warmup_epochs: Number of warmup epochs (used if warmup_steps <= 0)
-            - warmup_factor: Starting learning rate factor (0.0-1.0)
-
-    Args:
-        args: Configuration dict (qt.qDict) containing optimizer and scheduler settings.
-        optimizer: The optimizer instance to be scheduled.
-        batches_per_epoch: Number of batches per epoch. Required if using warmup_epochs.
-                          Default: 0 (disabled epoch-based warmup).
-
-    Returns:
-        A qWarmupScheduler instance wrapping the main scheduler.
-
-    Raises:
-        ValueError: If scheduler configuration or parameters are invalid, or if
-                   warmup_epochs is set but batches_per_epoch is 0.
-
-    Example:
-        Configuration via YAML:
-        optim:
-          scheduler: cosine
-          scheduler_params:
-            T_max: 100
-            eta_min: 0.0
-          warmup_params:
-            warmup_steps: 1000
-            warmup_factor: 0.1
-
-        or using epochs:
-        optim:
-          scheduler: cosine
-          scheduler_params:
-            T_max: 100
-            eta_min: 0.0
-          warmup_params:
-            warmup_epochs: 5
-            warmup_factor: 0.1
-    """
-    optim_args = args.optim.copy()
-    scheduler_name = optim_args.scheduler
-    scheduler_params: qt.qDict = optim_args.scheduler_params
-    warmup_params: qt.qDict = optim_args.warmup_params
-
-    # Handle disabled scheduler
-    if is_disabled_scheduler_name(scheduler_name):
-        return qWarmupScheduler(optimizer, warmup_steps=0, warmup_factor=1.0, main_scheduler=None)
-    if not isinstance(scheduler_name, str):
-        raise ValueError(f"Unsupported scheduler: {scheduler_name!r}. Supported: {list(SCHEDULER_GETTERS.keys())}")
-
-    # Build warmup config from yaml parameters
-    if warmup_params is not None:
-        warmup_params = warmup_params.to_dict()
-        raw_warmup_steps = warmup_params.get("warmup_steps", 0)
-        raw_warmup_epochs = warmup_params.get("warmup_epochs", 0)
-        raw_warmup_factor = warmup_params.get("warmup_factor", 0.1)
-        warmup_steps = _normalize_warmup_count(0 if raw_warmup_steps is None else raw_warmup_steps, "warmup_steps")
-        warmup_epochs = _normalize_warmup_count(0 if raw_warmup_epochs is None else raw_warmup_epochs, "warmup_epochs")
-        warmup_factor = 0.1 if raw_warmup_factor is None else raw_warmup_factor
-
-        # Convert warmup_epochs to steps if warmup_steps is not set
-        if warmup_steps <= 0 and warmup_epochs > 0:
-            if batches_per_epoch <= 0:
-                raise ValueError(
-                    f"warmup_epochs is set to {warmup_epochs} but batches_per_epoch is {batches_per_epoch}. "
-                    f"batches_per_epoch must be > 0 when using warmup_epochs."
-                )
-            warmup_steps = warmup_epochs * batches_per_epoch
-
-        warmup_config = WarmupConfig(
-            steps=warmup_steps,
-            epochs=warmup_epochs,
-            initial_factor=warmup_factor,
+        target = raw_params.get("target")
+        return cls(
+            target=default_target if target is None else target,
+            mode=raw_params.get("mode", "min"),
+            factor=raw_params.get("factor", 0.1),
+            patience=raw_params.get("patience", 10),
+            threshold=raw_params.get("threshold", 1e-4),
+            threshold_mode=raw_params.get("threshold_mode", "rel"),
+            cooldown=raw_params.get("cooldown", 0),
+            min_lr=raw_params.get("min_lr", 0.0),
+            eps=raw_params.get("eps", 1e-8),
+            base_lr=base_lr,
+            warmup_steps=warmup_steps,
+            warmup_factor=warmup_factor,
         )
-    else:
-        warmup_config = WarmupConfig(steps=0, epochs=0)
-
-    # Build and validate scheduler config before mutating optimizer
-    resolved_scheduler_params = dict(scheduler_params) if scheduler_params else {}
-    step_on = resolved_scheduler_params.pop("step_on", None)
-    scheduler_config = SchedulerConfig(
-        name=scheduler_name,
-        params=resolved_scheduler_params,
-        warmup=warmup_config,
-        step_on=step_on,
-    )
-
-    scheduler_name_lower = scheduler_name.lower()
-    resolved_step_on = resolve_scheduler_step_on(scheduler_name_lower, scheduler_config.step_on)
-
-    getter = SCHEDULER_GETTERS[scheduler_name_lower]
-    main_scheduler = getter(scheduler_config.params, optimizer)
-
-    # Wrap with warmup scheduler
-    return qWarmupScheduler(
-        optimizer,
-        scheduler_config.warmup.steps,
-        scheduler_config.warmup.initial_factor,
-        main_scheduler,
-        step_on=resolved_step_on,
-    )
 
 
-def _check_finite_non_negative_lrs(
-    values: Any,
-    *,
-    num_groups: int,
-    label: str,
-    require_equal_to: Sequence[float] | None = None,
-    require_uniform: bool = False,
-) -> list[float]:
-    if not isinstance(values, list) or len(values) != num_groups:
-        raise ValueError(f"Checkpoint {label} must be a list of length {num_groups}.")
-    parsed: list[float] = []
-    for idx, val in enumerate(values):
-        if (
-            isinstance(val, bool)
-            or not isinstance(val, (int, float))
-            or not math.isfinite(float(val))
-            or float(val) < 0
-        ):
-            raise ValueError(f"Checkpoint {label}[{idx}] must be a finite non-negative number, got {val!r}.")
-        parsed.append(float(val))
-    if require_equal_to is not None:
-        for idx, (saved, expected) in enumerate(zip(parsed, require_equal_to, strict=True)):
-            if not math.isclose(saved, expected, rel_tol=1e-12, abs_tol=1e-15):
-                raise ValueError(f"Checkpoint {label}[{idx}] mismatch: saved={saved!r}, expected={expected!r}.")
-    if require_uniform and parsed:
-        first = parsed[0]
-        for idx, val in enumerate(parsed[1:], start=1):
-            if not math.isclose(val, first, rel_tol=1e-12, abs_tol=1e-15):
-                raise ValueError(f"Checkpoint {label}[{idx}] ({val!r}) disagrees with master lr ({first!r}).")
-    return parsed
+class PlateauPolicy:
+    """Metric-driven learning rate policy matching ReduceLROnPlateau semantics."""
 
-
-def _validate_strict_scheduler_children(
-    sched: Any,
-    state: Mapping[str, Any],
-    *,
-    num_groups: int,
-    expected_initial_lrs: Sequence[float],
-    path: str,
-) -> None:
-    """Validate base_lrs and integer step metadata across composite or leaf scheduler states."""
-    children = getattr(sched, "_schedulers", None)
-    if isinstance(children, (list, tuple)):
-        if hasattr(sched, "_milestones") and state.get("_milestones") != list(sched._milestones):
-            raise ValueError(f"{path}._milestones mismatch.")
-        child_states = state.get("_schedulers")
-        if not isinstance(child_states, (list, tuple)) or len(child_states) != len(children):
-            raise ValueError(f"{path}._schedulers length mismatch.")
-        for idx, (child_sched, child_state) in enumerate(zip(children, child_states, strict=True)):
-            if not isinstance(child_state, Mapping):
-                raise ValueError(f"{path}._schedulers[{idx}] must be a mapping.")
-            _validate_strict_scheduler_children(
-                child_sched,
-                child_state,
-                num_groups=num_groups,
-                expected_initial_lrs=expected_initial_lrs,
-                path=f"{path}._schedulers[{idx}]",
-            )
-        return
-
-    if isinstance(sched, ReduceLROnPlateau):
-        return
-
-    if "last_epoch" in state:
-        last_epoch = state["last_epoch"]
-        if type(last_epoch) is not int or last_epoch < -1:
-            raise ValueError(f"{path}.last_epoch must be an integer >= -1, got {last_epoch!r}.")
-    if "_step_count" in state:
-        step_count = state["_step_count"]
-        if type(step_count) is not int or step_count < 1:
-            raise ValueError(f"{path}._step_count must be a positive integer, got {step_count!r}.")
-    _check_finite_non_negative_lrs(
-        state.get("base_lrs"),
-        num_groups=num_groups,
-        label=f"{path}.base_lrs",
-        require_equal_to=expected_initial_lrs,
-    )
-    if isinstance(sched, qSafeExprLR):
-        if state.get("curve_expr") != sched.curve_expr or state.get("T_max") != sched.T_max:
-            raise ValueError(f"{path} qSafeExprLR defining parameters mismatch.")
-
-
-class qWarmupScheduler(LRScheduler):
-    """
-    A learning rate scheduler combining linear warmup and main scheduler phases.
-
-    This scheduler manages two phases:
-    1. Warmup phase: Linear increase from warmup_factor to 1.0 over warmup_steps
-    2. Main phase: Delegate to the main scheduler after warmup finishes
-
-    Typical usage:
-        - Warmup steps are driven by completed optimizer updates during training
-        - Main scheduler steps are taken either on optimizer updates or validation end,
-          depending on the resolved `step_on` policy
-        - Warmup usually finishes within the first epoch
-    """
+    step_on = SCHEDULER_STEP_ON_VALID_END
+    is_plateau = True
 
     def __init__(
         self,
         optimizer: Optimizer,
-        warmup_steps: int,
-        warmup_factor: float,
-        main_scheduler: Optional[Union[LRScheduler, ReduceLROnPlateau, DoNothing]],
-        step_on: Optional[str] = None,
-        last_epoch: int = -1,
+        spec: PlateauSpec | None = None,
+        *,
+        _pending_config: Mapping[str, Any] | None = None,
+        _fallback_base_lr: float | None = None,
+        _explicit_steps_per_epoch: int | None = None,
+        _explicit_total_steps: int | None = None,
+        _used_epoch_warmup: bool = False,
     ) -> None:
-        """
-        Initialize qWarmupScheduler.
-
-        Args:
-            optimizer: The optimizer to schedule.
-            warmup_steps: Number of warmup steps (<= 0 to disable warmup).
-            warmup_factor: Starting learning rate factor in (0, 1] when active, [0, 1] when inactive.
-            main_scheduler: The main scheduler to use after warmup phase (or None / DoNothing).
-            step_on: Scheduler trigger policy for the main phase.
-            last_epoch: The index of last epoch (default: -1).
-
-        Raises:
-            TypeError: If main_scheduler is not a valid scheduler type.
-            ValueError: If warmup_factor or step_on is invalid.
-        """
-        if main_scheduler is not None and not isinstance(main_scheduler, (LRScheduler, ReduceLROnPlateau, DoNothing)):
-            raise TypeError(
-                f"main_scheduler must be an instance of LRScheduler, ReduceLROnPlateau, "
-                f"DoNothing, or None, got {type(main_scheduler).__name__}"
-            )
-
-        normalized_main: Optional[Union[LRScheduler, ReduceLROnPlateau]] = (
-            None if isinstance(main_scheduler, DoNothing) else main_scheduler
-        )
-        warmup_steps = _normalize_warmup_count(warmup_steps, "warmup_steps")
-        _validate_warmup_factor(warmup_factor, active=(warmup_steps > 0), name="warmup_factor")
-
-        is_plateau = isinstance(normalized_main, ReduceLROnPlateau)
-        scheduler_name = (
-            "plateau" if is_plateau else (type(normalized_main).__name__ if normalized_main is not None else "None")
-        )
-        resolved_step_on = resolve_scheduler_step_on(scheduler_name, step_on)
-
-        self.warmup_factor = warmup_factor
-        self.main_scheduler: Optional[Union[LRScheduler, ReduceLROnPlateau]] = normalized_main
-        self.current_step = 0
-        self.warmup_steps = warmup_steps
-        self.step_on = resolved_step_on
-
-        # Initialize warmup scheduler after all validation succeeds
-        if warmup_steps > 0:
-            if isinstance(normalized_main, qSafeExprLR):
-                for group, base_lr in zip(optimizer.param_groups, normalized_main.base_lrs):
-                    group["lr"] = base_lr
-            self.warmup_scheduler: Optional[LinearLR] = LinearLR(
-                optimizer,
-                start_factor=warmup_factor,
-                end_factor=1.0,
-                total_iters=warmup_steps,
-            )
+        if not optimizer.param_groups:
+            raise ValueError("PlateauPolicy requires an optimizer with at least one param_group.")
+        initial_lrs = [
+            _require_finite_float(g.get("lr"), f"optimizer.param_groups[{i}].lr")
+            for i, g in enumerate(optimizer.param_groups)
+        ]
+        if any(not math.isclose(lr, initial_lrs[0], rel_tol=1e-12, abs_tol=1e-15) for lr in initial_lrs[1:]):
+            raise ValueError("PlateauPolicy requires uniform initial lr across optimizer.param_groups.")
+        if spec is None and _pending_config is None:
+            raise ValueError("PlateauPolicy requires a PlateauSpec.")
+        self.optimizer = optimizer
+        self._explicit_steps_per_epoch = _explicit_steps_per_epoch
+        self._explicit_total_steps = _explicit_total_steps
+        self._used_epoch_warmup = bool(_used_epoch_warmup)
+        self._best: float | None = None
+        self._bad_epochs: int = 0
+        self._cooldown_counter: int = 0
+        if spec is not None:
+            self._spec: PlateauSpec | None = spec
+            self._pending_config: dict[str, Any] | None = None
+            self._fallback_base_lr: float | None = None
+            self._eager_target: str = spec.target
+            self._lr: float = spec.base_lr * spec.warmup_factor if spec.warmup_steps > 0 else spec.base_lr
+            self._write_lr(self._lr)
         else:
-            self.warmup_scheduler = None
-
-        # Call parent class initializer after all instance variables are set
-        super().__init__(optimizer, last_epoch)
+            assert _pending_config is not None
+            preview = PlateauSpec.from_optim_config(
+                _pending_config,
+                steps_per_epoch=1,
+                fallback_base_lr=_fallback_base_lr,
+                total_steps=None,
+            )
+            self._spec = None
+            self._pending_config = dict(_pending_config)
+            self._fallback_base_lr = _fallback_base_lr
+            self._eager_target = preview.target
+            self._lr = initial_lrs[0]
 
     @property
-    def is_plateau(self) -> bool:
-        return isinstance(self.main_scheduler, ReduceLROnPlateau)
+    def spec(self) -> PlateauSpec:
+        if self._spec is None:
+            raise ValueError(
+                "PlateauPolicy with epoch-based warmup requires steps_per_epoch; "
+                "pass batches_per_epoch to prepare_scheduler() or pass PlateauPolicy to train_runner()."
+            )
+        return self._spec
 
     @property
-    def _is_plateau(self) -> bool:
-        return self.is_plateau
+    def target(self) -> str:
+        return self._spec.target if self._spec is not None else self._eager_target
 
-    @property
-    def warming_up(self) -> bool:
-        return self.warmup_scheduler is not None and self.current_step < self.warmup_steps
+    def resolve_spec(
+        self,
+        *,
+        steps_per_epoch: int | None,
+        total_steps: int | None,
+    ) -> PlateauSpec:
+        """Pure non-mutating resolution and runner budget validation for deferred or eager PlateauPolicy."""
+        if (
+            self._explicit_steps_per_epoch is not None
+            and steps_per_epoch is not None
+            and self._explicit_steps_per_epoch != steps_per_epoch
+        ):
+            raise ValueError(
+                f"PlateauPolicy explicit batches_per_epoch ({self._explicit_steps_per_epoch}) does not match "
+                f"runner steps_per_epoch ({steps_per_epoch})."
+            )
+        if (
+            self._explicit_total_steps is not None
+            and total_steps is not None
+            and self._explicit_total_steps != total_steps
+        ):
+            raise ValueError(
+                f"PlateauPolicy explicit total_steps ({self._explicit_total_steps}) does not match "
+                f"runner budget ({total_steps})."
+            )
+        if self._spec is None:
+            assert self._pending_config is not None
+            return PlateauSpec.from_optim_config(
+                self._pending_config,
+                steps_per_epoch=steps_per_epoch,
+                fallback_base_lr=self._fallback_base_lr,
+                total_steps=total_steps,
+            )
+        if total_steps is not None and self._spec.warmup_steps > 0 and self._spec.warmup_steps >= total_steps:
+            raise ValueError(
+                f"optim.warmup_params resolved warmup_steps ({self._spec.warmup_steps}) "
+                f"must be < total_steps ({total_steps})"
+            )
+        return self._spec
 
-    def _initial_step(self) -> None:
-        """
-        Override to prevent automatic stepping during initialization.
+    def bind(
+        self,
+        *,
+        steps_per_epoch: int | None = None,
+        total_steps: int | None = None,
+        spec: PlateauSpec | None = None,
+        write_lr: bool = True,
+    ) -> PlateauSpec:
+        """Commit resolved PlateauSpec and initial warmup LR for an active run."""
+        resolved = (
+            spec if spec is not None else self.resolve_spec(steps_per_epoch=steps_per_epoch, total_steps=total_steps)
+        )
+        if self._spec is None:
+            self._spec = resolved
+            self._eager_target = resolved.target
+            self._pending_config = None
+            self._lr = resolved.base_lr * resolved.warmup_factor if resolved.warmup_steps > 0 else resolved.base_lr
+            if write_lr:
+                self._write_lr(self._lr)
+            return resolved
+        if resolved.spec_digest != self._spec.spec_digest:
+            raise ValueError("PlateauPolicy is already bound to a different PlateauSpec.")
+        return self._spec
 
-        The parent LRScheduler._initial_step() would call self.step(), but our scheduler
-        uses step_warmup() and step_main() instead of step(). Therefore we override it
-        as a no-op. This is safe because:
-        - base_lrs is already initialized by parent.__init__()
-        - warmup steps are explicitly called during training loops
-        - main scheduler steps are explicitly called after evaluation
-        """
-        pass
+    def _write_lr(self, lr: float) -> None:
+        for group in self.optimizer.param_groups:
+            group["lr"] = lr
 
-    def step_warmup(self) -> None:
-        """
-        Perform a warmup step (typically called at batch end).
+    def warmup_lr_at(self, completed_steps: int, *, _spec: PlateauSpec | None = None) -> float:
+        spec = _spec if _spec is not None else self.spec
+        if spec.warmup_steps <= 0 or completed_steps >= spec.warmup_steps:
+            return spec.base_lr
+        ratio = completed_steps / spec.warmup_steps
+        return spec.base_lr * (spec.warmup_factor + (1.0 - spec.warmup_factor) * ratio)
 
-        Increments the internal step counter and applies the warmup scheduler if within
-        the warmup phase (current_step < warmup_steps). Once the warmup phase completes,
-        subsequent calls to step_warmup() become no-ops to prevent unintended state changes.
-        At that point, step_main() should be called instead.
+    def apply_warmup_step(self, completed_steps: int) -> None:
+        spec = self.spec
+        if spec.warmup_steps > 0 and completed_steps <= spec.warmup_steps:
+            self._lr = self.warmup_lr_at(completed_steps, _spec=spec)
+            self._write_lr(self._lr)
 
-        Note: current_step and warmup_scheduler.last_epoch are kept in sync:
-        - LinearLR is initialized with _initial_step() automatically called, setting last_epoch=0
-        - current_step also starts at 0, and increments in sync: 0, 1, 2, ..., warmup_steps
-        - warmup_scheduler.last_epoch increments the same way: 0, 1, 2, ..., warmup_steps
-        - The relationship is: current_step == warmup_scheduler.last_epoch
-        """
-        # Warmup phase already completed; this becomes a no-op
-        if self.current_step >= self.warmup_steps:
-            return
+    def _is_better(self, current: float, best: float) -> bool:
+        spec = self.spec
+        if spec.mode == "min" and spec.threshold_mode == "rel":
+            return current < best * (1.0 - spec.threshold)
+        if spec.mode == "min":
+            return current < best - spec.threshold
+        if spec.threshold_mode == "rel":
+            return current > best * (1.0 + spec.threshold)
+        return current > best + spec.threshold
 
-        if self.warmup_scheduler is not None:
-            self.warmup_scheduler.step()
-
-        self.current_step += 1
-
-    def step_main(self, metrics: Optional[float] = None) -> None:
-        """
-        Perform a main scheduler step.
-
-        After the warmup phase completes, this delegates to the main scheduler.
-        For ReduceLROnPlateau, pass the validation metric; for other schedulers,
-        metrics is ignored.
-
-        Args:
-            metrics: Optional metric value (required for ReduceLROnPlateau schedulers).
-        """
-        if self.current_step < self.warmup_steps:
-            return
-
-        if self.main_scheduler is None:
-            return
-
-        if self.is_plateau:
-            self.main_scheduler.step(metrics)
+    def step(self, metric: float | None = None, *, completed_steps: int | None = None) -> bool:
+        spec = self.spec
+        if (completed_steps is not None and completed_steps < spec.warmup_steps) or metric is None:
+            return False
+        current = float(metric)
+        if math.isfinite(current) and (self._best is None or self._is_better(current, self._best)):
+            self._best = current
+            self._bad_epochs = 0
         else:
-            self.main_scheduler.step()
+            self._bad_epochs += 1
 
-    def step_after_optimizer_update(self) -> None:
-        """Drive scheduler state after a real optimizer update."""
-        if self.current_step < self.warmup_steps:
-            self.step_warmup()
-            return
+        if self._cooldown_counter > 0:
+            self._cooldown_counter -= 1
+            self._bad_epochs = 0
 
-        if self.is_plateau:
-            return
+        if self._bad_epochs > spec.patience:
+            new_lr = max(self._lr * spec.factor, spec.min_lr)
+            if self._lr - new_lr > spec.eps:
+                self._lr = new_lr
+                self._write_lr(self._lr)
+            self._cooldown_counter = spec.cooldown
+            self._bad_epochs = 0
+        return True
 
-        if self.step_on == SCHEDULER_STEP_ON_OPTIMIZER_STEP:
-            self.step_main()
+    def get_last_lr(self) -> list[float]:
+        return [float(group["lr"]) for group in self.optimizer.param_groups]
 
-    def get_lr(self) -> List[float]:
-        """
-        Get the current learning rates from the bound optimizer.
-
-        Note:
-            Effective LR continuity across checkpoint restore requires restoring
-            both optimizer and scheduler state dicts.
-
-        Returns:
-            List of learning rates for each parameter group.
-        """
-        if self.optimizer.param_groups:
-            return [group["lr"] for group in self.optimizer.param_groups]
-        return list(self.base_lrs)
-
-    def get_last_lr(self) -> List[float]:
-        """Get the current learning rates."""
-        return self.get_lr()
-
-    def get_current_lr(self) -> List[float]:
-        """Get the current learning rates (alias for get_last_lr)."""
-        return self.get_last_lr()
-
-    def state_dict(self) -> Dict:
-        """
-        Get the scheduler state as a dictionary for checkpointing.
-
-        Returns:
-            Dictionary containing warmup state, main scheduler state, current step,
-            plateau flag, and step_on policy.
-        """
+    def state_dict(self) -> dict[str, Any]:
         return {
-            "warmup": self.warmup_scheduler.state_dict() if self.warmup_scheduler is not None else None,
-            "main": self.main_scheduler.state_dict() if self.main_scheduler is not None else None,
-            "current_step": self.current_step,
-            "_is_plateau": self.is_plateau,
-            "step_on": self.step_on,
+            "spec": self.spec.to_dict(),
+            "lr": self._lr,
+            "best": self._best,
+            "bad_epochs": self._bad_epochs,
+            "cooldown_counter": self._cooldown_counter,
         }
 
-    def _validate_state_dict(self, state_dict: Dict) -> tuple[int, str]:
-        if not isinstance(state_dict, dict):
-            raise ValueError("qWarmupScheduler state_dict must be a dict")
-
-        if isinstance(self.main_scheduler, qSafeExprLR):
-            expected_keys = {"warmup", "main", "current_step", "_is_plateau", "step_on"}
-            if set(state_dict) != expected_keys:
-                raise ValueError(f"qSafeExprLR checkpoint state must have exact keys {sorted(expected_keys)}")
-            if state_dict["main"] is None:
-                raise ValueError("qSafeExprLR checkpoint state requires non-null 'main' scheduler state")
-            self.main_scheduler._validate_state_dict(state_dict["main"])
-            current_step = state_dict["current_step"]
-            if type(current_step) is not int or current_step < 0:
-                raise ValueError("qSafeExprLR checkpoint state 'current_step' must be a non-negative integer")
-            is_plateau = state_dict["_is_plateau"]
-            if type(is_plateau) is not bool or is_plateau:
-                raise ValueError("qSafeExprLR checkpoint state '_is_plateau' must be False")
-            raw_step_on = state_dict["step_on"]
-            if not isinstance(raw_step_on, str):
-                raise ValueError("qSafeExprLR checkpoint state 'step_on' must be a string")
-            resolved_step_on = resolve_scheduler_step_on("expr", raw_step_on)
-            warmup_state = state_dict["warmup"]
-            if self.warmup_scheduler is None:
-                if warmup_state is not None or current_step != 0:
-                    raise ValueError(
-                        "qSafeExprLR checkpoint state requires warmup=None and current_step=0 when warmup is disabled"
-                    )
-            else:
-                if not isinstance(warmup_state, dict):
-                    raise ValueError("qSafeExprLR checkpoint state 'warmup' must be a dict when warmup is active")
-                unexpected_warmup = sorted(set(warmup_state) - _LINEAR_LR_STATE_KEYS)
-                if unexpected_warmup:
-                    raise ValueError(f"qSafeExprLR warmup state_dict contains unexpected keys: {unexpected_warmup}")
-                total_iters = warmup_state.get("total_iters")
-                if type(total_iters) is not int or total_iters != self.warmup_steps:
-                    raise ValueError("qSafeExprLR warmup state 'total_iters' must match warmup_steps")
-                warmup_last_epoch = warmup_state.get("last_epoch")
-                if type(warmup_last_epoch) is not int or not (0 <= warmup_last_epoch <= self.warmup_steps):
-                    raise ValueError("qSafeExprLR warmup state 'last_epoch' must be an int in [0, warmup_steps]")
-                if current_step != warmup_last_epoch:
-                    raise ValueError("qSafeExprLR checkpoint state 'current_step' must match warmup 'last_epoch'")
-                start_factor = check_non_negative_finite(
-                    warmup_state.get("start_factor"), "scheduler_state.warmup.start_factor"
-                )
-                if not (0.0 < start_factor <= 1.0):
-                    raise ValueError("scheduler_state.warmup.start_factor must be in (0, 1]")
-                end_factor = check_non_negative_finite(
-                    warmup_state.get("end_factor"), "scheduler_state.warmup.end_factor"
-                )
-                if end_factor != 1.0:
-                    raise ValueError("scheduler_state.warmup.end_factor must be 1.0")
-                if current_step < self.warmup_steps and state_dict["main"]["last_epoch"] != 0:
-                    raise ValueError("qSafeExprLR checkpoint 'main.last_epoch' must be 0 while warmup is incomplete")
-                warmup_base_lrs = warmup_state.get("base_lrs")
-                if not isinstance(warmup_base_lrs, list) or len(warmup_base_lrs) != len(self.optimizer.param_groups):
-                    raise ValueError("scheduler_state.warmup.base_lrs must be a list matching optimizer param_groups")
-                for lr in warmup_base_lrs:
-                    check_non_negative_finite(lr, "scheduler_state.warmup.base_lrs")
-                if "_step_count" in warmup_state:
-                    warmup_step_count = warmup_state["_step_count"]
-                    if type(warmup_step_count) is not int or warmup_step_count < 0:
-                        raise ValueError("scheduler_state.warmup._step_count must be a non-negative integer")
-                if "_last_lr" in warmup_state:
-                    warmup_last_lr = warmup_state["_last_lr"]
-                    if not isinstance(warmup_last_lr, list) or len(warmup_last_lr) != len(self.optimizer.param_groups):
-                        raise ValueError(
-                            "scheduler_state.warmup._last_lr must be a list matching optimizer param_groups"
-                        )
-                    for lr in warmup_last_lr:
-                        check_non_negative_finite(lr, "scheduler_state.warmup._last_lr")
-            return current_step, resolved_step_on
-
-        required_native_keys = {"warmup", "main", "current_step", "_is_plateau"}
-        missing_keys = sorted(required_native_keys - set(state_dict))
-        if missing_keys:
-            raise ValueError(f"qWarmupScheduler state_dict is missing required keys: {missing_keys}")
-        unexpected_keys = sorted(set(state_dict) - (required_native_keys | {"step_on"}))
-        if unexpected_keys:
-            raise ValueError(f"qWarmupScheduler state_dict contains unexpected keys: {unexpected_keys}")
-
-        current_step = state_dict["current_step"]
-        if type(current_step) is not int or current_step < 0:
-            raise ValueError("scheduler_state.current_step must be a non-negative integer")
-
-        saved_is_plateau = state_dict["_is_plateau"]
-        if type(saved_is_plateau) is not bool or saved_is_plateau != self.is_plateau:
-            raise ValueError(
-                f"scheduler_state._is_plateau ({saved_is_plateau!r}) does not match scheduler ({self.is_plateau!r})"
-            )
-
-        scheduler_name = (
-            "plateau"
-            if self.is_plateau
-            else (type(self.main_scheduler).__name__ if self.main_scheduler is not None else "None")
-        )
-        if "step_on" in state_dict:
-            raw_step_on = state_dict["step_on"]
-            if not isinstance(raw_step_on, str):
-                raise ValueError(f"scheduler_state.step_on must be a string, got {raw_step_on!r}")
-            resolved_step_on = resolve_scheduler_step_on(scheduler_name, raw_step_on)
-        else:
-            resolved_step_on = resolve_scheduler_step_on(scheduler_name, None)
-
-        warmup_state = state_dict["warmup"]
-        if warmup_state is not None:
-            _validate_nested_scheduler_state(warmup_state, "scheduler_state.warmup", self.warmup_scheduler)
-            if "last_epoch" in warmup_state:
-                warmup_last_epoch = warmup_state["last_epoch"]
-                if type(warmup_last_epoch) is not int or warmup_last_epoch < -1:
-                    raise ValueError("scheduler_state.warmup.last_epoch must be an integer >= -1")
-
-        main_state = state_dict["main"]
-        if main_state is None:
-            if self.main_scheduler is not None:
-                raise ValueError("scheduler_state.main cannot be None when main_scheduler is configured")
-        else:
-            _validate_nested_scheduler_state(main_state, "scheduler_state.main", self.main_scheduler)
-
-        return current_step, resolved_step_on
-
-    def validate_strict_state_dict(
+    def validate_state_dict(
         self,
-        state_dict: Any,
+        state: Any,
         *,
-        num_groups: int,
-        expected_initial_lrs: Sequence[float],
-        saved_master_lr: float,
-        global_step: int | None = None,
+        require_spec_match: bool = True,
+        completed_steps: int | None = None,
+        _spec_override: PlateauSpec | None = None,
     ) -> None:
-        """Validate scheduler clock, single-master-LR, and structural recovery invariants for built-in optimizers."""
-        self._validate_state_dict(state_dict)
-        if not isinstance(state_dict, Mapping):
-            raise ValueError("Checkpoint 'scheduler_state_dict' must be a mapping.")
-        expected_keys = {"warmup", "main", "current_step", "_is_plateau", "step_on"}
-        if set(state_dict) != expected_keys:
+        spec = _spec_override if _spec_override is not None else self.spec
+        if state is None or not isinstance(state, Mapping):
+            raise ValueError("PlateauPolicy state_dict must be a non-None mapping.")
+        if set(state) != _PLATEAU_STATE_KEYS:
+            missing = sorted(_PLATEAU_STATE_KEYS - set(state))
+            extra = sorted(set(state) - _PLATEAU_STATE_KEYS)
+            raise ValueError(f"Invalid PlateauPolicy state_dict keys: missing={missing}, extra={extra}.")
+        saved_spec = PlateauSpec.from_dict(state["spec"])
+        if require_spec_match and saved_spec.spec_digest != spec.spec_digest:
+            raise ValueError("Resume requires a matching PlateauSpec.")
+        saved_lr = _require_finite_float(state["lr"], "PlateauPolicy.state_dict.lr")
+        best = state["best"]
+        if best is not None and (
+            isinstance(best, bool) or not isinstance(best, (int, float)) or not math.isfinite(float(best))
+        ):
+            raise ValueError(f"PlateauPolicy.state_dict.best must be None or a finite number, got {best!r}.")
+        _require_non_negative_int(state["bad_epochs"], "PlateauPolicy.state_dict.bad_epochs")
+        cooldown = _require_non_negative_int(state["cooldown_counter"], "PlateauPolicy.state_dict.cooldown_counter")
+        if cooldown > saved_spec.cooldown:
             raise ValueError(
-                f"Checkpoint 'scheduler_state_dict' keys mismatch: expected {sorted(expected_keys)}, "
-                f"got {sorted(state_dict)}."
+                f"PlateauPolicy.state_dict.cooldown_counter ({cooldown}) exceeds spec.cooldown ({saved_spec.cooldown})."
             )
-        current_step = state_dict["current_step"]
-        if state_dict["step_on"] != self.step_on:
-            raise ValueError(
-                f"Checkpoint scheduler step_on mismatch: saved={state_dict['step_on']!r}, configured={self.step_on!r}."
-            )
-
-        warmup_state = state_dict["warmup"]
-        main_state = state_dict["main"]
-        main_sched = self.main_scheduler
-        is_composite_main = isinstance(getattr(main_sched, "_schedulers", None), (list, tuple))
-        warmup_incomplete = False
-        warmup_last_lr: float | None = None
-
-        if self.warmup_scheduler is None:
-            if warmup_state is not None or current_step != 0:
-                raise ValueError("Checkpoint warmup state/current_step must be disabled when warmup is inactive.")
-        else:
-            if not isinstance(warmup_state, Mapping):
-                raise ValueError("Checkpoint is missing warmup scheduler state.")
-            if warmup_state.get("total_iters") != self.warmup_steps:
-                raise ValueError("Checkpoint warmup_steps mismatch.")
-            warmup_last_epoch = warmup_state.get("last_epoch")
-            if type(warmup_last_epoch) is not int or not (0 <= warmup_last_epoch <= self.warmup_steps):
-                raise ValueError(f"Checkpoint warmup last_epoch out of range: {warmup_last_epoch!r}.")
-            if current_step != warmup_last_epoch:
-                raise ValueError(
-                    f"Checkpoint scheduler current_step ({current_step}) != warmup last_epoch ({warmup_last_epoch})."
-                )
-            if global_step is not None and current_step != min(global_step, self.warmup_steps):
-                raise ValueError(
-                    f"Checkpoint scheduler current_step ({current_step}) disagrees with "
-                    f"completed global_step ({global_step}) and warmup_steps ({self.warmup_steps})."
-                )
-            if "_step_count" in warmup_state:
-                w_step_count = warmup_state["_step_count"]
-                if type(w_step_count) is not int or w_step_count < 1:
-                    raise ValueError(f"Checkpoint warmup._step_count must be a positive integer, got {w_step_count!r}.")
-            start_factor = warmup_state.get("start_factor")
-            if (
-                isinstance(start_factor, bool)
-                or not isinstance(start_factor, (int, float))
-                or not math.isfinite(float(start_factor))
-                or not math.isclose(float(start_factor), float(self.warmup_factor), rel_tol=1e-12, abs_tol=1e-15)
-            ):
-                raise ValueError("Checkpoint warmup start_factor mismatch.")
-            end_factor = warmup_state.get("end_factor")
-            if (
-                isinstance(end_factor, bool)
-                or not isinstance(end_factor, (int, float))
-                or not math.isclose(float(end_factor), 1.0, rel_tol=1e-12, abs_tol=1e-15)
-            ):
-                raise ValueError("Checkpoint warmup end_factor must be 1.0.")
-            _check_finite_non_negative_lrs(
-                warmup_state.get("base_lrs"),
-                num_groups=num_groups,
-                label="warmup.base_lrs",
-                require_equal_to=expected_initial_lrs,
-            )
-            if "_last_lr" not in warmup_state:
-                raise ValueError("Checkpoint warmup state is missing '_last_lr'.")
-            warmup_last_lrs = _check_finite_non_negative_lrs(
-                warmup_state["_last_lr"],
-                num_groups=num_groups,
-                label="warmup._last_lr",
-                require_uniform=True,
-            )
-            warmup_last_lr = warmup_last_lrs[0]
-            warmup_incomplete = current_step < self.warmup_steps
-            if warmup_incomplete and not math.isclose(warmup_last_lr, saved_master_lr, rel_tol=1e-12, abs_tol=1e-15):
-                raise ValueError("Checkpoint warmup._last_lr disagrees with saved master lr.")
-
-        if main_sched is None:
-            if main_state is not None:
-                raise ValueError("Checkpoint contains main scheduler state, but main scheduler is disabled.")
-            if not warmup_incomplete and not math.isclose(
-                saved_master_lr, expected_initial_lrs[0], rel_tol=1e-12, abs_tol=1e-15
-            ):
-                raise ValueError(
-                    f"Checkpoint saved master lr ({saved_master_lr!r}) disagrees with initial lr "
-                    f"({expected_initial_lrs[0]!r}) while main scheduler is disabled."
-                )
-            return
-        if not isinstance(main_state, Mapping):
-            raise ValueError("Checkpoint is missing main scheduler state.")
-
-        if isinstance(main_sched, ReduceLROnPlateau):
-            for attr in ("mode", "factor", "patience", "threshold", "threshold_mode", "cooldown", "eps"):
-                if attr not in main_state or main_state[attr] != getattr(main_sched, attr):
-                    raise ValueError(f"Checkpoint ReduceLROnPlateau.{attr} mismatch.")
-            if main_state["threshold_mode"] not in ("rel", "abs"):
-                raise ValueError(
-                    f"Checkpoint ReduceLROnPlateau.threshold_mode is invalid: {main_state['threshold_mode']!r}."
-                )
-            cooldown = main_state["cooldown"]
-            if type(cooldown) is not int or cooldown < 0:
-                raise ValueError("Checkpoint ReduceLROnPlateau.cooldown must be a non-negative integer.")
-            for int_attr in ("last_epoch", "num_bad_epochs", "cooldown_counter"):
-                val = main_state.get(int_attr)
-                if type(val) is not int or val < 0:
-                    raise ValueError(f"Checkpoint ReduceLROnPlateau.{int_attr} must be a non-negative integer.")
-            if main_state["cooldown_counter"] > cooldown:
-                raise ValueError(
-                    f"Checkpoint ReduceLROnPlateau.cooldown_counter ({main_state['cooldown_counter']}) "
-                    f"exceeds cooldown ({cooldown})."
-                )
-            best = main_state.get("best")
-            if isinstance(best, bool) or not isinstance(best, (int, float)) or math.isnan(float(best)):
-                raise ValueError("Checkpoint ReduceLROnPlateau.best must be numeric and non-NaN.")
-            min_lrs = main_state.get("min_lrs")
-            if not isinstance(min_lrs, list) or len(min_lrs) != num_groups or min_lrs != list(main_sched.min_lrs):
-                raise ValueError("Checkpoint ReduceLROnPlateau.min_lrs mismatch.")
-            main_last_epoch = main_state["last_epoch"]
-            if warmup_incomplete:
-                if main_last_epoch != 0:
-                    raise ValueError("Checkpoint ReduceLROnPlateau.last_epoch must be 0 while warmup is incomplete.")
-                if "_last_lr" in main_state:
-                    _check_finite_non_negative_lrs(
-                        main_state["_last_lr"], num_groups=num_groups, label="main._last_lr", require_uniform=True
-                    )
-                return
-            if main_last_epoch == 0:
-                if not math.isclose(saved_master_lr, expected_initial_lrs[0], rel_tol=1e-12, abs_tol=1e-15):
+        if completed_steps is not None and spec.warmup_steps > 0:
+            if completed_steps < spec.warmup_steps:
+                expected_lr = self.warmup_lr_at(completed_steps, _spec=spec)
+                if not math.isclose(saved_lr, expected_lr, rel_tol=1e-12, abs_tol=1e-15):
                     raise ValueError(
-                        "Checkpoint saved master lr disagrees with initial lr before first ReduceLROnPlateau step."
+                        f"Plateau warmup LR mismatch at step {completed_steps}: got {saved_lr!r}, expected {expected_lr!r}."
                     )
-                if "_last_lr" in main_state:
-                    main_last_lrs = _check_finite_non_negative_lrs(
-                        main_state["_last_lr"], num_groups=num_groups, label="main._last_lr", require_uniform=True
-                    )
-                    if not math.isclose(main_last_lrs[0], saved_master_lr, rel_tol=1e-12, abs_tol=1e-15):
-                        raise ValueError("Checkpoint ReduceLROnPlateau._last_lr disagrees with saved master lr.")
-            else:
-                if "_last_lr" not in main_state:
-                    raise ValueError("Checkpoint ReduceLROnPlateau state is missing '_last_lr'.")
-                main_last_lrs = _check_finite_non_negative_lrs(
-                    main_state["_last_lr"], num_groups=num_groups, label="main._last_lr", require_uniform=True
+            elif completed_steps == spec.warmup_steps and saved_lr > spec.base_lr + 1e-12:
+                raise ValueError(
+                    f"Plateau handoff LR at step {completed_steps} exceeds base_lr: "
+                    f"got {saved_lr!r}, base_lr={spec.base_lr!r}."
                 )
-                if not math.isclose(main_last_lrs[0], saved_master_lr, rel_tol=1e-12, abs_tol=1e-15):
-                    raise ValueError("Checkpoint ReduceLROnPlateau._last_lr disagrees with saved master lr.")
-            return
 
-        _validate_strict_scheduler_children(
-            main_sched,
-            main_state,
-            num_groups=num_groups,
-            expected_initial_lrs=expected_initial_lrs,
-            path="Checkpoint main",
-        )
-        if "_last_lr" not in main_state:
-            raise ValueError("Checkpoint main scheduler state is missing '_last_lr'.")
-        main_last_lrs = _check_finite_non_negative_lrs(
-            main_state["_last_lr"],
-            num_groups=num_groups,
-            label="main._last_lr",
-            require_uniform=True,
+    def load_state_dict(self, state: Mapping[str, Any], *, require_spec_match: bool = True) -> None:
+        spec = self.spec
+        self.validate_state_dict(state, require_spec_match=require_spec_match, _spec_override=spec)
+        saved_spec = PlateauSpec.from_dict(state["spec"])
+        self._lr = float(state["lr"])
+        if not require_spec_match and saved_spec.spec_digest != spec.spec_digest:
+            self._best = None
+            self._bad_epochs = 0
+            self._cooldown_counter = 0
+        else:
+            self._best = None if state["best"] is None else float(state["best"])
+            self._bad_epochs = int(state["bad_epochs"])
+            self._cooldown_counter = int(state["cooldown_counter"])
+        self._write_lr(self._lr)
+
+
+class PlanScheduler:
+    """Declarative schedule facade adopted by ``train_runner`` into ``OptimController`` or stepped standalone."""
+
+    step_on = SCHEDULER_STEP_ON_OPTIMIZER_STEP
+    is_plateau = False
+
+    def __init__(
+        self,
+        optim_config: Mapping[str, Any],
+        optimizer: Optimizer,
+        *,
+        explicit_total_steps: int | None = None,
+        explicit_steps_per_epoch: int | None = None,
+        fallback_runner_budget: int | None = None,
+    ) -> None:
+        if not optimizer.param_groups:
+            raise ValueError("PlanScheduler requires an optimizer with at least one param_group.")
+        self.optim_config: dict[str, Any] = dict(optim_config)
+        raw_sched = self.optim_config.get("scheduler")
+        if self.optim_config.get("phases") is not None and isinstance(raw_sched, str) and "->" in raw_sched:
+            raise ValueError("Combining optim.scheduler with -> and optim.phases is unsupported")
+        if not is_declarative_scheduler_config(self.optim_config):
+            raise ValueError(f"Unsupported declarative scheduler: {raw_sched!r}.")
+        if self.optim_config.get("phases") is None and not (isinstance(raw_sched, str) and "->" in raw_sched):
+            raw_sp = _to_mapping(self.optim_config.get("scheduler_params"), "optim.scheduler_params")
+            resolve_scheduler_step_on(
+                "constant" if is_disabled_scheduler_name(raw_sched) else str(raw_sched), raw_sp.get("step_on")
+            )
+        self.optimizer = optimizer
+        self._explicit_total_steps = explicit_total_steps
+        self._explicit_steps_per_epoch = explicit_steps_per_epoch
+        self._fallback_runner_budget = fallback_runner_budget
+        self._plan: OptimPlan | None = None
+        self._completed_steps = 0
+        self._phase_index = 0
+        self._bound_controller: OptimController | None = None
+
+        if explicit_total_steps is not None or (
+            explicit_steps_per_epoch is not None and fallback_runner_budget is not None
+        ):
+            target_budget = explicit_total_steps if explicit_total_steps is not None else fallback_runner_budget
+            assert target_budget is not None
+            self._compile_standalone(total_steps=target_budget, steps_per_epoch=explicit_steps_per_epoch)
+
+    def _compile_standalone(self, *, total_steps: int, steps_per_epoch: int | None) -> OptimPlan:
+        plan = _compile_optim_plan(
+            self.optim_config,
+            total_steps=total_steps,
+            steps_per_epoch=steps_per_epoch,
+        ).plan
+        self._plan = plan
+        self._completed_steps = 0
+        self._phase_index = 0
+        self._write_lr(plan.lr_at(0))
+        return plan
+
+    def _ensure_standalone_plan(self) -> OptimPlan:
+        if self._plan is not None:
+            return self._plan
+        if self._fallback_runner_budget is not None:
+            return self._compile_standalone(
+                total_steps=self._fallback_runner_budget,
+                steps_per_epoch=self._explicit_steps_per_epoch,
+            )
+        raise ValueError(
+            "PlanScheduler requires total_steps or batches_per_epoch (with runner budget) for standalone stepping; "
+            "pass it to train_runner() or supply total_steps/batches_per_epoch."
         )
 
-        # ChainedScheduler stores last_epoch on its child schedulers rather than at top level.
-        main_last_epoch: int | None = None
-        if "last_epoch" in main_state:
-            main_last_epoch = main_state["last_epoch"]
-            if type(main_last_epoch) is not int or main_last_epoch < 0:
+    @property
+    def plan(self) -> OptimPlan:
+        if self._bound_controller is not None:
+            return self._bound_controller._plan
+        return self._ensure_standalone_plan()
+
+    @property
+    def completed_steps(self) -> int:
+        if self._bound_controller is not None:
+            return self._bound_controller.completed_steps
+        return self._completed_steps
+
+    def _write_lr(self, lr: float) -> None:
+        for group in self.optimizer.param_groups:
+            group["lr"] = lr
+
+    def bind(
+        self,
+        *,
+        model: nn.Module,
+        total_steps: int,
+        steps_per_epoch: int | None,
+        ema_config: Mapping[str, Any] | None = None,
+        set_ema_decay: Callable[[float], None] | None = None,
+        groups: ParamGroupLayout | None = None,
+        plan: OptimPlan | None = None,
+    ) -> OptimController:
+        """Bind this scheduler to concrete runner budget and adopt its optimizer into an ``OptimController``."""
+        if self._completed_steps > 0:
+            raise ValueError("Cannot pass an already-stepped PlanScheduler into train_runner().")
+        if self._explicit_total_steps is not None and self._explicit_total_steps != total_steps:
+            raise ValueError(
+                f"PlanScheduler explicit total_steps ({self._explicit_total_steps}) does not match "
+                f"runner budget ({total_steps})."
+            )
+        if (
+            self._explicit_steps_per_epoch is not None
+            and steps_per_epoch is not None
+            and self._explicit_steps_per_epoch != steps_per_epoch
+        ):
+            raise ValueError(
+                f"PlanScheduler explicit batches_per_epoch ({self._explicit_steps_per_epoch}) does not match "
+                f"runner steps_per_epoch ({steps_per_epoch})."
+            )
+        if plan is not None and plan.budget != total_steps:
+            raise ValueError(f"Supplied OptimPlan budget ({plan.budget}) does not match runner budget ({total_steps}).")
+        if self._bound_controller is not None:
+            if self._bound_controller._plan.budget != total_steps:
                 raise ValueError(
-                    f"Checkpoint main scheduler last_epoch must be a non-negative integer, got {main_last_epoch!r}."
+                    f"PlanScheduler already bound to budget {self._bound_controller._plan.budget}, got {total_steps}."
                 )
-        elif is_composite_main:
-            first_child = main_state["_schedulers"][0] if main_state["_schedulers"] else {}
-            if isinstance(first_child, Mapping) and type(first_child.get("last_epoch")) is int:
-                main_last_epoch = first_child["last_epoch"]
-        else:
-            raise ValueError("Checkpoint main scheduler state is missing 'last_epoch'.")
+            if plan is not None and self._bound_controller._plan.plan_digest != plan.plan_digest:
+                raise ValueError("PlanScheduler is already bound to a different OptimPlan.")
+            return self._bound_controller
+        resolved_plan = (
+            plan
+            if plan is not None
+            else _compile_optim_plan(
+                self.optim_config,
+                total_steps=total_steps,
+                steps_per_epoch=steps_per_epoch,
+                ema_config=ema_config,
+            ).plan
+        )
+        layout = groups if groups is not None else _resolve_layout_for_optimizer(model, self.optimizer, resolved_plan)
+        controller = OptimController.adopt(resolved_plan, layout, self.optimizer, set_ema_decay=set_ema_decay)
+        self._plan = resolved_plan
+        self._bound_controller = controller
+        return controller
 
-        if main_last_epoch is not None:
-            if warmup_incomplete and main_last_epoch != 0:
-                raise ValueError("Checkpoint main scheduler last_epoch must be 0 while warmup is incomplete.")
-            if global_step is not None and self.step_on == SCHEDULER_STEP_ON_OPTIMIZER_STEP:
-                expected_main_epoch = max(0, global_step - max(0, self.warmup_steps))
-                if main_last_epoch != expected_main_epoch:
-                    raise ValueError(
-                        f"Checkpoint main scheduler last_epoch ({main_last_epoch}) disagrees with "
-                        f"completed global_step ({global_step}) and warmup_steps ({self.warmup_steps})."
+    def step(self, metric: Any = None) -> None:
+        del metric
+        if self._bound_controller is not None:
+            self._bound_controller.step_once()
+            return
+        plan = self._ensure_standalone_plan()
+        if self._completed_steps >= plan.budget:
+            raise RuntimeError("Optimization budget exhausted")
+        next_step = self._completed_steps + 1
+        if plan.action_at(next_step) != "keep":
+            raise RuntimeError(
+                f"PlanScheduler encountered an optimizer rebuild/switch boundary at step {next_step}; "
+                "use train_runner() or OptimController directly for multi-optimizer or reset_optimizer plans."
+            )
+        next_phase_idx = plan.phase_index_at(next_step)
+        if next_phase_idx != self._phase_index:
+            prev_phase = plan.phases[self._phase_index]
+            next_phase = plan.phases[next_phase_idx]
+            prev_non_lr = {k: v for k, v in prev_phase.optimizer_params.items() if k != "lr"}
+            next_non_lr = {k: v for k, v in next_phase.optimizer_params.items() if k != "lr"}
+            if prev_non_lr != next_non_lr or prev_phase.ema_decay != next_phase.ema_decay:
+                raise RuntimeError(
+                    f"PlanScheduler encountered a phase transition at step {next_step} modifying optimizer "
+                    "hyperparameters or EMA decay; use train_runner() or OptimController directly."
+                )
+        self._completed_steps = next_step
+        self._phase_index = next_phase_idx
+        self._write_lr(plan.lr_at(next_step))
+
+    def get_last_lr(self) -> list[float]:
+        return [float(group["lr"]) for group in self.optimizer.param_groups]
+
+    def state_dict(self) -> dict[str, Any]:
+        plan = self.plan
+        return {"completed_steps": self.completed_steps, "plan": plan.to_dict()}
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        if self._bound_controller is not None:
+            raise RuntimeError("Bound PlanScheduler state is managed by OptimController / train_runner().")
+        plan = self._ensure_standalone_plan()
+        if not isinstance(state, Mapping) or set(state) != _PLAN_SCHEDULER_STATE_KEYS:
+            raise ValueError(f"Invalid PlanScheduler state_dict; expected keys {sorted(_PLAN_SCHEDULER_STATE_KEYS)}.")
+        if OptimPlan.from_dict(state["plan"]).plan_digest != plan.plan_digest:
+            raise ValueError("PlanScheduler checkpoint plan digest mismatch.")
+        step = state["completed_steps"]
+        if type(step) is not int or not 0 <= step <= plan.budget:
+            raise ValueError(f"completed_steps must be an int in [0, {plan.budget}], got {step!r}.")
+        self._completed_steps = step
+        self._phase_index = plan.phase_index_at(step)
+        self._write_lr(plan.lr_at(step))
+
+
+def _resolve_layout_for_optimizer(model: nn.Module, optimizer: Optimizer, plan: OptimPlan) -> ParamGroupLayout:
+    """Reuse pre-built prepare_optimizer layout if intact, avoiding double invocation of one-shot hooks."""
+    logical_model = unwrap_logical_model(model)
+    cached = getattr(optimizer, "_qqtools_param_group_layout", None)
+    if isinstance(cached, ParamGroupLayout):
+        expected_ids = [id(p) for _, p in logical_model.named_parameters() if p.requires_grad]
+        cached_ids = [id(p) for g in cached.groups for p in g]
+        if set(cached_ids) == set(expected_ids) and len(cached_ids) == len(expected_ids):
+            if plan.has_hybrid_muon and cached.hybrid is None:
+                return cached.with_hybrid(logical_model, optim_model=model)
+            return cached
+    return ParamGroupLayout.from_model(logical_model, optim_model=model, include_hybrid=plan.has_hybrid_muon)
+
+
+def prepare_scheduler(
+    args: Any,
+    optimizer: Optimizer,
+    batches_per_epoch: int = 0,
+    *,
+    total_steps: int | None = None,
+) -> PlateauPolicy | PlanScheduler:
+    """Build a first-party scheduler (``PlateauPolicy`` or ``PlanScheduler``) from ``args.optim`` and ``optimizer``."""
+    optim_cfg = _to_mapping(_get_field(args, "optim"), "optim")
+    steps_per_epoch = batches_per_epoch if batches_per_epoch and batches_per_epoch > 0 else None
+    fallback_lr = (
+        next(
+            (float(g["lr"]) for g in optimizer.param_groups if float(g["lr"]) > 0.0),
+            float(optimizer.param_groups[0]["lr"]),
+        )
+        if optimizer.param_groups
+        else None
+    )
+    scheduler = optim_cfg.get("scheduler")
+    is_plateau = isinstance(scheduler, str) and scheduler.lower() == "plateau"
+    if is_plateau and optim_cfg.get("phases") is not None:
+        raise ValueError("optim.phases cannot be combined with optim.scheduler='plateau'")
+
+    runner_cfg = _get_field(args, "runner")
+    raw_run_mode = _get_field(runner_cfg, "run_mode")
+    run_mode = getattr(raw_run_mode, "value", raw_run_mode)
+    runner_budget = resolve_effective_budget(
+        run_mode,
+        max_steps=_get_field(runner_cfg, "max_steps"),
+        max_epochs=_get_field(runner_cfg, "max_epochs"),
+        steps_per_epoch=steps_per_epoch,
+    )
+
+    if is_plateau:
+        uses_epoch_warmup = _warmup_uses_epoch_units(optim_cfg.get("warmup_params"))
+        if steps_per_epoch is None and total_steps is None and uses_epoch_warmup:
+            return PlateauPolicy(
+                optimizer,
+                _pending_config=optim_cfg,
+                _fallback_base_lr=fallback_lr,
+                _used_epoch_warmup=True,
+            )
+        budget = total_steps if total_steps is not None else runner_budget
+        spec = PlateauSpec.from_optim_config(
+            optim_cfg,
+            steps_per_epoch=steps_per_epoch,
+            fallback_base_lr=fallback_lr,
+            total_steps=budget,
+        )
+        return PlateauPolicy(
+            optimizer,
+            spec,
+            _explicit_steps_per_epoch=steps_per_epoch,
+            _explicit_total_steps=total_steps,
+            _used_epoch_warmup=uses_epoch_warmup,
+        )
+
+    if optim_cfg.get("optimizer") is None:
+        inferred_name = _OPTIMIZER_CLASS_NAMES.get(type(optimizer))
+        if inferred_name is not None:
+            optim_cfg["optimizer"] = inferred_name
+            ref = optimizer.param_groups[0] if optimizer.param_groups else {}
+            inferred_params = {
+                key: (
+                    next(
+                        (
+                            float(g["weight_decay"])
+                            for g in optimizer.param_groups
+                            if float(g.get("weight_decay", 0.0)) > 0.0
+                        ),
+                        0.0,
                     )
+                    if key == "weight_decay"
+                    else ref.get(key, default)
+                )
+                for key, default in _DEFAULTS[inferred_name].items()
+            }
+            user_params = _to_mapping(optim_cfg.get("optimizer_params"), "optim.optimizer_params")
+            optim_cfg["optimizer_params"] = {**inferred_params, **user_params}
+    opt_params = _to_mapping(optim_cfg.get("optimizer_params"), "optim.optimizer_params")
+    if opt_params.get("lr") is None and fallback_lr is not None:
+        opt_params["lr"] = fallback_lr
+    optim_cfg["optimizer_params"] = opt_params
 
-        if self.warmup_scheduler is None:
-            if not math.isclose(main_last_lrs[0], saved_master_lr, rel_tol=1e-12, abs_tol=1e-15):
-                raise ValueError("Checkpoint main._last_lr disagrees with saved master lr.")
-        elif not warmup_incomplete:
-            if main_last_epoch == 0:
-                assert warmup_last_lr is not None
-                if not math.isclose(saved_master_lr, warmup_last_lr, rel_tol=1e-12, abs_tol=1e-15):
-                    raise ValueError("Checkpoint saved master lr disagrees with completed warmup lr.")
-            elif not math.isclose(main_last_lrs[0], saved_master_lr, rel_tol=1e-12, abs_tol=1e-15):
-                raise ValueError("Checkpoint main._last_lr disagrees with saved master lr.")
-
-    def load_state_dict(self, state_dict: Dict) -> None:
-        """
-        Load scheduler state from a checkpoint dictionary.
-
-        Args:
-            state_dict: Dictionary containing saved scheduler states (from state_dict()).
-        """
-        current_step, resolved_step_on = self._validate_state_dict(state_dict)
-
-        if "warmup" in state_dict and state_dict["warmup"] is not None:
-            if self.warmup_scheduler is not None:
-                self.warmup_scheduler.load_state_dict(state_dict["warmup"])
-
-        if "main" in state_dict and state_dict["main"] is not None:
-            if isinstance(self.main_scheduler, qSafeExprLR):
-                self.main_scheduler._apply_validated_state_dict(state_dict["main"])
-            elif self.main_scheduler is not None:
-                self.main_scheduler.load_state_dict(state_dict["main"])
-
-        self.current_step = current_step
-        self.step_on = resolved_step_on
+    return PlanScheduler(
+        optim_cfg,
+        optimizer,
+        explicit_total_steps=total_steps,
+        explicit_steps_per_epoch=steps_per_epoch,
+        fallback_runner_budget=runner_budget,
+    )

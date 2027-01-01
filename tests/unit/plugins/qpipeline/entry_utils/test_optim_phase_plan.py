@@ -17,10 +17,10 @@ from qqtools.plugins.qpipeline.entry_utils._curve_expr import (
     eval_expr_factor,
     parse_and_canonicalize_expr,
 )
-from qqtools.plugins.qpipeline.entry_utils.phased_optim import (
+from qqtools.plugins.qpipeline.entry_utils.optim_plan import (
     OptimPhase,
-    OptimPhasePlan,
-    compile_optim_phase_plan,
+    OptimPlan,
+    compile_optim_plan,
     format_plan_summary,
     parse_step_literal,
 )
@@ -37,7 +37,7 @@ def config(**overrides):
 
 
 def compile_phases(phases, budget=10, **root):
-    return compile_optim_phase_plan(config(phases=phases, **root), effective_budget=budget)
+    return compile_optim_plan(config(phases=phases, **root), total_steps=budget)
 
 
 def constant(**patch):
@@ -84,28 +84,27 @@ def test_middle_wildcard(budget, stable):
 
 def test_edge_wildcards_and_dual_cap():
     cfg = config(phases={"a": constant(steps="0.29epoch"), "b": constant()})
-    assert compile_optim_phase_plan(cfg, effective_budget=100, steps_per_epoch=100).phases[0].end_step == 28
+    assert compile_optim_plan(cfg, total_steps=100, steps_per_epoch=100).phases[0].end_step == 28
     epoch = math.ceil(10001 / 4)
     budget = min(30000, epoch * 10)
     assert budget == 25010
-    plan = compile_optim_phase_plan(
-        config(phases={"a": constant(), "b": constant(steps="2epoch")}), effective_budget=budget, steps_per_epoch=epoch
+    plan = compile_optim_plan(
+        config(phases={"a": constant(), "b": constant(steps="2epoch")}), total_steps=budget, steps_per_epoch=epoch
     )
     assert [p.end_step for p in plan.phases] == [20008, 25010]
     phases = {
         "a": constant(steps="0.5epoch"),
-        "b": constant(until="2EPOCH"),
+        "b": constant(until="2epoch"),
         "c": constant(steps="0.01epoch"),
         "d": constant(),
     }
-    plan = compile_optim_phase_plan(config(phases=phases), effective_budget=10, steps_per_epoch=3)
+    plan = compile_optim_plan(config(phases=phases), total_steps=10, steps_per_epoch=3)
     assert [p.end_step for p in plan.phases] == [1, 6, 7, 10]
 
 
 @pytest.mark.parametrize(
     "phases",
     [
-        None,
         {},
         [],
         [constant()],
@@ -144,18 +143,14 @@ def test_invalid_phases(phases):
 @pytest.mark.parametrize("key", ["steps", "until"])
 def test_zero_epoch(key):
     with pytest.raises(ValueError, match=f"optim.phases.main.{key}"):
-        compile_optim_phase_plan(
-            config(phases={"main": constant(**{key: "0epoch"})}), effective_budget=1, steps_per_epoch=1
-        )
+        compile_optim_plan(config(phases={"main": constant(**{key: "0epoch"})}), total_steps=1, steps_per_epoch=1)
 
 
 @pytest.mark.parametrize("key", ["steps", "until"])
 @pytest.mark.parametrize("bad_literal", ["01", "00", "00.001k", "01epoch"])
 def test_leading_zero_duration_literals_rejected(key, bad_literal):
     with pytest.raises(ValueError, match=f"optim.phases.main.{key}"):
-        compile_optim_phase_plan(
-            config(phases={"main": constant(**{key: bad_literal})}), effective_budget=10, steps_per_epoch=10
-        )
+        compile_optim_plan(config(phases={"main": constant(**{key: bad_literal})}), total_steps=10, steps_per_epoch=10)
 
 
 @pytest.mark.parametrize(
@@ -165,7 +160,7 @@ def test_leading_zero_duration_literals_rejected(key, bad_literal):
         [],
         {},
         config(scheduler="stable()->cosine(2)"),
-        config(optimizer="rmsprop"),
+        config(optimizer="unknown_opt"),
         config(optimizer=None),
         config(optimizer_params=None),
         config(optimizer_params={}),
@@ -176,15 +171,15 @@ def test_leading_zero_duration_literals_rejected(key, bad_literal):
 )
 def test_invalid_root(root):
     with pytest.raises(ValueError, match="optim"):
-        compile_optim_phase_plan(root, effective_budget=10)
+        compile_optim_plan(root, total_steps=10)
 
 
 @pytest.mark.parametrize("bad", [True, 0, -1, 1.0, "1k", math.inf, math.nan])
 def test_strict_budget_and_epoch(bad):
-    with pytest.raises(ValueError, match="effective_budget"):
-        compile_optim_phase_plan(config(), effective_budget=bad)
+    with pytest.raises(ValueError, match="total_steps"):
+        compile_optim_plan(config(), total_steps=bad)
     with pytest.raises(ValueError, match="steps_per_epoch"):
-        compile_optim_phase_plan(config(), effective_budget=10, steps_per_epoch=bad)
+        compile_optim_plan(config(), total_steps=10, steps_per_epoch=bad)
 
 
 @pytest.mark.parametrize(
@@ -417,7 +412,7 @@ def test_digest_round_trip_and_immutability():
     assert plan.plan_digest != compile_phases({"b": b, "a": a}).plan_digest
     assert plan.plan_digest != compile_phases({"a": a, "b": a}).plan_digest
     data = plan.to_dict()
-    restored = OptimPhasePlan.from_dict(json.loads(json.dumps(data)))
+    restored = OptimPlan.from_dict(json.loads(json.dumps(data)))
     assert restored == plan
     assert data["phases"][0]["optimizer_params"]["betas"] == betas
     for phase in data["phases"]:
@@ -469,7 +464,7 @@ def test_corrupt_serialized_phase(patch):
     data = compile_phases({"a": constant(steps=1), "b": constant()}).to_dict()
     data["phases"][1].update(patch)
     with pytest.raises(ValueError):
-        OptimPhasePlan.from_dict(data)
+        OptimPlan.from_dict(data)
 
 
 @pytest.mark.parametrize(
@@ -480,17 +475,17 @@ def test_serialized_transition_and_linear_anchor(patch, error):
     data = compile_phases({"a": constant(steps=1), "b": {"scheduler": "linear"}}).to_dict()
     data["phases"][1]["optimizer_params"].update(patch)
     with pytest.raises(ValueError, match=error):
-        OptimPhasePlan.from_dict(data)
+        OptimPlan.from_dict(data)
 
 
 def test_corrupt_serialized_structure():
     data = compile_phases({"a": constant()}).to_dict()
     for bad in [None, {}, {"phases": []}, {"phases": {}}, {"phases": [None]}, dict(data, unknown=1)]:
         with pytest.raises(ValueError):
-            OptimPhasePlan.from_dict(bad)
+            OptimPlan.from_dict(bad)
     del data["phases"][0]["ema_decay"]
     with pytest.raises(ValueError):
-        OptimPhasePlan.from_dict(data)
+        OptimPlan.from_dict(data)
 
 
 @pytest.mark.parametrize("optimizer", ["adam", "adamw", "sgd"])
@@ -526,6 +521,8 @@ def test_config_partial_patch():
         "betas": [0.9, 0.999],
         "amsgrad": False,
         "momentum": 0.0,
+        "alpha": 0.99,
+        "centered": False,
     }
     assert OptimPhaseConfig("linear").optimizer_params is None
 
@@ -555,7 +552,10 @@ def test_real_config_schema():
     }
     assert props["scheduler"] == {
         "oneOf": [
-            {"type": "string", "enum": ["constant", "linear", "cosine", "one_minus_sqrt", "expr"]},
+            {
+                "type": "string",
+                "enum": ["constant", "linear", "cosine", "one_minus_sqrt", "expr", "step", "multi_step"],
+            },
             {"$ref": "#/definitions/arrow_scheduler"},
         ]
     }
@@ -576,14 +576,15 @@ def test_real_config_schema():
         "dampening",
         "nesterov",
         "alpha",
+        "centered",
         "ns_steps",
         "ns_dtype",
         "adamw_lr_scale",
     }
     assert root["properties"]["lr"]["minimum"] == 1e-8
-    assert set(patch["properties"]) == set(root["properties"]) - {"alpha"}
+    assert set(patch["properties"]) == set(root["properties"]) | {"centered"}
     assert props["scheduler_params"] == {"type": ["object", "null"]}
-    assert "allOf" in phase and len(phase["allOf"]) == 8
+    assert "allOf" in phase and len(phase["allOf"]) == 11
     assert props["ema_decay"] == {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}
     assert props["reset_optimizer"] == {"type": "boolean"}
     assert props["until"] == {"$ref": "#/properties/phases/additionalProperties/properties/steps"}
@@ -712,16 +713,14 @@ def test_optim_schema_per_curve_conditionals():
 
 def test_epoch_product_overflow_has_phase_path():
     with pytest.raises(ValueError, match=r"optim\.phases\.warm\.steps"):
-        compile_optim_phase_plan(
-            config(phases={"warm": constant(steps="10epoch")}), effective_budget=5, steps_per_epoch=10**308
-        )
+        compile_optim_plan(config(phases={"warm": constant(steps="10epoch")}), total_steps=5, steps_per_epoch=10**308)
 
 
 def test_from_dict_rejects_underflowed_linear_start_factor():
     data = compile_phases({"warm": {"scheduler": "linear"}}, optimizer_params={"lr": 1e308}).to_dict()
     data["phases"][0]["start_lr"] = 1e-300
     with pytest.raises(ValueError, match="start_lr"):
-        OptimPhasePlan.from_dict(data)
+        OptimPlan.from_dict(data)
 
 
 def test_boundary_actions_and_in_place_patches():
@@ -740,7 +739,7 @@ def test_boundary_actions_and_in_place_patches():
     assert plan.phases[5].optimizer_params["nesterov"]
     assert plan.phases[-1].optimizer_params["eps"] == 1e-8
     actions = {3: "reset:adamw", 4: "switch:adamw->sgd", 7: "switch:sgd->adam"}
-    restored = OptimPhasePlan.from_dict(plan.to_dict())
+    restored = OptimPlan.from_dict(plan.to_dict())
     for step in range(plan.budget + 1):
         assert plan.action_at(step) == restored.action_at(step) == actions.get(step, "keep")
 
@@ -794,7 +793,7 @@ def test_expr_curves_values_and_roundtrip(expr, fn):
     data = plan.to_dict()
     assert len(data["phases"][0]) == 10
     assert data["phases"][0]["curve_expr"] == plan.phases[0].curve_expr
-    assert OptimPhasePlan.from_dict(data) == plan
+    assert OptimPlan.from_dict(data) == plan
 
 
 def test_expr_non_unit_entry_zero_anchor_switch_and_one_step():
@@ -1042,7 +1041,7 @@ def test_expr_from_dict_strict_validation_and_nine_key_v154_compat():
             },
         ]
     }
-    restored = OptimPhasePlan.from_dict(golden_v154)
+    restored = OptimPlan.from_dict(golden_v154)
     assert restored.to_dict() == golden_v154
     assert restored.plan_digest == "1076bf5f7e5325fa609b26afae509f1ac0b07f43565536bd07925602b35b9e76"
     for phase in restored.to_dict()["phases"]:
@@ -1052,7 +1051,7 @@ def test_expr_from_dict_strict_validation_and_nine_key_v154_compat():
     bad_non_expr = json.loads(json.dumps(golden_v154))
     bad_non_expr["phases"][0]["curve_expr"] = None
     with pytest.raises(ValueError, match="curve_expr"):
-        OptimPhasePlan.from_dict(bad_non_expr)
+        OptimPlan.from_dict(bad_non_expr)
 
     # Reject missing, non-canonical, unsafe, or endpoint-mismatched curve_expr.
     expr_data = compile_phases({"cool": {"scheduler": "expr", "scheduler_params": {"expr": "1 - u"}}}).to_dict()
@@ -1067,7 +1066,7 @@ def test_expr_from_dict_strict_validation_and_nine_key_v154_compat():
         corrupted = json.loads(json.dumps(expr_data))
         mutate(corrupted)
         with pytest.raises(ValueError):
-            OptimPhasePlan.from_dict(corrupted)
+            OptimPlan.from_dict(corrupted)
 
     # Direct OptimPhase construction also checks non-str curve_expr before cache lookup.
     with pytest.raises(ValueError, match="curve_expr"):
@@ -1110,7 +1109,7 @@ def test_expr_yaml_round_trip_and_bare_scientific_guard(tmp_path):
         )
     )
     loaded = load_yaml(yaml_file)
-    plan = compile_optim_phase_plan(loaded["optim"], effective_budget=20)
+    plan = compile_optim_plan(loaded["optim"], total_steps=20)
     assert plan.phases[0].curve_expr == "1.0 / sqrt(1.0 + 9.0 * u)"
     assert plan.phases[1].curve_expr == "0.001"
     assert plan.phases[1].start_lr == pytest.approx(1e-3 / math.sqrt(10.0) * 1e-3)
@@ -1135,4 +1134,4 @@ def test_expr_yaml_round_trip_and_bare_scientific_guard(tmp_path):
     bare_loaded = load_yaml(bare_yaml)
     assert isinstance(bare_loaded["optim"]["phases"]["bad"]["scheduler_params"]["expr"], float)
     with pytest.raises(ValueError, match="must be a string"):
-        compile_optim_phase_plan(bare_loaded["optim"], effective_budget=10)
+        compile_optim_plan(bare_loaded["optim"], total_steps=10)

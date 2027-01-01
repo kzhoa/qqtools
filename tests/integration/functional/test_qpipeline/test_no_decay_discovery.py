@@ -346,7 +346,7 @@ class TestPrepareOptimizerIntegration:
         assert optimizer.param_groups[0]["weight_decay"] == 0.01
         assert optimizer.param_groups[1]["weight_decay"] == 0.0
 
-    def test_zero_weight_decay_single_group(self, monkeypatch):
+    def test_zero_weight_decay_preserves_plan_two_group_layout(self, monkeypatch):
         import qqtools as qt
         from qqtools.plugins.qpipeline.entry_utils.optimizer import prepare_optimizer
 
@@ -354,7 +354,8 @@ class TestPrepareOptimizerIntegration:
         args = self._make_args(weight_decay=0.0)
         model = ModelWithNoDecayNorm()
         optimizer = prepare_optimizer(args, model)
-        assert len(optimizer.param_groups) == 1
+        assert len(optimizer.param_groups) == 2
+        assert all(g["weight_decay"] == 0.0 for g in optimizer.param_groups)
 
     def test_rank_zero_logging(self, monkeypatch, capsys):
         import qqtools as qt
@@ -430,9 +431,10 @@ def test_adamw_omitted_weight_decay_defaults_to_zero(monkeypatch, model_cls):
     model = model_cls()
     optimizer = prepare_optimizer(args, model)
 
-    assert len(optimizer.param_groups) == 1
+    expected_groups = 2 if model_cls is ModelWithNoDecayNorm else 1
+    assert len(optimizer.param_groups) == expected_groups
     assert optimizer.defaults["weight_decay"] == 0.0
-    assert optimizer.param_groups[0]["weight_decay"] == 0.0
+    assert all(g["weight_decay"] == 0.0 for g in optimizer.param_groups)
 
     # Zero-gradient step must leave non-zero parameters untouched (PyTorch AdamW default 0.01 would decay them).
     before = [p.detach().clone() for p in model.parameters()]
@@ -446,8 +448,8 @@ def test_adamw_omitted_weight_decay_defaults_to_zero(monkeypatch, model_cls):
 def test_prepare_optimizer_unwraps_compiled_model_and_matches_phased_hash(monkeypatch):
     import qqtools as qt
     from qqtools.plugins.qpipeline.entry_utils.no_decay import compute_optimizer_param_group_names_hash
+    from qqtools.plugins.qpipeline.entry_utils.optim_plan import ParamGroupLayout
     from qqtools.plugins.qpipeline.entry_utils.optimizer import prepare_optimizer
-    from qqtools.plugins.qpipeline.entry_utils.phased_optim import ParamGroupLayout
 
     monkeypatch.setattr(qt.qdist, "get_rank", lambda: 0)
     logical_model = ModelWithNoDecayNorm()

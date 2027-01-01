@@ -20,9 +20,12 @@ from ._validators import (
 
 # Supported standard schedulers in qConfig specification
 LR_SCHEDULER_PARAMS = {
+    "constant": [],
+    "linear": ["start_factor", "end_factor", "eta_min"],
     "cosine": ["T_max", "eta_min"],
+    "one_minus_sqrt": ["eta_min"],
     "step": ["step_size", "gamma"],
-    "plateau": ["mode", "factor", "patience", "threshold", "min_lr", "target"],
+    "plateau": ["mode", "factor", "patience", "threshold", "threshold_mode", "cooldown", "min_lr", "eps", "target"],
     "multi_step": ["milestones", "gamma"],
     "expr": ["expr", "T_max"],
 }
@@ -31,20 +34,28 @@ LR_SCHEDULER_PARAMS = {
 LR_SCHEDULER_DEFAULTS = {
     "global": {
         "gamma": 0.1,
-        "eta_min": 1.0e-6,
+        "eta_min": 0.0,
         "min_lr": 1.0e-6,
         "factor": 0.8,
         "patience": 10,
         "threshold": 1.0e-4,
     },
-    "cosine": {
-        "T_max": 100,
+    "constant": {},
+    "linear": {
+        "start_factor": 1.0,
+        "end_factor": None,
+        "eta_min": None,
     },
+    "cosine": {},
+    "one_minus_sqrt": {},
     "step": {
         "step_size": 30,
     },
     "plateau": {
         "mode": "min",
+        "threshold_mode": "rel",
+        "cooldown": 0,
+        "eps": 1.0e-8,
         "target": "val_metric",
     },
     "multi_step": {
@@ -52,16 +63,18 @@ LR_SCHEDULER_DEFAULTS = {
     },
     "expr": {
         "expr": "1 / sqrt(1 + 9 * u)",
-        "T_max": 100,
     },
 }
 
 SCHEDULER_DESCRIPTIONS = {
-    "cosine": "Cosine annealing: lr decays from initial value to eta_min within T_max steps",
+    "constant": "Constant LR: keeps learning rate constant across the training budget",
+    "linear": "Linear schedule: interpolates from start_factor * lr to end_factor * lr or eta_min",
+    "cosine": "Cosine annealing: lr decays to eta_min over optional T_max (defaults to remaining budget)",
+    "one_minus_sqrt": "One-minus-sqrt decay: lr decays by 1 - sqrt(t / T) down to eta_min",
     "step": "Step decay: lr multiplies by gamma every step_size steps",
     "plateau": "Reduce LR on plateau: lr multiplies by factor when metric plateaus for patience checks",
     "multi_step": "Multi-step decay: adjust lr at specified milestone steps",
-    "expr": "Safe AST expression decay: lr multiplies by f(u) over u = min(step, T_max) / T_max in [0, 1]",
+    "expr": "Safe AST expression decay: lr multiplies by f(u) over u in [0, 1] (T_max defaults to remaining budget)",
 }
 
 WARMUP_DEFAULTS = {
@@ -69,8 +82,7 @@ WARMUP_DEFAULTS = {
     "warmup_factor": 0.01,
 }
 
-STEP_ON_CHOICES = ("optimizer_step", "valid_end")
-PHASED_SUPPORTED_OPTIMIZERS = frozenset({"adamw", "adam", "sgd", "hybrid_muon"})
+PHASED_SUPPORTED_OPTIMIZERS = frozenset({"adamw", "adam", "sgd", "rmsprop", "hybrid_muon"})
 
 
 def parse_scheduler_input(
@@ -89,15 +101,17 @@ def parse_scheduler_input(
             raise ValueError("milestones must be a non-empty comma-separated list.")
         return [parse_step_value(item, can_be_zero=False, can_use_epoch_suffix=can_use_epoch_suffix) for item in items]
     if param_name == "gamma":
-        return parse_finite_float(value, min_value=0.0, max_value=1.0)
+        return parse_finite_float(value, exclusive_min=0.0)
     if param_name == "factor":
         return parse_finite_float(value, exclusive_min=0.0, exclusive_max=1.0)
-    if param_name in ("eta_min", "threshold", "min_lr"):
+    if param_name in ("eta_min", "threshold", "min_lr", "eps", "start_factor", "end_factor"):
         return parse_finite_float(value, min_value=0.0)
-    if param_name == "patience":
-        return parse_int(value, min_value=1)
+    if param_name in ("patience", "cooldown"):
+        return parse_int(value, min_value=0)
     if param_name == "mode":
         return parse_enum(value, ("min", "max"))
+    if param_name == "threshold_mode":
+        return parse_enum(value, ("rel", "abs"))
     if param_name == "target":
         return parse_enum(value, SCORE_TARGET_CHOICES)
     if param_name == "expr":
@@ -139,8 +153,7 @@ def _prompt_schedule_mode(*, optimizer: str | None, can_use_phased: bool) -> str
         if lowered == "phased" and can_use_phased:
             if optimizer is not None and optimizer.lower() not in PHASED_SUPPORTED_OPTIMIZERS:
                 print_formatted_text(
-                    f"❌ Phased optimization supports only adamw, adam, sgd, or hybrid_muon "
-                    f"(current optimizer: {optimizer!r}). Choose 'standard' or 'none'."
+                    f"❌ Phased optimization does not support optimizer {optimizer!r}. Choose 'standard' or 'none'."
                 )
                 continue
             return "phased"
@@ -155,8 +168,7 @@ def prompt_lr_scheduler_params(
     """Interactive prompt for learning rate scheduler and warmup parameters.
 
     Args:
-        optimizer: Optional root optimizer name used to gate phased optimization
-            (phased mode does not support ``rmsprop``).
+        optimizer: Optional root optimizer name for phased optimization checks.
         templates_out: Optional list owned by ``main.py`` collecting symbolic
             template IDs to render as commented YAML blocks.
 
@@ -197,25 +209,13 @@ def prompt_lr_scheduler_params(
 
     params: dict = {}
 
-    # Prompt step_on BEFORE step-count parameters so epoch-suffix validation knows the active policy
+    # Declarative schedulers always step on optimizer_step; plateau always steps on valid_end
     if scheduler == "plateau":
         params["step_on"] = "valid_end"
         print_formatted_text("  ✓ step_on is fixed to valid_end for plateau scheduler.")
     else:
-        step_on_completer = WordCompleter(STEP_ON_CHOICES)
-        while True:
-            value = prompt(
-                "  step_on [optimizer_step/valid_end] (default: optimizer_step): ",
-                completer=step_on_completer,
-            ).strip()
-            if not value:
-                params["step_on"] = "optimizer_step"
-                break
-            try:
-                params["step_on"] = parse_enum(value, STEP_ON_CHOICES)
-                break
-            except ValueError as exc:
-                print_formatted_text(f"  ❌ Invalid step_on. {exc}")
+        params["step_on"] = "optimizer_step"
+        print_formatted_text("  ✓ step_on is fixed to optimizer_step for declarative schedulers.")
 
     can_use_epoch_suffix = params["step_on"] == "optimizer_step"
 
@@ -224,16 +224,22 @@ def prompt_lr_scheduler_params(
     )
 
     for param_name in LR_SCHEDULER_PARAMS[scheduler]:
+        if scheduler == "linear" and param_name == "eta_min" and "end_factor" in params:
+            continue
         completer = None
         if param_name == "mode":
             completer = WordCompleter(["min", "max"])
+        elif param_name == "threshold_mode":
+            completer = WordCompleter(["rel", "abs"])
         elif param_name == "target":
             completer = WordCompleter(SCORE_TARGET_CHOICES)
 
         while True:
             default_value = default_values.get(param_name)
             prompt_msg = f"  {param_name}"
-            if param_name in ("T_max", "step_size", "milestones") and can_use_epoch_suffix:
+            if param_name == "T_max":
+                prompt_msg += " (steps, e.g. '10epoch', or blank for remaining budget)"
+            elif param_name in ("step_size", "milestones") and can_use_epoch_suffix:
                 prompt_msg += f" (steps or e.g. '2epoch', default: {default_value})"
             elif param_name == "min_lr" and scheduler == "plateau":
                 prompt_msg += f" (preset: {default_value}; omitted runtime default is 0)"
@@ -241,11 +247,14 @@ def prompt_lr_scheduler_params(
                 prompt_msg += f" [{'/'.join(SCORE_TARGET_CHOICES)}] (default: {default_value})"
             elif default_value is not None:
                 prompt_msg += f" (default: {default_value})"
+            else:
+                prompt_msg += " (optional, blank to omit)"
             prompt_msg += ": "
 
             value = prompt(prompt_msg, completer=completer).strip()
-            if not value and default_value is not None:
-                params[param_name] = list(default_value) if isinstance(default_value, list) else default_value
+            if not value:
+                if default_value is not None:
+                    params[param_name] = list(default_value) if isinstance(default_value, list) else default_value
                 break
 
             try:

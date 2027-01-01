@@ -384,7 +384,7 @@ in-loop `RunningAgent._evaluate_loader`):
 | `total_batches` | Rank-local epoch `len(train_loader)` | Rank-local prepared loader `len`, or `None` if unsized standalone loader | Same as eval |
 | `epoch` | 0-based current epoch (`int`) | `None` | `None` |
 | `global_step` | Pre-step completed optimizer updates (`int`) | `None` | `None` |
-| `optim_phase` | `OptimPhaseInfo(index, name)` in phased mode, else `None` | `None` | `None` |
+| `optim_phase` | `OptimPhaseInfo(index, name)` for all declarative `OptimPlan` runs (`warmup`/`main`/`hold`, `{stage}`, `phase_{i}_{verb}`, `{stage}_{i}_{verb}`); `None` for metric-driven plateau and Python-injected runtimes | `None` | `None` |
 
 The keyword parameter name `ctx` is reserved for framework injection on `batch_forward`
 and `batch_loss`. The runner inspects signatures during initialization (never on the
@@ -524,4 +524,4 @@ changes.
 
 ## Configuration and phased optimization
 
-`$BASE` inherits configuration files (duplicate explicit keys within the same YAML mapping are rejected on qConfig load); `log_dir` selects the logs, checkpoints, and metrics location; `ckp_file` selects a checkpoint. See the [configuration specification](../../../../docs/spec/qconfig.md) for supported fields, dtype/EMA settings, and [phased optimization](../../../../docs/spec/qconfig.md#phased-optimization) (including stage-local WSD arrow DSL under `optim.phases.<stage>.scheduler` and optimizer switching for `adamw`, `adam`, `sgd`, and `hybrid_muon`). Applications needing custom batch dtype conversion can perform it in `pre_batch_forward`.
+`$BASE` inherits configuration files (duplicate explicit keys within the same YAML mapping are rejected on qConfig load); `log_dir` selects the logs, checkpoints, and metrics location; `ckp_file` selects a checkpoint (in `1.6.0`, every checkpoint records `qqtools_version`, `optim_runtime_kind`, and `optim_plan_state` for plan runs). See the [configuration specification](../../../../docs/spec/qconfig.md) for supported fields, dtype/EMA settings, and [phased optimization](../../../../docs/spec/qconfig.md#phased-optimization) (unified `OptimPlan` lowering for top-level shorthand, arrow DSL, and `optim.phases`, supporting `adamw`, `adam`, `sgd`, `rmsprop`, and `hybrid_muon`). Applications needing custom batch dtype conversion can perform it in `pre_batch_forward`.

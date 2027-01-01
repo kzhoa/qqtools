@@ -24,12 +24,12 @@ prepare_loss = LazyImport("qqtools.plugins.qpipeline.entry_utils.loss", "prepare
 prepare_scheduler = LazyImport("qqtools.plugins.qpipeline.entry_utils.scheduler", "prepare_scheduler")
 
 _lazy_export(
-    ".entry_utils.phased_optim",
+    ".entry_utils.optim_plan",
     "OptimPhase",
-    "OptimPhasePlan",
+    "OptimPlan",
     "ParamGroupLayout",
-    "compile_optim_phase_plan",
-    "OptimPhaseController",
+    "compile_optim_plan",
+    "OptimController",
 )
 _lazy_export(".qpipeline", "qPipeline")
 _lazy_export(".task.qtask", "PotentialTaskBase", "qTaskBase")

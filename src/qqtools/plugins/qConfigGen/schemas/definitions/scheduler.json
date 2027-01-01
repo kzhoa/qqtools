@@ -4,7 +4,11 @@
     "definitions": {
         "epoch_suffix": {
             "type": "string",
-            "pattern": "^\\s*(?:0*[1-9][0-9]*(?:\\.[0-9]+)?|0+\\.0*[1-9][0-9]*)epoch\\s*$"
+            "pattern": "^(?:[1-9][0-9]*(?:\\.[0-9]+)?|0\\.0*[1-9][0-9]*)epoch$"
+        },
+        "step_literal": {
+            "type": "string",
+            "pattern": "^(?:[1-9][0-9]*(?:\\.[0-9]+)?|0\\.0*[1-9][0-9]*)[kKmM]$"
         },
         "step_on_non_plateau": {
             "type": [
@@ -13,7 +17,6 @@
             ],
             "enum": [
                 "optimizer_step",
-                "valid_end",
                 null
             ],
             "default": "optimizer_step"
@@ -29,6 +32,60 @@
             ],
             "default": "valid_end"
         },
+        "constant": {
+            "type": "object",
+            "properties": {
+                "step_on": {
+                    "$ref": "#/definitions/step_on_non_plateau"
+                }
+            },
+            "additionalProperties": false,
+            "description": "Constant LR schedule parameters"
+        },
+        "linear": {
+            "type": "object",
+            "properties": {
+                "start_factor": {
+                    "type": "number",
+                    "minimum": 0,
+                    "default": 1.0
+                },
+                "end_factor": {
+                    "type": "number",
+                    "minimum": 0
+                },
+                "eta_min": {
+                    "type": "number",
+                    "minimum": 0
+                },
+                "step_on": {
+                    "$ref": "#/definitions/step_on_non_plateau"
+                }
+            },
+            "not": {
+                "required": [
+                    "end_factor",
+                    "eta_min"
+                ]
+            },
+            "additionalProperties": false,
+            "description": "Linear LR schedule parameters"
+        },
+        "one_minus_sqrt": {
+            "type": "object",
+            "properties": {
+                "eta_min": {
+                    "type": "number",
+                    "minimum": 0,
+                    "default": 0
+                },
+                "step_on": {
+                    "$ref": "#/definitions/step_on_non_plateau"
+                }
+            },
+            "additionalProperties": false,
+            "description": "One-minus-sqrt LR schedule parameters"
+        },
         "step": {
             "type": "object",
             "properties": {
@@ -40,39 +97,20 @@
                             "default": 30
                         },
                         {
+                            "$ref": "#/definitions/step_literal"
+                        },
+                        {
                             "$ref": "#/definitions/epoch_suffix"
                         }
                     ]
                 },
                 "gamma": {
                     "type": "number",
-                    "minimum": 0,
-                    "maximum": 1,
+                    "exclusiveMinimum": 0,
                     "default": 0.1
                 },
                 "step_on": {
                     "$ref": "#/definitions/step_on_non_plateau"
-                }
-            },
-            "required": [
-                "step_size"
-            ],
-            "if": {
-                "properties": {
-                    "step_on": {
-                        "const": "valid_end"
-                    }
-                },
-                "required": [
-                    "step_on"
-                ]
-            },
-            "then": {
-                "properties": {
-                    "step_size": {
-                        "type": "integer",
-                        "minimum": 1
-                    }
                 }
             },
             "additionalProperties": false,
@@ -90,6 +128,9 @@
                                 "minimum": 1
                             },
                             {
+                                "$ref": "#/definitions/step_literal"
+                            },
+                            {
                                 "$ref": "#/definitions/epoch_suffix"
                             }
                         ]
@@ -103,8 +144,7 @@
                 },
                 "gamma": {
                     "type": "number",
-                    "minimum": 0,
-                    "maximum": 1,
+                    "exclusiveMinimum": 0,
                     "default": 0.1
                 },
                 "step_on": {
@@ -114,28 +154,6 @@
             "required": [
                 "milestones"
             ],
-            "if": {
-                "properties": {
-                    "step_on": {
-                        "const": "valid_end"
-                    }
-                },
-                "required": [
-                    "step_on"
-                ]
-            },
-            "then": {
-                "properties": {
-                    "milestones": {
-                        "type": "array",
-                        "items": {
-                            "type": "integer",
-                            "minimum": 1
-                        },
-                        "minItems": 1
-                    }
-                }
-            },
             "additionalProperties": false,
             "description": "MultiStepLR scheduler parameters"
         },
@@ -145,14 +163,20 @@
                 "T_max": {
                     "oneOf": [
                         {
+                            "type": "null"
+                        },
+                        {
                             "type": "integer",
-                            "minimum": 1,
-                            "default": 100
+                            "minimum": 1
+                        },
+                        {
+                            "$ref": "#/definitions/step_literal"
                         },
                         {
                             "$ref": "#/definitions/epoch_suffix"
                         }
-                    ]
+                    ],
+                    "description": "Optional cosine decay horizon (omit or null to default to remaining budget R)"
                 },
                 "eta_min": {
                     "type": "number",
@@ -161,27 +185,6 @@
                 },
                 "step_on": {
                     "$ref": "#/definitions/step_on_non_plateau"
-                }
-            },
-            "required": [
-                "T_max"
-            ],
-            "if": {
-                "properties": {
-                    "step_on": {
-                        "const": "valid_end"
-                    }
-                },
-                "required": [
-                    "step_on"
-                ]
-            },
-            "then": {
-                "properties": {
-                    "T_max": {
-                        "type": "integer",
-                        "minimum": 1
-                    }
                 }
             },
             "additionalProperties": false,
@@ -206,7 +209,7 @@
                 },
                 "patience": {
                     "type": "integer",
-                    "minimum": 1,
+                    "minimum": 0,
                     "default": 10
                 },
                 "threshold": {
@@ -214,10 +217,28 @@
                     "minimum": 0,
                     "default": 1e-4
                 },
+                "threshold_mode": {
+                    "type": "string",
+                    "enum": [
+                        "rel",
+                        "abs"
+                    ],
+                    "default": "rel"
+                },
+                "cooldown": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "default": 0
+                },
                 "min_lr": {
                     "type": "number",
                     "minimum": 0,
                     "default": 0
+                },
+                "eps": {
+                    "type": "number",
+                    "minimum": 0,
+                    "default": 1e-8
                 },
                 "target": {
                     "type": [
@@ -256,46 +277,42 @@
                 "T_max": {
                     "oneOf": [
                         {
+                            "type": "null"
+                        },
+                        {
                             "type": "integer",
-                            "minimum": 1,
-                            "default": 100
+                            "minimum": 1
+                        },
+                        {
+                            "$ref": "#/definitions/step_literal"
                         },
                         {
                             "$ref": "#/definitions/epoch_suffix"
                         }
-                    ]
+                    ],
+                    "description": "Optional expression decay horizon (omit or null to default to remaining budget R)"
                 },
                 "step_on": {
                     "$ref": "#/definitions/step_on_non_plateau"
                 }
             },
             "required": [
-                "expr",
-                "T_max"
+                "expr"
             ],
-            "if": {
-                "properties": {
-                    "step_on": {
-                        "const": "valid_end"
-                    }
-                },
-                "required": [
-                    "step_on"
-                ]
-            },
-            "then": {
-                "properties": {
-                    "T_max": {
-                        "type": "integer",
-                        "minimum": 1
-                    }
-                }
-            },
             "additionalProperties": false,
-            "description": "qSafeExprLR scheduler parameters"
+            "description": "Expression LR scheduler parameters"
         }
     },
-    "oneOf": [
+    "anyOf": [
+        {
+            "$ref": "#/definitions/constant"
+        },
+        {
+            "$ref": "#/definitions/linear"
+        },
+        {
+            "$ref": "#/definitions/one_minus_sqrt"
+        },
         {
             "$ref": "#/definitions/step"
         },

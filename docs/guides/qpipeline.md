@@ -201,7 +201,7 @@ optimizer = HybridMuon(
 
 `NonFiniteGradientError(FloatingPointError)` is the sole exception granting the optimizer's pre-write zero-mutation guarantee: when all participating parameters and existing optimizer states are finite while at least one participating gradient is non-finite, `step()` leaves parameters, state keys/tensors, step counters, and group metadata untouched. All other exceptions (`FloatingPointError` for existing parameter/state corruption or post-write arithmetic failures, `ValueError` for contract violations, OOM, etc.) carry no rollback guarantee—discard the session and recover from checkpoint. `qpipeline` remains fail-closed; standalone DDP callers wishing to skip bad-gradient steps must coordinate a global finite check *before* any rank enters `step()`.
 
-`hybrid_muon` is also supported in `optim.phases` and arrow-DSL schedules, including in-place `ns_dtype` / `adamw_lr_scale` changes and clean switches to or from `adamw`, `adam`, or `sgd`.
+`hybrid_muon` and `rmsprop` are also supported in `optim.phases` and arrow-DSL schedules, including in-place `hybrid_muon` `ns_dtype` / `adamw_lr_scale` changes and clean switches to or from `adamw`, `adam`, `sgd`, or `rmsprop` (for `rmsprop`, toggling `momentum` between `0` and `> 0` or toggling `centered` requires `reset_optimizer: true`).
 
 ## Phased Optimization & Checkpoint Forking
 
@@ -252,16 +252,18 @@ optim:
 
 Stage-local arrow DSL lowers directly to flat leaves (`{stage}_{index}_{verb}`, such as `stage1_0_warmup`, `stage1_1_stable`, `stage1_2_cosine`, `stage2_0_stable`, `stage2_1_cosine`). It produces the same `plan_digest` and supports bidirectional checkpoint `resume` and `fork` with the equivalent flat `optim.phases` mapping. Do not pass `scheduler_params` alongside a stage-local arrow DSL string (even `{}` or `null`). When a stage omits outer `steps` and `until`, an all-explicit inner DSL derives `Fixed(sum(inner))` automatically, while a stage containing `stable()` fills the remaining global budget (at most one unresolved stage globally).
 
-For a standalone loop with the first schedule, use the public controller API.
+For a standalone loop with the first schedule, use the unified `OptimPlan` / `OptimController` API (or `prepare_scheduler(args, optimizer, batches_per_epoch=0, *, total_steps=None)` when managing a standalone optimizer; `qWarmupScheduler` has been removed in `1.6.0`).
 
 ```python
-from qqtools.plugins.qpipeline import OptimPhaseController, ParamGroupLayout, compile_optim_phase_plan
+from qqtools.plugins.qpipeline import OptimController, ParamGroupLayout, compile_optim_plan
 
-plan = compile_optim_phase_plan(optim, effective_budget=10000)
-controller = OptimPhaseController.from_fresh(plan, ParamGroupLayout.from_model(model))
+plan = compile_optim_plan(optim, total_steps=10000)
+controller = OptimController.from_fresh(plan, ParamGroupLayout.from_model(model))
 ```
 
-Call `controller.zero_grad()` before accumulation, then `controller.step()` after backpropagation and `controller.after_update()` after each completed update (including EMA). With EMA, pass a `set_ema_decay` callback to `from_fresh`. Read `controller.phase_index` or `controller.phase_name` when tracking the active phase in a standalone loop.
+Call `controller.zero_grad()` before accumulation, then `controller.step()` after backpropagation and `controller.step_once()` (or `controller.after_update(completed_steps=step)`) after each completed update (including EMA). With EMA, pass a `set_ema_decay` callback to `from_fresh`. Read `controller.phase_index` or `controller.phase_name` when tracking the active phase in a standalone loop.
+
+For direct Python composition, the standard 3-line pattern `opt = prepare_optimizer(args, model); sched = prepare_scheduler(args, opt); train_runner(..., optimizer=opt, scheduler=sched, args=args)` adopts declarative `PlanScheduler` runs into the `"plan"` runtime (preserving full `optim.phases`, EMA decay, and bidirectional fork compatibility with pure YAML runs) and runs `PlateauPolicy` or custom PyTorch schedulers under the `"bound"` runtime. For third-party schedulers, bind `scheduler_step_on` explicitly to `"optimizer_step"` or `"valid_end"` (`ReduceLROnPlateau` / `PlateauPolicy` require `"valid_end"`), and set `scheduler_target` to a valid `ScoreTarget` key (or `None` to leave it unspecified). In standalone loops using `PlateauPolicy` with warmup, call `policy.apply_warmup_step(completed_steps)` after each optimizer update and pass `completed_steps=...` to `policy.step(metric, completed_steps=...)`.
 
 In `qpipeline`, tasks that need stage- or phase-aware forward logic or loss switching (for example, `create_graph` toggles during forward or `SmoothL1` during warmup/stable and `L1` during `cooldown`) should opt into the unified read-only `BatchContext` on `batch_forward` and/or `batch_loss`:
 
@@ -300,7 +302,7 @@ class PhasedLossPipeline(qPipeline):
 
 Under DDP with `find_unused_parameters=False`, keep `batch_forward(..., *, ctx)` parameter-graph-preserving across ranks (conditional skipping of parameterized branches requires downstream DDP/model handling).
 
-Use explicit leaf-name mappings in `BatchContext` tasks when matching by phase name: flat `optim.phases` uses the declared phase names, top-level arrow DSL generates `phase_{i}_{verb}`, and stage-local arrow DSL generates `{stage}_{i}_{verb}` (avoid fragile prefix regexes). For example:
+Use explicit leaf-name mappings in `BatchContext` tasks when matching by phase name: top-level shorthand schedules emit `warmup`, `main`, and `hold`; flat `optim.phases` uses the declared phase names; top-level arrow DSL generates `phase_{i}_{verb}`; and stage-local arrow DSL generates `{stage}_{i}_{verb}` (avoid fragile prefix regexes). In all declarative `OptimPlan` runs, `ctx.optim_phase` is populated during `Stage.TRAIN` and masked to `None` during evaluation and inference. For example:
 
 ```python
 LOSS_BY_PHASE = {
@@ -316,9 +318,9 @@ Because `batch_metric` and `post_metrics_to_value` remain phase-independent, tas
 
 In the runner, read `RunningAgent.optimizer` when needed. This read-only property follows optimizer replacements.
 
-**Operational compatibility (L0, `v1.5.6` → next release)**: upgrade is package-only (`pip install --upgrade qqtools`), with zero migration command and no required interruption for existing runs. Native-optimizer (`adamw`/`adam`/`sgd`) stage-local arrow DSL writes the unchanged `optim_phase_state.version == 1` schema (9-key built-in / 10-key `expr` serialization and name-agnostic `plan_digest`). Rolling back a native-optimizer stage-local arrow DSL checkpoint to `v1.5.6` requires only rewriting the config to equivalent flat `optim.phases` (no checkpoint migration). Checkpoints produced by `hybrid_muon` (standard or phased) require a release supporting `hybrid_muon` — training-state rollback to earlier releases such as `v1.5.6` is unsupported (earlier readers reject phased `hybrid_muon` checkpoints, and may silently accept incompatible standard checkpoints into native optimizers). Use weight-only `init_file` to initialize weights on an older release. Native-optimizer plans compiled to `constant`, `linear`, or `cosine` also remain bidirectionally checkpoint-compatible with `v1.5.4` (rolling back arrow-DSL `linear(...)` to `v1.5.4` requires structured `optim.phases` with explicit `eta_min`, and `v1.5.4` rejects checkpoints containing `one_minus_sqrt` or `expr` fail-fast). Homogeneous package versions are required within each DDP process group. Invalid non-arrow root `optim.scheduler` strings alongside `optim.phases` and duplicate explicit keys within the same qConfig YAML mapping now fail fast.
+**`1.6.0` checkpoint contract (clean break)**: All declarative YAML schedules (`null`/`constant`, `cosine`, `linear`, `one_minus_sqrt`, `expr`, `step`, `multi_step`, arrow DSL, and `optim.phases`) lower through `compile_optim_plan(...)` into one flat immutable `OptimPlan` executed by `OptimController` (with `cosine` and `expr` `T_max` optional, defaulting to remaining post-warmup budget `R = B - W`). Every `1.6.0` checkpoint records top-level `qqtools_version` (`__version__`, provenance/diagnostics only—never hard-blocks compatible patch upgrades), uniform `optim_runtime_kind` (`"plan"` | `"bound"`), single-clock `state`, and flat `optimizer_state_dict`, with `optim_plan_state` (`param_group_names_hash`, `plan`, plus `hybrid_layout_hash` when `hybrid_muon` is used; no internal `version` or duplicate `completed_steps` field) for plan runs. `1.6.0` rejects `<1.6.0` training checkpoints (missing `optim_runtime_kind`) before mutating model or optimizer state. **Operational compatibility & recovery**: explicit owner-approved **L3** clean break for `qpipeline` `1.6.0` training-state checkpoints; supported source versions: `1.6.0+` (structural validation with `qqtools_version` provenance); mixed-version range: homogeneous versions required within a DDP job; normal/recovery path: finish in-flight `1.5.x` training runs on `1.5.6` or initialize fresh `1.6.0` runs from legacy checkpoints via weight-only `init_file`; workload continuity / interruption budget: `qpipeline` training runs drain before upgrading to `1.6.0`, while `qexp` daemon/supervision protocol is unchanged (**L0** unaffected).
 
-The WSD arrow DSL supports five flat verbs (`warmup`, `stable`, `linear`, `cosine`, `one_minus_sqrt`). For custom fixed-budget curves, use structured `optim.phases` with `scheduler: expr` (e.g. `expr: "1 / sqrt(1 + 9 * u)"`, zero `eval()`), and inspect the `entry` column in the startup `format_plan_summary()` table for boundary jumps. Standalone standard-mode `scheduler: expr` (`expr` + `T_max`) shares the same safe AST `u in [0, 1]` curve syntax as `optim.phases` `expr`. See the [phase rules](../spec/qconfig.md#phased-optimization) and [fork constraints](../spec/qconfig.md#resume_mode-checkpoint-restore).
+The WSD arrow DSL supports five flat verbs (`warmup`, `stable`, `linear`, `cosine`, `one_minus_sqrt`). For custom fixed-budget curves or discrete `step`/`multi_step` schedules inside multi-stage runs, use structured `optim.phases` (e.g. `scheduler: expr` with `expr: "1 / sqrt(1 + 9 * u)"`, zero `eval()`), and inspect the `entry` column in the startup `format_plan_summary()` table for boundary jumps. Standalone top-level `scheduler: expr` (`expr` + optional `T_max`) shares the same safe AST `u in [0, 1]` curve syntax as `optim.phases` `expr` and steps strictly on `optimizer_step`. See the [phase rules](../spec/qconfig.md#phased-optimization) and [fork constraints](../spec/qconfig.md#resume_mode-checkpoint-restore).
 
 ## How qEMA copies a model
 

@@ -12,16 +12,17 @@ from torch.utils.data import DataLoader, TensorDataset
 import qqtools as qt
 from qqtools.plugins.qpipeline import (
     BatchContext,
-    OptimPhaseController,
+    OptimController,
     OptimPhaseInfo,
     ParamGroupLayout,
     Stage,
-    compile_optim_phase_plan,
+    compile_optim_plan,
     qTaskBase,
 )
 from qqtools.plugins.qpipeline.entry_utils.qema import qEMA
 from qqtools.plugins.qpipeline.runner.agent import RunningAgent
 from qqtools.plugins.qpipeline.runner.runner import train_runner
+from qqtools.plugins.qpipeline.runner.runner_utils.optim_runtime import PlanRuntime
 from qqtools.plugins.qpipeline.runner.runner_utils.types import RunConfig, RunMode, RunningState
 
 
@@ -34,6 +35,7 @@ def _make_dataset(size: int = 14) -> TensorDataset:
 
 class _PhasedLossTask(qTaskBase):
     LOSS_BY_PHASE = {
+        "main": "smooth_l1",
         "warmup": "smooth_l1",
         "stable": "smooth_l1",
         "decay": "l1",
@@ -276,9 +278,9 @@ def test_standard_mode_passes_none_optim_phase(tmp_path):
         print_freq=100,
     )
     assert [(ctx.epoch, ctx.global_step, ctx.batch_index, ctx.optim_phase) for ctx, _ in task.records] == [
-        (0, 0, 0, None),
-        (0, 1, 1, None),
-        (0, 2, 2, None),
+        (0, 0, 0, OptimPhaseInfo(index=0, name="main")),
+        (0, 1, 1, OptimPhaseInfo(index=0, name="main")),
+        (0, 2, 2, OptimPhaseInfo(index=0, name="main")),
     ]
 
 
@@ -287,21 +289,21 @@ def test_direct_running_agent_with_controller_fresh_restored_and_step_mismatch()
         "warmup": {"scheduler": "constant", "steps": 2},
         "decay": {"scheduler": "constant", "steps": 2},
     }
-    plan = compile_optim_phase_plan(
+    plan = compile_optim_plan(
         {"optimizer": "adamw", "optimizer_params": {"lr": 0.05}, "phases": phases},
-        effective_budget=4,
+        total_steps=4,
     )
 
     # Fresh direct RunningAgent gets accurate optim_phase without train_runner.
     model = _fresh_model()
     groups = ParamGroupLayout.from_model(model)
-    controller = OptimPhaseController.from_fresh(plan, groups)
+    controller = OptimController.from_fresh(plan, groups)
     task = _PhasedLossTask(size=8, batch_size=2)
     agent = RunningAgent(
         model=model,
         task=task,
         loss_fn=_loss_dict(),
-        optim_updates=controller,
+        optim_runtime=PlanRuntime(controller),
         config=RunConfig(run_mode=RunMode.STEP, max_steps=4, eval_interval=10, device=torch.device("cpu")),
         device=torch.device("cpu"),
     )
@@ -316,17 +318,17 @@ def test_direct_running_agent_with_controller_fresh_restored_and_step_mismatch()
     # Restored controller at step 2 with matching RunningState starts directly in decay.
     model2 = _fresh_model()
     groups2 = ParamGroupLayout.from_model(model2)
-    fresh2 = OptimPhaseController.from_fresh(plan, groups2)
-    for _ in range(2):
+    fresh2 = OptimController.from_fresh(plan, groups2)
+    for step_idx in range(1, 3):
         fresh2.zero_grad()
         model2(torch.ones(2, 4, dtype=torch.double)).sum().backward()
         fresh2.step()
-        fresh2.after_update()
-    restored = OptimPhaseController.from_checkpoint(
+        fresh2.after_update(step_idx)
+    restored = OptimController.from_checkpoint(
         plan,
         groups2,
         optimizer_state=copy.deepcopy(fresh2.optimizer.state_dict()),
-        phase_state=fresh2.phase_state_dict(),
+        plan_state=fresh2.plan_state_dict(),
         global_step=2,
     )
 
@@ -336,7 +338,7 @@ def test_direct_running_agent_with_controller_fresh_restored_and_step_mismatch()
             model=model2,
             task=_PhasedLossTask(size=8, batch_size=2),
             loss_fn=_loss_dict(),
-            optim_updates=restored,
+            optim_runtime=PlanRuntime(restored),
             state=RunningState(epoch=0, global_step=0, batch_idx_in_epoch=0),
             config=RunConfig(run_mode=RunMode.STEP, max_steps=4, eval_interval=10, device=torch.device("cpu")),
             device=torch.device("cpu"),
@@ -347,7 +349,7 @@ def test_direct_running_agent_with_controller_fresh_restored_and_step_mismatch()
         model=model2,
         task=task2,
         loss_fn=_loss_dict(),
-        optim_updates=restored,
+        optim_runtime=PlanRuntime(restored),
         state=RunningState(epoch=0, global_step=2, batch_idx_in_epoch=2),
         config=RunConfig(run_mode=RunMode.STEP, max_steps=4, eval_interval=10, device=torch.device("cpu")),
         device=torch.device("cpu"),
@@ -386,25 +388,26 @@ def test_non_opt_in_task_avoids_context_allocation_allows_post_init_monkeypatch_
             return result["mae"]
 
     model = _fresh_model()
-    plan = compile_optim_phase_plan(
+    plan = compile_optim_plan(
         {
             "optimizer": "adamw",
             "optimizer_params": {"lr": 0.05},
             "phases": {"warmup": {"scheduler": "constant", "steps": 2}},
         },
-        effective_budget=2,
+        total_steps=2,
     )
-    controller = OptimPhaseController.from_fresh(plan, ParamGroupLayout.from_model(model))
+    controller = OptimController.from_fresh(plan, ParamGroupLayout.from_model(model))
     task = MetaTask()
+    plan_rt = PlanRuntime(controller)
     agent = RunningAgent(
         model=model,
         task=task,
         loss_fn=nn.MSELoss(),
-        optim_updates=controller,
+        optim_runtime=plan_rt,
         config=RunConfig(run_mode=RunMode.STEP, max_steps=2, eval_interval=10, device=torch.device("cpu")),
         device=torch.device("cpu"),
     )
-    assert agent._optim_updates is controller
+    assert agent._optim_runtime is plan_rt
 
     # Post-init compatible monkeypatch remains effective because only the opt-in boolean is cached.
     patched_calls = 0
@@ -523,15 +526,13 @@ def test_single_rank_train_runner_inspects_batch_forward_and_loss_signatures_onc
     [(False, False), (True, False), (False, True), (True, True)],
 )
 def test_batch_context_all_four_opt_in_combinations(forward_opt_in, loss_opt_in):
-    from qqtools.plugins.qpipeline.runner.runner_utils.optim_setup import current_optim_phase_info
-
-    plan = compile_optim_phase_plan(
+    plan = compile_optim_plan(
         {
             "optimizer": "adamw",
             "optimizer_params": {"lr": 0.05},
             "phases": {"warmup": {"scheduler": "constant", "steps": 2}},
         },
-        effective_budget=2,
+        total_steps=2,
     )
 
     class _ComboTask(qTaskBase):
@@ -582,12 +583,13 @@ def test_batch_context_all_four_opt_in_combinations(forward_opt_in, loss_opt_in)
     task = _ComboTask()
 
     model = _fresh_model()
-    ctrl = OptimPhaseController.from_fresh(plan, ParamGroupLayout.from_model(model))
+    ctrl = OptimController.from_fresh(plan, ParamGroupLayout.from_model(model))
+    plan_rt = PlanRuntime(ctrl)
     agent = RunningAgent(
         model=model,
         task=task,
         loss_fn=nn.MSELoss(),
-        optim_updates=ctrl,
+        optim_runtime=plan_rt,
         config=RunConfig(run_mode=RunMode.STEP, max_steps=2, eval_interval=10, device=torch.device("cpu")),
         device=torch.device("cpu"),
     )
@@ -595,10 +597,7 @@ def test_batch_context_all_four_opt_in_combinations(forward_opt_in, loss_opt_in)
     expected_calls = 2 if expect_ctx else 0
     with (
         patch("qqtools.plugins.qpipeline.runner.agent.BatchContext", wraps=BatchContext) as ctx_ctor,
-        patch(
-            "qqtools.plugins.qpipeline.runner.agent.current_optim_phase_info",
-            wraps=current_optim_phase_info,
-        ) as phase_lookup,
+        patch.object(plan_rt, "phase_info", wraps=plan_rt.phase_info) as phase_lookup,
     ):
         agent.run()
         assert ctx_ctor.call_count == expected_calls
@@ -661,22 +660,22 @@ def test_in_loop_eval_masks_training_fields_and_supports_ema_multiloader_and_eva
 
     model = _fresh_model()
     ema = qEMA(model, decay=0.9, device=torch.device("cpu"))
-    plan = compile_optim_phase_plan(
+    plan = compile_optim_plan(
         {
             "optimizer": "adamw",
             "optimizer_params": {"lr": 0.05},
             "ema_params": {"ema": True, "ema_decay": 0.9},
             "phases": {"warmup": {"scheduler": "constant", "steps": 2}},
         },
-        effective_budget=2,
+        total_steps=2,
     )
-    ctrl = OptimPhaseController.from_fresh(plan, ParamGroupLayout.from_model(model), set_ema_decay=ema.set_decay)
+    ctrl = OptimController.from_fresh(plan, ParamGroupLayout.from_model(model), set_ema_decay=ema.set_decay)
     task = EvalCtxTask()
     agent = RunningAgent(
         model=model,
         task=task,
         loss_fn=nn.MSELoss(),
-        optim_updates=ctrl,
+        optim_runtime=PlanRuntime(ctrl),
         ema_model=ema,
         config=RunConfig(
             run_mode=RunMode.STEP,

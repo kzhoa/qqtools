@@ -24,7 +24,7 @@ import qqtools as qt
 
 from ..entry_utils.loss import bind_training_loss
 from ..entry_utils.qema import qEMA
-from ..entry_utils.scheduler import qWarmupScheduler
+from ..entry_utils.scheduler import SCHEDULER_STEP_ON_OPTIMIZER_STEP, SCHEDULER_STEP_ON_VALID_END
 from ..qlogger import ConsoleLogger, qLogger
 from ..task.qtask import qTaskBase
 from ..types import BatchContext, Stage
@@ -64,12 +64,7 @@ from .runner_utils.evaluation import (
     validate_eval_stage,
 )
 from .runner_utils.hook_binding import BatchContextUsage, bind_post_metrics_to_value, resolve_batch_context_usage
-from .runner_utils.optim_setup import (
-    OptimUpdates,
-    StandardOptimRuntime,
-    current_optim_phase_info,
-    validate_optim_runtime_step,
-)
+from .runner_utils.optim_runtime import BoundRuntime, OptimRuntime
 from .runner_utils.tensorbank import TensorBank
 from .runner_utils.training_loss import prepare_training_loss
 from .runner_utils.types import RunConfig, RunMode, RunningState
@@ -170,7 +165,7 @@ class RunningAgent:
         task: qTaskBase,
         loss_fn: Optional[Callable],
         optimizer: Optional[torch.optim.Optimizer] = None,
-        scheduler: Optional[qWarmupScheduler] = None,
+        scheduler: Optional[Any] = None,
         config: RunConfig = None,
         device: torch.device = None,
         ema_model: Optional[qEMA] = None,
@@ -183,11 +178,11 @@ class RunningAgent:
         event_listeners: Optional[EventListenerBindings] = None,
         observers: Optional[ObserverBindings] = None,
         early_stop_controller: Optional[EarlyStopController] = None,
-        validation_scheduler_step: Optional[Callable[[TaskValidationContext], None]] = None,
         node_aligned_output_keys: Optional[Tuple[str, ...]] = None,
         *,
-        optim_updates: Optional[OptimUpdates] = None,
+        optim_runtime: Optional[OptimRuntime] = None,
         batch_context_usage: Optional[BatchContextUsage] = None,
+        warmup_reset_step: Optional[int] = None,
     ):
         self.model = model
         self.task = task
@@ -198,23 +193,33 @@ class RunningAgent:
             if batch_context_usage is not None
             else resolve_batch_context_usage(task, include_loss=loss_fn is not None)
         )
-        if optim_updates is not None and (optimizer is not None or scheduler is not None):
-            raise ValueError("optim_updates cannot be combined with optimizer or scheduler")
+        if optim_runtime is not None and (optimizer is not None or scheduler is not None):
+            raise ValueError("optim_runtime cannot be combined with optimizer or scheduler")
         if optimizer is not None:
-            optim_updates = StandardOptimRuntime(optimizer, scheduler)
-        self._optim_updates = optim_updates
-        if optim_updates is None:
+            if scheduler is None:
+                inferred_step_on = None
+            elif isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
+                inferred_step_on = SCHEDULER_STEP_ON_VALID_END
+            else:
+                inferred_step_on = getattr(scheduler, "step_on", None) or SCHEDULER_STEP_ON_OPTIMIZER_STEP
+            optim_runtime = BoundRuntime(
+                optimizer,
+                scheduler,
+                step_on=inferred_step_on,
+                distributed=bool(config.distributed) if config is not None else False,
+                logger=logger,
+            )
+        self._optim_runtime = optim_runtime
+        if optim_runtime is None:
             self.scheduler = scheduler
             self._zero_grad = None
             self._optimizer_step = None
             self._get_current_lr = self._return_no_lr
-            self._after_update = None
         else:
-            self.scheduler = optim_updates.scheduler if isinstance(optim_updates, StandardOptimRuntime) else None
-            self._zero_grad = optim_updates.zero_grad
-            self._optimizer_step = optim_updates.step
-            self._get_current_lr = optim_updates.current_lr
-            self._after_update = optim_updates.after_update
+            self.scheduler = optim_runtime.scheduler
+            self._zero_grad = optim_runtime.zero_grad
+            self._optimizer_step = optim_runtime.step
+            self._get_current_lr = optim_runtime.current_lr
 
         self.config = config if config is not None else RunConfig()
 
@@ -223,7 +228,8 @@ class RunningAgent:
         self.logger = logger or ConsoleLogger()
 
         self.state = state or RunningState()
-        validate_optim_runtime_step(self._optim_updates, state=self.state)
+        if self._optim_runtime is not None:
+            self._optim_runtime.validate_initial_step(self.state)
         self.best_model_tracker = best_model_tracker or BestModelTracker()
         self.hooks = hooks or RunnerHooks()
         if hooks is None:
@@ -235,7 +241,6 @@ class RunningAgent:
         if observers is None:
             self.observers.freeze()
         self.early_stop_controller = early_stop_controller
-        self._validation_scheduler_step = validation_scheduler_step
         self._node_aligned_output_key_names = node_aligned_output_keys
 
         self.train_loader = task.train_loader
@@ -268,16 +273,20 @@ class RunningAgent:
         self._current_accum_loss_count = 0.0
         self._has_invalid_accum_count = False
 
-        self._should_reset_avg_after_warmup = self.scheduler is not None and bool(
-            getattr(self.scheduler, "warming_up", False)
+        resolved_warmup_reset_step = (
+            warmup_reset_step
+            if warmup_reset_step is not None
+            else (self._optim_runtime.warmup_reset_step if self._optim_runtime is not None else None)
+        )
+        self._warmup_reset_step = resolved_warmup_reset_step
+        self._should_reset_avg_after_warmup = (
+            resolved_warmup_reset_step is not None and self.state.global_step < resolved_warmup_reset_step
         )
 
     def _reset_avg_after_warmup(self) -> None:
-        if not getattr(self.scheduler, "warming_up", False):
+        if self._warmup_reset_step is not None and self.state.global_step >= self._warmup_reset_step:
             self.train_avg_bank.reset()
-            self.logger.info(
-                f"Warmup completed at step {self.scheduler.warmup_steps}. Training metrics have been reset."
-            )
+            self.logger.info(f"Warmup completed at step {self._warmup_reset_step}. Training metrics have been reset.")
             self._should_reset_avg_after_warmup = False
 
     def _check_run_period(self, interval: Optional[int], is_epoch_end: bool) -> bool:
@@ -760,7 +769,7 @@ class RunningAgent:
             )
             self.event_listeners.dispatch("validation", context)
             scheduler_action = (
-                self._validation_scheduler_step(context) if self._validation_scheduler_step is not None else None
+                self._optim_runtime.on_validation_end(context) if self._optim_runtime is not None else None
             )
             tracker = self.best_model_tracker
             target_key = getattr(tracker, "target", None) if tracker is not None else None
@@ -925,15 +934,15 @@ class RunningAgent:
 
     @property
     def optimizer(self) -> Optional[torch.optim.Optimizer]:
-        return None if self._optim_updates is None else self._optim_updates.optimizer
+        return None if self._optim_runtime is None else self._optim_runtime.optimizer
 
     @staticmethod
     def _return_no_lr() -> None:
         return None
 
     def _handle_post_optimizer_step(self) -> None:
-        if self._after_update is not None:
-            self._after_update()
+        if self._optim_runtime is not None:
+            self._optim_runtime.after_update(self.state.global_step)
 
         gc_freq = self.config.gc_freq
         if gc_freq is None or gc_freq <= 0:
@@ -1033,7 +1042,7 @@ class RunningAgent:
                 global_step=state.global_step,
                 batch_index=batch_idx,
                 total_batches=total_batches,
-                optim_phase=current_optim_phase_info(self._optim_updates),
+                optim_phase=None if self._optim_runtime is None else self._optim_runtime.phase_info(),
             )
         batch_data = self._prepare_batch(batch_data)
         out, batch_data = forward_batch(self.task, self.model, batch_data, batch_ctx if usage.forward else None)
@@ -1202,7 +1211,7 @@ class RunningAgent:
         self._ema_offload_ctx.check_ready()
         if self.loss_fn is None:
             raise ValueError("RunningAgent.run() requires a non-null loss_fn for training mode")
-        if self._optim_updates is None:
+        if self._optim_runtime is None:
             raise ValueError("RunningAgent.run() requires a non-null optimizer for training mode")
 
         max_epochs_limit = self.config.max_epochs if self.config.max_epochs is not None else float("inf")

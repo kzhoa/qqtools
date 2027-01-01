@@ -1,3 +1,4 @@
+import copy
 from collections.abc import Mapping
 from typing import Any
 
@@ -139,10 +140,16 @@ def log_hybrid_partition_summary(
 
 
 def prepare_optimizer(args: qt.qDict, model, logger=None, *, _partition: HybridPartition | None = None):
-    args = args.copy()
+    args = args.copy() if hasattr(args, "copy") else copy.copy(args)
     args.allow_notexist = False
-    optimizer_name = args.optim.optimizer
-    optimizer_params = dict(args.optim.optimizer_params)
+    raw_optim = args.optim
+    optim_map = raw_optim.to_dict() if callable(getattr(raw_optim, "to_dict", None)) else dict(raw_optim)
+
+    from .optim_plan import ParamGroupLayout, resolve_initial_optimizer_spec
+
+    optimizer_name, optimizer_params = resolve_initial_optimizer_spec(optim_map)
+    if optimizer_name is None:
+        optimizer_name = args.optim.optimizer
 
     canonical_key = optimizer_name.lower() if isinstance(optimizer_name, str) else ""
     optimizer_cls_name = getCanonicalName(optimizer_name)
@@ -154,27 +161,59 @@ def prepare_optimizer(args: qt.qDict, model, logger=None, *, _partition: HybridP
             path="optim.optimizer_params",
             require_min_root_lr=True,
         )
-        partition = _partition if _partition is not None else partition_hybrid_params(logical_model, optim_model=model)
-        param_groups = build_hybrid_param_groups(partition, normalized)
+        if _partition is not None:
+            partition = _partition
+            layout = None
+        else:
+            layout = ParamGroupLayout.from_model(logical_model, optim_model=model, include_hybrid=True)
+            assert layout.hybrid is not None
+            partition = layout.hybrid
+        param_groups = build_hybrid_param_groups(
+            partition, normalized, lr=normalized["lr"], initial_lr=normalized["lr"]
+        )
         optimizer = HybridMuon(param_groups, **normalized)
+        if layout is not None:
+            optimizer._qqtools_param_group_layout = layout
         log_hybrid_partition_summary(partition, normalized, logger=logger)
         return optimizer
 
     optimizer_params.setdefault("weight_decay", 0.0)
     optimizer_cls = getattr(torch.optim, optimizer_cls_name)
 
+    trainable = [p for p in logical_model.parameters() if p.requires_grad]
+    if trainable:
+        layout = ParamGroupLayout.from_model(logical_model, optim_model=model, include_hybrid=False)
+        if len(layout.groups) > 1:
+            nd_count = len(layout.groups[1])
+            total = sum(len(g) for g in layout.groups)
+            _emit_optimizer_log(
+                f"[Optimizer] no-decay discovery: {nd_count} parameter(s) declared via convention methods",
+                logger=logger,
+                level="info",
+            )
+            _emit_optimizer_log(
+                f"[Optimizer] {nd_count}/{total} trainable parameters assigned to no-weight-decay group",
+                logger=logger,
+                level="info",
+            )
+        shared_params = {k: v for k, v in optimizer_params.items() if k != "weight_decay"}
+        if "lr" in shared_params:
+            shared_params.setdefault("initial_lr", shared_params["lr"])
+        param_groups = [
+            {
+                "params": list(params),
+                "weight_decay": optimizer_params["weight_decay"] if idx in layout.decay_group_indices else 0.0,
+                **shared_params,
+            }
+            for idx, params in enumerate(layout.groups)
+        ]
+        optimizer = optimizer_cls(param_groups, weight_decay=optimizer_params["weight_decay"])
+        optimizer._qqtools_param_group_layout = layout
+        return optimizer
+
     no_decay_names = collect_no_decay_params(logical_model)
-    if no_decay_names:
-        msg = f"[Optimizer] no-decay discovery: {len(no_decay_names)} parameter(s) declared via convention methods"
-        _emit_optimizer_log(msg, logger=logger, level="info")
-
-    param_groups = build_param_groups(logical_model, optimizer_params, no_decay_names=no_decay_names)
-
-    if len(param_groups) > 1:
-        nd_count = len(param_groups[1]["params"])
-        total = sum(len(g["params"]) for g in param_groups)
-        msg = f"[Optimizer] {nd_count}/{total} trainable parameters assigned to no-weight-decay group"
-        _emit_optimizer_log(msg, logger=logger, level="info")
-
+    param_groups = build_param_groups(
+        logical_model, optimizer_params, no_decay_names=no_decay_names, force_split_no_decay=True
+    )
     optimizer = optimizer_cls(param_groups, weight_decay=optimizer_params["weight_decay"])
     return optimizer

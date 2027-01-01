@@ -14,6 +14,9 @@ class OptimizerParamsConfig:
     amsgrad: bool = False
     # SGD specific
     momentum: float = 0.0
+    # RMSprop specific
+    alpha: float = 0.99
+    centered: bool = False
 
 
 @dataclass
@@ -36,26 +39,31 @@ class HybridMuonParamsConfig:
 class SchedulerParamsConfig:
     """Learning rate scheduler parameters. Union of all possible fields for supported schedulers."""
 
-    # Cosine Annealing
-    T_max: Optional[int] = None
+    # Linear / Cosine Annealing
+    start_factor: float = 1.0
+    end_factor: Optional[float] = None
+    T_max: Optional[Union[int, str]] = None
     eta_min: float = 0.0
 
     # Step LR
-    step_size: int = 30
+    step_size: Union[int, str] = 30
     gamma: float = 0.1
 
     # MultiStep LR
-    milestones: Optional[List[int]] = None
+    milestones: Optional[List[Union[int, str]]] = None
 
     # ReduceLROnPlateau
     mode: str = "min"
     factor: float = 0.1
     patience: int = 10
     threshold: float = 1e-4
+    threshold_mode: str = "rel"
+    cooldown: int = 0
     min_lr: float = 0.0
+    eps: float = 1e-8
     target: Optional[str] = None
 
-    # Safe Expr LR
+    # Declarative Expr LR
     expr: Optional[str] = None
 
     # Scheduler stepping policy

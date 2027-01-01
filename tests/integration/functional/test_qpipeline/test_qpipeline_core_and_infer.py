@@ -73,16 +73,22 @@ def test_prepare_training_session_restores_before_binding_runtime(tmp_path):
     state = runner_module.RunningState(batch_idx_in_epoch=1)
     path = str(tmp_path / "checkpoint.pt")
     policy = runner_module.CheckpointPolicy(1, path, False, False)
-    setup = runner_module.OptimSetup(qt.qDict(), optimizer, restore_requested=True, restore_effective=True)
+    setup = runner_module.OptimSession(qt.qDict(), optimizer, runtime_kind="bound", restore_requested=True)
     task, stopper, tracker = Mock(train_loader=[object()]), Mock(), Mock()
     device = torch.device("cpu")
-    payload = {"model_state_dict": {}, "optimizer_state_dict": {}, "scheduler_state_dict": None}
+    payload = {
+        "model_state_dict": {},
+        "optimizer_state_dict": {},
+        "scheduler_state_dict": None,
+        "state": {"epoch": 0, "global_step": 0, "batch_idx_in_epoch": 1},
+    }
     events = []
     manager.read_checkpoint.side_effect = lambda *a, **kw: (events.append("read"), payload)[1]
     manager.preflight_training_state.side_effect = lambda *a, **kw: events.append("preflight")
+    restored_step = Mock()
     manager.restore_training_state.side_effect = lambda *a, **kw: (
         events.append("restore"),
-        setattr(optimizer, "step", Mock()),
+        setattr(optimizer, "step", restored_step),
     )
     runtime = runner_module._prepare_training_session(
         config=runner_module.RunConfig(),
@@ -93,7 +99,7 @@ def test_prepare_training_session_restores_before_binding_runtime(tmp_path):
         device=device,
         checkpoint_manager=manager,
         checkpoint_policy=policy,
-        optim_setup=setup,
+        optim_session=setup,
         ema_model=None,
         early_stopper=stopper,
         best_model_tracker=tracker,
@@ -104,7 +110,7 @@ def test_prepare_training_session_restores_before_binding_runtime(tmp_path):
         payload,
         model=model,
         ema_model=None,
-        phased=False,
+        expected_runtime_kind="bound",
         checkpoint_path=path,
         best_model_tracker=tracker,
         early_stopper=stopper,
@@ -117,13 +123,14 @@ def test_prepare_training_session_restores_before_binding_runtime(tmp_path):
         state=state,
         ema_model=None,
         device=device,
-        optimizer=optimizer,
-        scheduler=runtime.scheduler,
+        optim_runtime=runtime,
         early_stopper=stopper,
         best_model_tracker=tracker,
         resume_mode="resume",
     )
-    assert runtime.step is optimizer.step
+    assert runtime.optimizer is optimizer
+    runtime.step()
+    restored_step.assert_called_once_with()
     assert (state.epoch, state.batch_idx_in_epoch) == (1, 0)
 
 

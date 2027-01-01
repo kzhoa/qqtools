@@ -509,7 +509,6 @@ def test_prepare_scheduler_unknown_scheduler_raises(base_args, tiny_model):
 def test_train_runner_programmatic_lambda_scheduler(base_args, tmp_path, step_on):
     from conftest import TinyModel, TinyTask
 
-    from qqtools.plugins.qpipeline.entry_utils.scheduler import qWarmupScheduler
     from qqtools.plugins.qpipeline.runner.runner import train_runner
 
     torch.manual_seed(123)
@@ -545,20 +544,14 @@ def test_train_runner_programmatic_lambda_scheduler(base_args, tmp_path, step_on
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(torch.optim.SGD, "step", _recording_step)
         optimizer = torch.optim.SGD(model.parameters(), lr=1.0e-2)
-        main_scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lambda step: 0.5**step)
-        scheduler = qWarmupScheduler(
-            optimizer,
-            warmup_steps=2,
-            warmup_factor=0.2,
-            main_scheduler=main_scheduler,
-            step_on=step_on,
-        )
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lambda step: 0.5**step)
         train_runner(
             model=model,
             task=task,
             loss_fn=loss_fn,
             optimizer=optimizer,
             scheduler=scheduler,
+            scheduler_step_on=step_on,
             args=args,
             max_epochs=4,
             run_mode="epoch",
@@ -567,9 +560,9 @@ def test_train_runner_programmatic_lambda_scheduler(base_args, tmp_path, step_on
         )
 
     if step_on == "optimizer_step":
-        expected_lrs = [2.0e-3, 6.0e-3] + [1.0e-2 * (0.5**i) for i in range(10)]
+        expected_lrs = [1.0e-2 * (0.5**i) for i in range(12)]
     else:
-        expected_lrs = [2.0e-3, 6.0e-3, 1.0e-2, *(5.0e-3,) * 3, *(2.5e-3,) * 3, *(1.25e-3,) * 3]
+        expected_lrs = [*(1.0e-2,) * 3, *(5.0e-3,) * 3, *(2.5e-3,) * 3, *(1.25e-3,) * 3]
     assert lrs == pytest.approx(expected_lrs)
 
 
@@ -699,7 +692,7 @@ def test_train_runner_standard_expr_valid_end_clamps_past_t_max(base_args, tmp_p
             "optimizer": "sgd",
             "optimizer_params": qt.qDict({"lr": base_lr}),
             "scheduler": "expr",
-            "scheduler_params": qt.qDict({"expr": "exp(-2 * u)", "T_max": 2, "step_on": "valid_end"}),
+            "scheduler_params": qt.qDict({"expr": "exp(-2 * u)", "T_max": 6}),
             "warmup_params": qt.qDict({"warmup_steps": 0, "warmup_factor": 0.1}),
         }
     )
@@ -725,13 +718,11 @@ def test_train_runner_standard_expr_valid_end_clamps_past_t_max(base_args, tmp_p
             save_dir=str(log_dir),
         )
 
-    # 3 optimizer steps per epoch for 5 epochs
+    # 3 optimizer steps per epoch for 5 epochs; u clamps to 1.0 after step 6
     assert len(lrs) == 15
-    for epoch in range(5):
-        u = min(epoch, 2) / 2.0
-        expected_lr = base_lr * math.exp(-2.0 * u)
-        epoch_lrs = lrs[epoch * 3 : (epoch + 1) * 3]
-        assert epoch_lrs == pytest.approx([expected_lr] * 3, rel=0.0, abs=1e-12)
+    for step in range(15):
+        u = min(step, 6) / 6.0
+        assert lrs[step] == pytest.approx(base_lr * math.exp(-2.0 * u), rel=0.0, abs=1e-12)
 
 
 def test_prepare_scheduler_applies_warmup_params(base_args, tiny_model):
@@ -745,10 +736,11 @@ def test_prepare_scheduler_applies_warmup_params(base_args, tiny_model):
         }
     )
 
-    scheduler = prepare_scheduler(args, optimizer)
+    scheduler = prepare_scheduler(args, optimizer, total_steps=1000)
 
-    assert scheduler.warmup_steps == 500
-    assert scheduler.warmup_factor == pytest.approx(0.2)
+    assert scheduler.plan.phases[0].name == "warmup"
+    assert scheduler.plan.phases[0].end_step == 500
+    assert scheduler.plan.phases[1].curve == "step"
     assert optimizer.param_groups[0]["lr"] == pytest.approx(4.0e-5)
 
 
@@ -763,10 +755,11 @@ def test_prepare_scheduler_converts_warmup_epochs_to_steps(base_args, tiny_model
         }
     )
 
-    scheduler = prepare_scheduler(args, optimizer, batches_per_epoch=10)
+    scheduler = prepare_scheduler(args, optimizer, batches_per_epoch=10, total_steps=200)
 
-    assert scheduler.warmup_steps == 20
-    assert scheduler.warmup_factor == pytest.approx(0.2)
+    assert scheduler.plan.phases[0].name == "warmup"
+    assert scheduler.plan.phases[0].end_step == 20
+    assert scheduler.plan.phases[1].curve == "step"
     assert optimizer.param_groups[0]["lr"] == pytest.approx(4.0e-5)
 
 
@@ -781,8 +774,8 @@ def test_prepare_scheduler_warmup_epochs_requires_batches_per_epoch(base_args, t
         }
     )
 
-    with pytest.raises(ValueError, match="batches_per_epoch must be > 0"):
-        prepare_scheduler(args, optimizer)
+    with pytest.raises(ValueError, match="steps_per_epoch"):
+        prepare_scheduler(args, optimizer, total_steps=200)
 
 
 def test_prepare_scheduler_non_plateau_defaults_step_on_optimizer_step(base_args, tiny_model):
@@ -828,7 +821,7 @@ def test_prepare_scheduler_plateau_rejects_non_valid_end_step_on(base_args, tiny
         }
     )
 
-    with pytest.raises(ValueError, match="scheduler_params.step_on must be 'valid_end'"):
+    with pytest.raises(ValueError, match="requires step_on='valid_end'"):
         prepare_scheduler(args, optimizer)
 
 
@@ -843,11 +836,11 @@ def test_prepare_scheduler_non_plateau_rejects_invalid_step_on(base_args, tiny_m
         }
     )
 
-    with pytest.raises(ValueError, match="scheduler_params.step_on must be one of"):
+    with pytest.raises(ValueError, match="Invalid step_on='epoch_end'"):
         prepare_scheduler(args, optimizer)
 
 
-def test_prepare_scheduler_does_not_pass_step_on_to_scheduler_getter(base_args, tiny_model, monkeypatch):
+def test_prepare_scheduler_non_plateau_rejects_valid_end_step_on(base_args, tiny_model):
     optimizer = torch.optim.Adam(tiny_model.parameters(), lr=1.0e-3)
     args = base_args.copy()
     args.optim = qt.qDict(
@@ -857,24 +850,9 @@ def test_prepare_scheduler_does_not_pass_step_on_to_scheduler_getter(base_args, 
             "warmup_params": qt.qDict(),
         }
     )
-    captured = {}
 
-    def _fake_getter(scheduler_params, passed_optimizer):
-        captured["scheduler_params"] = dict(scheduler_params)
-        captured["optimizer"] = passed_optimizer
-        return torch.optim.lr_scheduler.StepLR(passed_optimizer, step_size=1, gamma=0.1)
-
-    monkeypatch.setitem(
-        __import__("qqtools.plugins.qpipeline.entry_utils.scheduler", fromlist=["SCHEDULER_GETTERS"]).SCHEDULER_GETTERS,
-        "step",
-        _fake_getter,
-    )
-
-    scheduler = prepare_scheduler(args, optimizer)
-
-    assert scheduler.step_on == "valid_end"
-    assert captured["optimizer"] is optimizer
-    assert "step_on" not in captured["scheduler_params"]
+    with pytest.raises(ValueError, match="steps strictly on 'optimizer_step'"):
+        prepare_scheduler(args, optimizer)
 
 
 def test_train_runner_warmup_epochs_matches_epoch_suffix_and_descriptor(base_args, tmp_path):
@@ -912,7 +890,7 @@ def test_train_runner_warmup_epochs_matches_epoch_suffix_and_descriptor(base_arg
                 "optimizer": "sgd",
                 "optimizer_params": qt.qDict({"lr": 0.1}),
                 "scheduler": "cosine",
-                "scheduler_params": qt.qDict({"T_max": 20}),
+                "scheduler_params": qt.qDict({"T_max": 3}),
                 "warmup_params": qt.qDict(warmup_params),
             }
         )
@@ -960,25 +938,27 @@ def test_train_runner_warmup_epochs_matches_epoch_suffix_and_descriptor(base_arg
 
     assert len(lrs_epochs) == 9
     assert lrs_epochs == pytest.approx(lrs_suffix, rel=0.0, abs=1e-12)
-    assert desc_epochs[9] == 5
-    assert desc_epochs[-2] == 6
+    assert desc_epochs[0] == desc_suffix[0]
+    assert desc_epochs[0][0] == "plan"
+    assert desc_epochs[0][4] == 6
+    assert desc_epochs[8] == 5
     assert isinstance(desc_epochs[-1], dict)
-    assert desc_suffix[9] == 5
-    assert desc_suffix[-2] is None
+    assert desc_suffix[8] == 5
     assert isinstance(desc_suffix[-1], dict)
 
     # Explicit epoch-suffix warmup_steps overrides warmup_epochs
     lrs_override, desc_override = _run_with_warmup(
         tmp_path / "override", {"warmup_steps": "1epoch", "warmup_epochs": 2, "warmup_factor": 0.1}
     )
-    assert desc_override[-2] is None
+    assert desc_override[0][4] == 3
+    assert desc_override[-2] is False
     assert lrs_override[3] == pytest.approx(0.1)  # 1 epoch = 3 steps -> reaches base lr by step 3
 
-    # Malformed warmup_steps string reports invalid syntax (not missing train_loader)
+    # Malformed warmup_steps string reports invalid syntax (not budget overflow)
     bad_syntax_args = base_args.copy()
     bad_syntax_args.log_dir = str(tmp_path / "bad_syntax")
     bad_syntax_args.runner = qt.qDict(
-        {"run_mode": "epoch", "max_epochs": 1, "eval_interval": 1, "early_stop": {"enabled": False}}
+        {"run_mode": "step", "max_steps": 100, "eval_interval": 10, "early_stop": {"enabled": False}}
     )
     bad_syntax_args.optim = qt.qDict(
         {
@@ -989,14 +969,14 @@ def test_train_runner_warmup_epochs_matches_epoch_suffix_and_descriptor(base_arg
             "warmup_params": qt.qDict({"warmup_steps": "2Epoch", "warmup_factor": 0.1}),
         }
     )
-    with pytest.raises(ValueError, match="Invalid warmup_params.warmup_steps"):
+    with pytest.raises(ValueError, match="must be a positive whole step count"):
         train_runner(
             model=TinyModel(),
             task=_make_five_batch_task(),
             loss_fn=torch.nn.MSELoss(),
             args=bad_syntax_args,
-            max_epochs=1,
-            run_mode="epoch",
+            max_steps=100,
+            run_mode="step",
             save_dir=str(tmp_path / "bad_syntax"),
         )
 
@@ -1058,7 +1038,6 @@ def test_train_runner_warmup_epochs_matches_epoch_suffix_and_descriptor(base_arg
 def test_train_runner_validates_injected_scheduler_optimizer_identity(base_args, tmp_path):
     from conftest import TinyModel, TinyTask
 
-    from qqtools.plugins.qpipeline.entry_utils.scheduler import qWarmupScheduler
     from qqtools.plugins.qpipeline.runner.runner import train_runner
 
     def _base_runner_args(run_dir):
@@ -1089,37 +1068,6 @@ def test_train_runner_validates_injected_scheduler_optimizer_identity(base_args,
             max_steps=1,
             run_mode="step",
             save_dir=str(tmp_path / "mismatch_plain"),
-        )
-
-    # 2. Wrapped qWarmupScheduler whose main_scheduler is bound to a different optimizer -> ValueError
-    bad_wrapped = qWarmupScheduler(opt_a, 0, 1.0, main_scheduler=torch.optim.lr_scheduler.StepLR(opt_b, step_size=1))
-    with pytest.raises(ValueError, match="main_scheduler must be bound to the provided optimizer"):
-        train_runner(
-            model=model_a,
-            task=task,
-            loss_fn=loss_fn,
-            optimizer=opt_a,
-            scheduler=bad_wrapped,
-            args=_base_runner_args(tmp_path / "mismatch_wrapped"),
-            max_steps=1,
-            run_mode="step",
-            save_dir=str(tmp_path / "mismatch_wrapped"),
-        )
-
-    # 2b. Rebound warmup_scheduler or nested wrapper in composite -> ValueError
-    bad_warmup = qWarmupScheduler(opt_a, 2, 0.5, main_scheduler=torch.optim.lr_scheduler.StepLR(opt_a, step_size=1))
-    bad_warmup.warmup_scheduler = torch.optim.lr_scheduler.LinearLR(opt_b, start_factor=0.5, total_iters=2)
-    with pytest.raises(ValueError, match="warmup_scheduler must be bound to the provided optimizer"):
-        train_runner(
-            model=model_a,
-            task=task,
-            loss_fn=loss_fn,
-            optimizer=opt_a,
-            scheduler=bad_warmup,
-            args=_base_runner_args(tmp_path / "mismatch_warmup"),
-            max_steps=1,
-            run_mode="step",
-            save_dir=str(tmp_path / "mismatch_warmup"),
         )
 
 
@@ -1177,10 +1125,44 @@ def test_validation_scheduler_non_plateau_steps_without_metric_while_plateau_ski
             )
         return lrs
 
-    # Non-plateau step_on="valid_end" steps every epoch even when val_loader/target metric is absent
-    step_lrs = _run_without_val(
-        tmp_path / "non_plateau", "step", {"step_size": 1, "gamma": 0.5, "step_on": "valid_end"}
+    # Injected non-plateau scheduler_step_on="valid_end" steps every epoch even when val_loader/metric is absent
+    torch.manual_seed(7)
+    np_model = TinyModel()
+    np_task = TinyTask(num_samples=16, num_features=6)
+    np_task.train_loader = DataLoader(np_task.train_loader.dataset, batch_size=8, shuffle=False)
+    np_task.val_loader = None
+    np_task.test_loader = None
+    np_args = base_args.copy()
+    np_args.log_dir = str(tmp_path / "non_plateau")
+    np_args.runner = qt.qDict(
+        {"run_mode": "epoch", "max_epochs": 3, "eval_interval": 1, "early_stop": {"enabled": False}}
     )
+    np_args.optim = qt.qDict({"optimizer": "sgd", "optimizer_params": qt.qDict({"lr": 0.1}), "scheduler": None})
+    step_lrs: list[float] = []
+    orig_step = torch.optim.SGD.step
+
+    def _rec_np(self, *s_args, **s_kwargs):
+        res = orig_step(self, *s_args, **s_kwargs)
+        step_lrs.append(float(self.param_groups[0]["lr"]))
+        return res
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(torch.optim.SGD, "step", _rec_np)
+        np_opt = torch.optim.SGD(np_model.parameters(), lr=0.1)
+        np_sched = torch.optim.lr_scheduler.StepLR(np_opt, step_size=1, gamma=0.5)
+        train_runner(
+            model=np_model,
+            task=np_task,
+            loss_fn=torch.nn.MSELoss(),
+            optimizer=np_opt,
+            scheduler=np_sched,
+            scheduler_step_on="valid_end",
+            args=np_args,
+            max_epochs=3,
+            run_mode="epoch",
+            eval_interval=1,
+            save_dir=str(tmp_path / "non_plateau"),
+        )
     assert step_lrs[0] == pytest.approx(0.1)
     assert step_lrs[-1] == pytest.approx(0.025)
 
@@ -1189,63 +1171,74 @@ def test_validation_scheduler_non_plateau_steps_without_metric_while_plateau_ski
         tmp_path / "plateau", "plateau", {"factor": 0.5, "patience": 0, "step_on": "valid_end"}
     )
     assert all(lr == pytest.approx(0.1) for lr in plateau_lrs)
-    assert "Plateau scheduler skipped" in (tmp_path / "plateau" / "debug.log").read_text()
+    assert "scheduler skipped" in (tmp_path / "plateau" / "debug.log").read_text()
 
 
 def test_running_agent_post_warmup_resume_does_not_wipe_avg_bank():
     from conftest import TinyModel, TinyTask
 
-    from qqtools.plugins.qpipeline.entry_utils.scheduler import get_cosine_annealing_lr, qWarmupScheduler
+    from qqtools.plugins.qpipeline.entry_utils.optim_plan import OptimController, ParamGroupLayout, compile_optim_plan
     from qqtools.plugins.qpipeline.runner.agent import RunningAgent
-    from qqtools.plugins.qpipeline.runner.runner_utils.types import RunConfig, RunMode
+    from qqtools.plugins.qpipeline.runner.runner_utils.types import RunConfig, RunMode, RunningState
 
     model = TinyModel()
     task = TinyTask(num_samples=16, num_features=6)
-    opt = torch.optim.SGD(model.parameters(), lr=0.01)
-    sched = qWarmupScheduler(
-        opt, warmup_steps=2, warmup_factor=0.5, main_scheduler=get_cosine_annealing_lr({"T_max": 10}, opt)
+    plan = compile_optim_plan(
+        {
+            "optimizer": "sgd",
+            "optimizer_params": {"lr": 0.01},
+            "scheduler": "cosine",
+            "scheduler_params": {"T_max": 8},
+            "warmup_params": {"warmup_steps": 2, "warmup_factor": 0.5},
+        },
+        total_steps=10,
     )
+    groups = ParamGroupLayout.from_model(model)
+    ctrl = OptimController.from_fresh(plan, groups)
 
     # Advance 1 step (mid-warmup) -> resume should keep guard armed
-    opt.step()
-    sched.step_after_optimizer_update()
-    mid_state = sched.state_dict()
+    ctrl.step()
+    ctrl.after_update(1)
+    mid_opt_state = ctrl.optimizer.state_dict()
+    mid_plan_state = ctrl.plan_state_dict()
 
-    opt_mid = torch.optim.SGD(model.parameters(), lr=0.01)
-    sched_mid = qWarmupScheduler(
-        opt_mid, warmup_steps=2, warmup_factor=0.5, main_scheduler=get_cosine_annealing_lr({"T_max": 10}, opt_mid)
+    ctrl_mid = OptimController.from_checkpoint(
+        plan, groups, optimizer_state=mid_opt_state, plan_state=mid_plan_state, global_step=1
     )
-    sched_mid.load_state_dict(mid_state)
+    from qqtools.plugins.qpipeline.runner.runner_utils.optim_runtime import PlanRuntime
+
     agent_mid = RunningAgent(
         model=model,
         task=task,
         loss_fn=torch.nn.MSELoss(),
-        optimizer=opt_mid,
-        scheduler=sched_mid,
+        optim_runtime=PlanRuntime(ctrl_mid),
+        state=RunningState(global_step=1),
+        warmup_reset_step=2,
         config=RunConfig(run_mode=RunMode.STEP, max_steps=10, eval_interval=100),
         device=torch.device("cpu"),
     )
     assert agent_mid._should_reset_avg_after_warmup is True
     agent_mid.train_avg_bank.add("loss", 2.0, 1.0)
-    opt_mid.step()
-    sched_mid.step_after_optimizer_update()
+    ctrl_mid.step()
+    ctrl_mid.after_update(2)
+    agent_mid.state.global_step = 2
     agent_mid._reset_avg_after_warmup()
     assert agent_mid._should_reset_avg_after_warmup is False
     assert not agent_mid.train_avg_bank.avgMeters
 
     # Complete warmup -> post-warmup resume must NOT re-arm the reset guard
-    done_state = sched_mid.state_dict()
-    opt_done = torch.optim.SGD(model.parameters(), lr=0.01)
-    sched_done = qWarmupScheduler(
-        opt_done, warmup_steps=2, warmup_factor=0.5, main_scheduler=get_cosine_annealing_lr({"T_max": 10}, opt_done)
+    done_opt_state = ctrl_mid.optimizer.state_dict()
+    done_plan_state = ctrl_mid.plan_state_dict()
+    ctrl_done = OptimController.from_checkpoint(
+        plan, groups, optimizer_state=done_opt_state, plan_state=done_plan_state, global_step=2
     )
-    sched_done.load_state_dict(done_state)
     agent_done = RunningAgent(
         model=model,
         task=task,
         loss_fn=torch.nn.MSELoss(),
-        optimizer=opt_done,
-        scheduler=sched_done,
+        optim_runtime=PlanRuntime(ctrl_done),
+        state=RunningState(global_step=2),
+        warmup_reset_step=2,
         config=RunConfig(run_mode=RunMode.STEP, max_steps=10, eval_interval=100),
         device=torch.device("cpu"),
     )
@@ -1259,417 +1252,101 @@ def test_checkpoint_manager_load_preflight_prevents_mutation_on_corrupt_schedule
 
     from conftest import TinyModel, TinyTask
 
-    from qqtools.plugins.qpipeline.entry_utils.scheduler import get_cosine_annealing_lr, get_expr_lr, qWarmupScheduler
+    from qqtools.plugins.qpipeline.entry_utils.scheduler import PlateauPolicy, PlateauSpec
     from qqtools.plugins.qpipeline.runner.runner_utils.ckp_manager import CheckpointManager
     from qqtools.plugins.qpipeline.runner.runner_utils.types import RunningState
 
-    for kind in ("cosine", "expr"):
-        save_dir = tmp_path / kind
-        mgr = CheckpointManager(str(save_dir))
-        model_src = TinyModel()
-        task = TinyTask(num_samples=16, num_features=6)
-        opt_src = torch.optim.SGD(model_src.parameters(), lr=0.05)
-        main_src = (
-            get_cosine_annealing_lr({"T_max": 10}, opt_src)
-            if kind == "cosine"
-            else get_expr_lr({"expr": "1 - 0.5 * u", "T_max": 10}, opt_src)
-        )
-        sched_src = qWarmupScheduler(opt_src, warmup_steps=2, warmup_factor=0.5, main_scheduler=main_src)
-        opt_src.step()
-        sched_src.step_after_optimizer_update()
-        ckp_path = Path(mgr.save(RunningState(epoch=1, global_step=1), model_src, task, opt_src, sched_src))
-        good_payload = torch.load(ckp_path, map_location="cpu")
-
-        corruptions = [
-            {k: v for k, v in good_payload.items() if k != "scheduler_state_dict"},
-            {
-                **good_payload,
-                "scheduler_state_dict": {k: v for k, v in good_payload["scheduler_state_dict"].items() if k != "main"},
-            },
-            {
-                **good_payload,
-                "scheduler_state_dict": {
-                    k: v for k, v in good_payload["scheduler_state_dict"].items() if k != "warmup"
-                },
-            },
-            {**good_payload, "scheduler_state_dict": {**good_payload["scheduler_state_dict"], "step_on": "bad"}},
-            {
-                **good_payload,
-                "scheduler_state_dict": {
-                    **good_payload["scheduler_state_dict"],
-                    "main": {**good_payload["scheduler_state_dict"]["main"], "optimizer": None},
-                },
-            },
-        ]
-        if kind == "expr":
-            corruptions.append(
-                {
-                    **good_payload,
-                    "scheduler_state_dict": {
-                        **good_payload["scheduler_state_dict"],
-                        "main": {**good_payload["scheduler_state_dict"]["main"], "T_max": 0},
-                    },
-                }
-            )
-
-        for idx, bad_payload in enumerate(corruptions):
-            bad_path = save_dir / f"corrupt_{idx}.pt"
-            torch.save(bad_payload, bad_path)
-
-            model_dst = TinyModel()
-            opt_dst = torch.optim.SGD(model_dst.parameters(), lr=0.02)
-            main_dst = (
-                get_cosine_annealing_lr({"T_max": 10}, opt_dst)
-                if kind == "cosine"
-                else get_expr_lr({"expr": "1 - 0.5 * u", "T_max": 10}, opt_dst)
-            )
-            sched_dst = qWarmupScheduler(opt_dst, warmup_steps=2, warmup_factor=0.5, main_scheduler=main_dst)
-
-            before_weights = {k: v.detach().clone() for k, v in model_dst.state_dict().items()}
-            before_opt = {k: v for k, v in opt_dst.state_dict().items()}
-            before_sched = sched_dst.state_dict()
-
-            with pytest.raises(ValueError):
-                mgr.load(str(bad_path), torch.device("cpu"), model_dst, task, opt_dst, sched_dst, state=RunningState())
-
-            for k, v in before_weights.items():
-                assert torch.equal(model_dst.state_dict()[k], v)
-            assert opt_dst.state_dict() == before_opt
-            assert sched_dst.state_dict() == before_sched
-
-    # Nested composite scheduler (ChainedScheduler) child optimizer overwrite fails before model/optimizer mutation
-    comp_dir = tmp_path / "chained_preflight"
-    comp_mgr = CheckpointManager(str(comp_dir))
-    m_src = TinyModel()
     task = TinyTask(num_samples=16, num_features=6)
-    o_src = torch.optim.SGD(m_src.parameters(), lr=0.05)
-    c_src = torch.optim.lr_scheduler.ChainedScheduler(
-        [torch.optim.lr_scheduler.StepLR(o_src, step_size=1, gamma=0.5)], optimizer=o_src
-    )
-    w_src = qWarmupScheduler(o_src, warmup_steps=0, warmup_factor=1.0, main_scheduler=c_src)
-    p_comp = Path(comp_mgr.save(RunningState(epoch=1, global_step=1), m_src, task, o_src, w_src))
-    payload_comp = torch.load(p_comp, map_location="cpu")
-    payload_comp["scheduler_state_dict"]["main"]["_schedulers"][0]["optimizer"] = None
-    bad_comp = comp_dir / "bad_chained.pt"
-    torch.save(payload_comp, bad_comp)
 
-    for mode in ("resume", "fork"):
+    # 1. Framework-owned PlateauPolicy corrupt state fails before model/optimizer/scheduler mutation.
+    plat_dir = tmp_path / "plateau"
+    plat_mgr = CheckpointManager(str(plat_dir))
+    m_plat = TinyModel()
+    o_plat = torch.optim.SGD(m_plat.parameters(), lr=0.05)
+    spec = PlateauSpec(base_lr=0.05, mode="min", factor=0.5, patience=1, target="val_loss")
+    s_plat = PlateauPolicy(o_plat, spec)
+    o_plat.step()
+    s_plat.step(1.0)
+    plat_ckp = Path(plat_mgr.save(RunningState(epoch=1, global_step=1), m_plat, task, o_plat, s_plat))
+    good_plat = torch.load(plat_ckp, map_location="cpu")
+
+    plat_corruptions = [
+        {k: v for k, v in good_plat.items() if k != "scheduler_state_dict"},
+        {**good_plat, "scheduler_state_dict": "bad"},
+        {**good_plat, "scheduler_state_dict": {**good_plat["scheduler_state_dict"], "bad_epochs": -1}},
+        {**good_plat, "scheduler_state_dict": {**good_plat["scheduler_state_dict"], "lr": "bad"}},
+    ]
+    for idx, bad_payload in enumerate(plat_corruptions):
+        bad_path = plat_dir / f"corrupt_{idx}.pt"
+        torch.save(bad_payload, bad_path)
         m_dst = TinyModel()
-        o_dst = torch.optim.SGD(m_dst.parameters(), lr=0.02)
-        c_dst = torch.optim.lr_scheduler.ChainedScheduler(
-            [torch.optim.lr_scheduler.StepLR(o_dst, step_size=1, gamma=0.5)], optimizer=o_dst
-        )
-        w_dst = qWarmupScheduler(o_dst, warmup_steps=0, warmup_factor=1.0, main_scheduler=c_dst)
+        o_dst = torch.optim.SGD(m_dst.parameters(), lr=0.05)
+        s_dst = PlateauPolicy(o_dst, spec)
         before_w = {k: v.detach().clone() for k, v in m_dst.state_dict().items()}
         before_o = {k: v for k, v in o_dst.state_dict().items()}
-        fork_mgr = CheckpointManager(str(tmp_path / f"chained_dst_{mode}"))
-        with pytest.raises(ValueError, match="optimizer"):
-            fork_mgr.load(
-                str(bad_comp), torch.device("cpu"), m_dst, task, o_dst, w_dst, state=RunningState(), resume_mode=mode
-            )
+        before_s = s_dst.state_dict()
+        with pytest.raises(ValueError):
+            plat_mgr.load(str(bad_path), torch.device("cpu"), m_dst, task, o_dst, s_dst, state=RunningState())
         for k, v in before_w.items():
             assert torch.equal(m_dst.state_dict()[k], v)
         assert o_dst.state_dict() == before_o
-        assert c_dst._schedulers[0].optimizer is o_dst
+        assert s_dst.state_dict() == before_s
 
-    # Fork checkpoint missing 'state' must fail before mutating destination model or optimizer
+    # 2. Opaque injected scheduler rejects non-mapping state and 'optimizer' key before mutating model/optimizer.
+    comp_dir = tmp_path / "opaque_preflight"
+    comp_mgr = CheckpointManager(str(comp_dir))
+    m_src = TinyModel()
+    o_src = torch.optim.SGD(m_src.parameters(), lr=0.05)
+    c_src = torch.optim.lr_scheduler.StepLR(o_src, step_size=1, gamma=0.5)
+    p_comp = Path(comp_mgr.save(RunningState(epoch=1, global_step=1), m_src, task, o_src, c_src))
+    payload_comp = torch.load(p_comp, map_location="cpu")
+
+    opaque_corruptions = [
+        {**payload_comp, "scheduler_state_dict": "bad"},
+        {**payload_comp, "scheduler_state_dict": {**payload_comp["scheduler_state_dict"], "optimizer": None}},
+    ]
+    for mode in ("resume", "fork"):
+        for idx, bad_payload in enumerate(opaque_corruptions):
+            bad_comp = comp_dir / f"bad_opaque_{mode}_{idx}.pt"
+            torch.save(bad_payload, bad_comp)
+            m_dst = TinyModel()
+            o_dst = torch.optim.SGD(m_dst.parameters(), lr=0.02)
+            c_dst = torch.optim.lr_scheduler.StepLR(o_dst, step_size=1, gamma=0.5)
+            before_w = {k: v.detach().clone() for k, v in m_dst.state_dict().items()}
+            before_o = {k: v for k, v in o_dst.state_dict().items()}
+            fork_mgr = CheckpointManager(str(tmp_path / f"opaque_dst_{mode}_{idx}"))
+            with pytest.raises(ValueError):
+                fork_mgr.load(
+                    str(bad_comp),
+                    torch.device("cpu"),
+                    m_dst,
+                    task,
+                    o_dst,
+                    c_dst,
+                    state=RunningState(),
+                    resume_mode=mode,
+                )
+            for k, v in before_w.items():
+                assert torch.equal(m_dst.state_dict()[k], v)
+            assert o_dst.state_dict() == before_o
+            assert c_dst.optimizer is o_dst
+
+    # 3. Fork checkpoint missing 'state' must fail before mutating destination model or optimizer
     no_state_payload = {k: v for k, v in torch.load(p_comp, map_location="cpu").items() if k != "state"}
     no_state_path = comp_dir / "fork_missing_state.pt"
     torch.save(no_state_payload, no_state_path)
     m_fk = TinyModel()
     o_fk = torch.optim.SGD(m_fk.parameters(), lr=0.25)
-    c_fk = torch.optim.lr_scheduler.ChainedScheduler(
-        [torch.optim.lr_scheduler.StepLR(o_fk, step_size=1, gamma=0.5)], optimizer=o_fk
-    )
-    w_fk = qWarmupScheduler(o_fk, warmup_steps=0, warmup_factor=1.0, main_scheduler=c_fk)
+    c_fk = torch.optim.lr_scheduler.StepLR(o_fk, step_size=1, gamma=0.5)
     before_fk_w = {k: v.detach().clone() for k, v in m_fk.state_dict().items()}
     before_fk_o = {k: v for k, v in o_fk.state_dict().items()}
-    with pytest.raises(ValueError, match="Fork requires checkpoint state"):
+    with pytest.raises(ValueError, match="is missing mapping 'state'"):
         CheckpointManager(str(tmp_path / "fork_no_state_dst")).load(
-            str(no_state_path), torch.device("cpu"), m_fk, task, o_fk, w_fk, state=RunningState(), resume_mode="fork"
+            str(no_state_path), torch.device("cpu"), m_fk, task, o_fk, c_fk, state=RunningState(), resume_mode="fork"
         )
     for k, v in before_fk_w.items():
         assert torch.equal(m_fk.state_dict()[k], v)
     assert o_fk.state_dict() == before_fk_o
-
-
-def test_cross_version_v154_standard_scheduler_interop(tmp_path):
-    import json
-    import os
-    import subprocess
-    import sys
-    import tarfile
-    from io import BytesIO
-    from pathlib import Path
-
-    from conftest import TinyModel, TinyTask
-
-    from qqtools.plugins.qpipeline.entry_utils.scheduler import (
-        get_cosine_annealing_lr,
-        get_expr_lr,
-        get_multi_step_lr,
-        get_reduce_lr_on_plateau,
-        get_step_lr,
-        qSafeExprLR,
-        qWarmupScheduler,
-    )
-    from qqtools.plugins.qpipeline.runner.runner_utils.ckp_manager import CheckpointManager
-    from qqtools.plugins.qpipeline.runner.runner_utils.types import RunningState
-
-    repo_root = Path(__file__).resolve().parents[4]
-    check = subprocess.run(["git", "-C", str(repo_root), "rev-parse", "--verify", "v1.5.4"], capture_output=True)
-    assert check.returncode == 0, "Expected git tag v1.5.4 for live L0 compatibility test"
-    archive = subprocess.run(
-        ["git", "-C", str(repo_root), "archive", "v1.5.4", "src/qqtools"],
-        capture_output=True,
-        check=True,
-    )
-    v154_dir = tmp_path / "v154"
-    v154_dir.mkdir()
-    with tarfile.open(fileobj=BytesIO(archive.stdout)) as tar:
-        tar.extractall(v154_dir, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
-    v154_src = v154_dir / "src"
-
-    def _run_v154(code: str) -> subprocess.CompletedProcess:
-        env = os.environ.copy()
-        env["PYTHONPATH"] = str(v154_src)
-        blocked = {str(repo_root.resolve()), str((repo_root / "src").resolve())}
-        bootstrap = (
-            f"import sys\nfrom pathlib import Path\n"
-            f"_blocked = {blocked!r}\n"
-            f"sys.path[:] = [p for p in sys.path if p and str(Path(p).resolve()) not in _blocked]\n"
-            f"import qqtools\nassert qqtools.__version__ == '1.5.4', qqtools.__version__\n"
-        )
-        return subprocess.run(
-            [sys.executable, "-c", bootstrap + code],
-            cwd=str(tmp_path),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-
-    # (a) Real v1.5.4 writes standard checkpoints and records continuation LRs
-    v154_out = tmp_path / "v154_ckps"
-    v154_out.mkdir()
-    write_code = f"""
-import json, torch
-from torch import nn
-from qqtools.torch.nn import DoNothing
-from qqtools.plugins.qpipeline.entry_utils.scheduler import (
-    get_cosine_annealing_lr, get_step_lr, get_multi_step_lr, get_reduce_lr_on_plateau, get_lambda_lr, qWarmupScheduler
-)
-from qqtools.plugins.qpipeline.runner.runner_utils.ckp_manager import CheckpointManager
-from qqtools.plugins.qpipeline.runner.runner_utils.types import RunningState
-
-class _DummyTask:
-    def has_implemented(self, name): return False
-
-out_dir = {str(v154_out)!r}
-expected = {{}}
-
-def _save_and_continue(name, build_fn, pre_steps, post_steps, is_plateau=False):
-    torch.manual_seed(10)
-    m = nn.Linear(4, 1)
-    opt = torch.optim.SGD(m.parameters(), lr=0.1)
-    sched = build_fn(opt)
-    for i in range(pre_steps):
-        opt.step()
-        if is_plateau and sched.current_step >= sched.warmup_steps:
-            sched.step_main(metrics=1.0)
-        else:
-            sched.step_after_optimizer_update()
-    mgr = CheckpointManager(out_dir + "/" + name)
-    p = mgr.save(RunningState(epoch=1, global_step=pre_steps), m, _DummyTask(), opt, sched)
-    cont = []
-    for _ in range(post_steps):
-        opt.step()
-        if is_plateau and sched.current_step >= sched.warmup_steps:
-            sched.step_main(metrics=1.0)
-        else:
-            sched.step_after_optimizer_update()
-        cont.append(float(opt.param_groups[0]["lr"]))
-    expected[name] = {{"path": p, "cont": cont}}
-
-_save_and_continue("cosine_mid", lambda o: qWarmupScheduler(o, 2, 0.5, get_cosine_annealing_lr({{"T_max": 6, "eta_min": 0.0}}, o)), 1, 4)
-_save_and_continue("cosine_done", lambda o: qWarmupScheduler(o, 2, 0.5, get_cosine_annealing_lr({{"T_max": 6, "eta_min": 0.0}}, o)), 3, 3)
-_save_and_continue("step", lambda o: qWarmupScheduler(o, 1, 0.5, get_step_lr({{"step_size": 2, "gamma": 0.5}}, o)), 2, 3)
-_save_and_continue("multi_step", lambda o: qWarmupScheduler(o, 0, 1.0, get_multi_step_lr({{"milestones": [2, 4], "gamma": 0.5}}, o)), 1, 4)
-_save_and_continue("plateau", lambda o: qWarmupScheduler(o, 0, 1.0, torch.optim.lr_scheduler.ReduceLROnPlateau(o, factor=0.5, patience=1, threshold=5e-3)), 1, 3, is_plateau=True)
-_save_and_continue("lambda", lambda o: qWarmupScheduler(o, 0, 1.0, get_lambda_lr({{"lr_lambda": lambda e: 0.8 ** e}}, o)), 2, 3)
-_save_and_continue("disabled", lambda o: qWarmupScheduler(o, 0, 1.0, DoNothing()), 2, 2)
-
-# Special v1.5.4 case: resume active warmup into warmup_steps=0 and re-save -> warmup=None, current_step=1
-m_sp = nn.Linear(4, 1)
-o_sp = torch.optim.SGD(m_sp.parameters(), lr=0.1)
-s_sp = qWarmupScheduler(o_sp, 0, 1.0, get_cosine_annealing_lr({{"T_max": 6, "eta_min": 0.0}}, o_sp))
-raw = torch.load(expected["cosine_mid"]["path"], map_location="cpu")
-s_sp.load_state_dict(raw["scheduler_state_dict"])
-mgr_sp = CheckpointManager(out_dir + "/v154_warmup_none_step1")
-p_sp = mgr_sp.save(RunningState(epoch=1, global_step=1), m_sp, _DummyTask(), o_sp, s_sp)
-expected["v154_warmup_none_step1"] = {{"path": p_sp, "cont": []}}
-
-print("RESULT=" + json.dumps(expected))
-"""
-    proc_w = _run_v154(write_code)
-    assert proc_w.returncode == 0, proc_w.stderr
-    v154_data = json.loads(
-        next(line.split("=", 1)[1] for line in proc_w.stdout.splitlines() if line.startswith("RESULT="))
-    )
-
-    # (b) Patched 1.5.5 restores every v1.5.4 checkpoint (resume + fork) and matches continuation trajectories
-    builders_155 = {
-        "cosine_mid": lambda o: qWarmupScheduler(o, 2, 0.5, get_cosine_annealing_lr({"T_max": 6, "eta_min": 0.0}, o)),
-        "cosine_done": lambda o: qWarmupScheduler(o, 2, 0.5, get_cosine_annealing_lr({"T_max": 6, "eta_min": 0.0}, o)),
-        "step": lambda o: qWarmupScheduler(o, 1, 0.5, get_step_lr({"step_size": 2, "gamma": 0.5}, o)),
-        "multi_step": lambda o: qWarmupScheduler(o, 0, 1.0, get_multi_step_lr({"milestones": [2, 4], "gamma": 0.5}, o)),
-        "plateau": lambda o: qWarmupScheduler(
-            o, 0, 1.0, get_reduce_lr_on_plateau({"factor": 0.5, "patience": 1, "threshold": 1e-4}, o)
-        ),
-        "lambda": lambda o: qWarmupScheduler(
-            o, 0, 1.0, torch.optim.lr_scheduler.LambdaLR(o, lr_lambda=lambda e: 0.8**e)
-        ),
-        "disabled": lambda o: qWarmupScheduler(o, 0, 1.0, None),
-    }
-
-    task = TinyTask(num_samples=16, num_features=6)
-    head_out = tmp_path / "head_ckps"
-    head_out.mkdir()
-    head_saved = {}
-
-    for name, build_fn in builders_155.items():
-        for mode in ("resume", "fork"):
-            m = torch.nn.Linear(4, 1)
-            opt = torch.optim.SGD(m.parameters(), lr=0.1)
-            sched = build_fn(opt)
-            mgr = CheckpointManager(str(head_out / f"{name}_{mode}"))
-            mgr.load(
-                v154_data[name]["path"],
-                torch.device("cpu"),
-                m,
-                task,
-                opt,
-                sched,
-                state=RunningState(),
-                resume_mode=mode,
-            )
-            if name == "plateau":
-                assert sched.main_scheduler.threshold == pytest.approx(5e-3)
-            if mode == "resume":
-                p_head = mgr.save(RunningState(epoch=1, global_step=1), m, task, opt, sched)
-            cont = []
-            for _ in range(len(v154_data[name]["cont"])):
-                opt.step()
-                if sched.is_plateau and not sched.warming_up:
-                    sched.step_main(metrics=1.0)
-                else:
-                    sched.step_after_optimizer_update()
-                cont.append(float(opt.param_groups[0]["lr"]))
-            assert cont == pytest.approx(v154_data[name]["cont"], rel=0.0, abs=1e-12), (name, mode)
-            if mode == "resume":
-                head_saved[name] = {"path": p_head, "cont": cont}
-
-    # Verify v1.5.4 warmup=None, current_step=1 lossless restore
-    m_sp = torch.nn.Linear(4, 1)
-    o_sp = torch.optim.SGD(m_sp.parameters(), lr=0.1)
-    s_sp = qWarmupScheduler(o_sp, 0, 1.0, get_cosine_annealing_lr({"T_max": 6}, o_sp))
-    CheckpointManager(str(head_out / "sp")).load(
-        v154_data["v154_warmup_none_step1"]["path"], torch.device("cpu"), m_sp, task, o_sp, s_sp, state=RunningState()
-    )
-    assert s_sp.current_step == 1
-    assert s_sp.warmup_scheduler is None
-    assert s_sp.warming_up is False
-
-    # Verify legacy 4-key pre-step_on checkpoint loads cleanly
-    raw_cos = torch.load(v154_data["cosine_done"]["path"], map_location="cpu")
-    raw_cos["scheduler_state_dict"].pop("step_on", None)
-    p_4key = tmp_path / "legacy_4key.pt"
-    torch.save(raw_cos, p_4key)
-    m4 = torch.nn.Linear(4, 1)
-    o4 = torch.optim.SGD(m4.parameters(), lr=0.1)
-    s4 = qWarmupScheduler(o4, 2, 0.5, get_cosine_annealing_lr({"T_max": 6}, o4))
-    CheckpointManager(str(head_out / "4key")).load(
-        str(p_4key), torch.device("cpu"), m4, task, o4, s4, state=RunningState()
-    )
-    assert s4.step_on == "optimizer_step"
-    assert s4.current_step == 2
-
-    # (c) Real v1.5.4 loads patched 1.5.5 checkpoints back cleanly and matches continuation LRs
-    read_back_code = f"""
-import json, torch
-from torch import nn
-from qqtools.torch.nn import DoNothing
-from qqtools.plugins.qpipeline.entry_utils.scheduler import (
-    get_cosine_annealing_lr, get_step_lr, get_multi_step_lr, get_reduce_lr_on_plateau, get_lambda_lr, qWarmupScheduler
-)
-from qqtools.plugins.qpipeline.runner.runner_utils.ckp_manager import CheckpointManager
-from qqtools.plugins.qpipeline.runner.runner_utils.types import RunningState
-
-class _DummyTask:
-    def has_implemented(self, name): return False
-
-saved = {json.dumps(head_saved)}
-builders = {{
-    "cosine_mid": lambda o: qWarmupScheduler(o, 2, 0.5, get_cosine_annealing_lr({{"T_max": 6, "eta_min": 0.0}}, o)),
-    "cosine_done": lambda o: qWarmupScheduler(o, 2, 0.5, get_cosine_annealing_lr({{"T_max": 6, "eta_min": 0.0}}, o)),
-    "step": lambda o: qWarmupScheduler(o, 1, 0.5, get_step_lr({{"step_size": 2, "gamma": 0.5}}, o)),
-    "multi_step": lambda o: qWarmupScheduler(o, 0, 1.0, get_multi_step_lr({{"milestones": [2, 4], "gamma": 0.5}}, o)),
-    "plateau": lambda o: qWarmupScheduler(o, 0, 1.0, get_reduce_lr_on_plateau({{"factor": 0.5, "patience": 1}}, o)),
-    "lambda": lambda o: qWarmupScheduler(o, 0, 1.0, get_lambda_lr({{"lr_lambda": lambda e: 0.8 ** e}}, o)),
-    "disabled": lambda o: qWarmupScheduler(o, 0, 1.0, DoNothing()),
-}}
-for name, info in saved.items():
-    m = nn.Linear(4, 1)
-    opt = torch.optim.SGD(m.parameters(), lr=0.1)
-    sched = builders[name](opt)
-    mgr = CheckpointManager({str(tmp_path / "v154_reload")!r} + "/" + name)
-    mgr.load(info["path"], torch.device("cpu"), m, _DummyTask(), opt, sched, state=RunningState())
-    cont = []
-    for _ in range(len(info["cont"])):
-        opt.step()
-        if sched.is_plateau and sched.current_step >= sched.warmup_steps:
-            sched.step_main(metrics=1.0)
-        else:
-            sched.step_after_optimizer_update()
-        cont.append(float(opt.param_groups[0]["lr"]))
-    for a, b in zip(cont, info["cont"]):
-        assert abs(a - b) <= 1e-12, (name, cont, info["cont"])
-print("OK")
-"""
-    proc_r = _run_v154(read_back_code)
-    assert proc_r.returncode == 0, proc_r.stderr
-    assert "OK" in proc_r.stdout
-
-    # (d) qSafeExprLR standalone and wrapped (optimizer_step & valid_end) round-trip via CheckpointManager
-    for step_on in ("optimizer_step", "valid_end"):
-        m_e = TinyModel()
-        o_e = torch.optim.SGD(m_e.parameters(), lr=0.1)
-        s_e = qWarmupScheduler(o_e, 1, 0.5, get_expr_lr({"expr": "1 - 0.5 * u", "T_max": 4}, o_e), step_on=step_on)
-        o_e.step()
-        s_e.step_after_optimizer_update()
-        mgr_e = CheckpointManager(str(head_out / f"expr_{step_on}"))
-        p_e = mgr_e.save(RunningState(epoch=1, global_step=1), m_e, task, o_e, s_e)
-
-        m_e2 = TinyModel()
-        o_e2 = torch.optim.SGD(m_e2.parameters(), lr=0.1)
-        s_e2 = qWarmupScheduler(o_e2, 1, 0.5, get_expr_lr({"expr": "1 - 0.5 * u", "T_max": 4}, o_e2), step_on=step_on)
-        mgr_e.load(p_e, torch.device("cpu"), m_e2, task, o_e2, s_e2, state=RunningState())
-        assert s_e2.state_dict() == s_e.state_dict()
-        assert s_e2.get_last_lr() == pytest.approx(s_e.get_last_lr())
-
-    # Standalone qSafeExprLR round-trip
-    m_st = TinyModel()
-    o_st = torch.optim.SGD(m_st.parameters(), lr=0.1)
-    s_st = qSafeExprLR(o_st, expr="1 - 0.5 * u", T_max=4)
-    o_st.step()
-    s_st.step()
-    mgr_st = CheckpointManager(str(head_out / "expr_standalone"))
-    p_st = mgr_st.save(RunningState(epoch=1, global_step=1), m_st, task, o_st, s_st)
-    m_st2 = TinyModel()
-    o_st2 = torch.optim.SGD(m_st2.parameters(), lr=0.1)
-    s_st2 = qSafeExprLR(o_st2, expr="1.0", T_max=10)
-    mgr_st.load(p_st, torch.device("cpu"), m_st2, task, o_st2, s_st2, state=RunningState())
-    assert s_st2.state_dict() == s_st.state_dict()
 
 
 @pytest.mark.parametrize("distributed", [False, True])

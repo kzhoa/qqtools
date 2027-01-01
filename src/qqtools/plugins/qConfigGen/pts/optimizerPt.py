@@ -20,7 +20,7 @@ OPTIMIZER_PARAMS = {
     "adamw": ["lr", "weight_decay", "betas", "eps", "amsgrad"],
     "adam": ["lr", "weight_decay", "betas", "eps", "amsgrad"],
     "sgd": ["lr", "momentum", "dampening", "weight_decay", "nesterov"],
-    "rmsprop": ["lr", "alpha", "weight_decay", "momentum"],
+    "rmsprop": ["lr", "alpha", "eps", "weight_decay", "momentum", "centered"],
     "hybrid_muon": [
         "lr",
         "weight_decay",
@@ -60,6 +60,7 @@ OPTIMIZER_DEFAULTS = {
     "rmsprop": {
         "alpha": 0.99,
         "momentum": 0.0,
+        "centered": False,
     },
     "hybrid_muon": {
         "weight_decay": 0.0,
@@ -110,7 +111,7 @@ def parse_optimizer_input(
         return parse_finite_float(value, exclusive_min=0.0)
     if param_name == "betas":
         return parse_betas(value)
-    if param_name in ("amsgrad", "nesterov"):
+    if param_name in ("amsgrad", "nesterov", "centered"):
         return parse_bool(value)
 
     if default_value is None:

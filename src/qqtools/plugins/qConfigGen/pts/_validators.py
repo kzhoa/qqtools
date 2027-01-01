@@ -16,7 +16,7 @@ SCORE_TARGET_CHOICES: tuple[str, ...] = (
     "ema_test_metric",
 )
 
-STANDARD_EPOCH_SUFFIX_RE = re.compile(r"^\s*(?:0*[1-9][0-9]*(?:\.[0-9]+)?|0+\.0*[1-9][0-9]*)epoch\s*$")
+STANDARD_EPOCH_SUFFIX_RE = re.compile(r"^(?:[1-9][0-9]*(?:\.[0-9]+)?|0\.0*[1-9][0-9]*)epoch$")
 
 _TRUE_LITERALS = frozenset({"y", "yes", "true"})
 _FALSE_LITERALS = frozenset({"n", "no", "false"})
@@ -98,7 +98,7 @@ def parse_step_value(
         raise ValueError("Value cannot be empty.")
 
     if "epoch" in text.lower():
-        if not STANDARD_EPOCH_SUFFIX_RE.fullmatch(text):
+        if not STANDARD_EPOCH_SUFFIX_RE.fullmatch(raw):
             raise ValueError(
                 "Invalid epoch-suffix syntax. Use a positive lowercase string such as '0.5epoch' or '2epoch'."
             )

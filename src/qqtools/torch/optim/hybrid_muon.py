@@ -406,6 +406,101 @@ def _newton_schulz_orthogonalize_batched(
     return x.to(dtype=work_dtype)
 
 
+def validate_hybrid_checkpoint_state(
+    optimizer: "HybridMuon",
+    state_dict: Any,
+    *,
+    fresh_expected: bool = False,
+    check_live_roles: bool = True,
+    require_uniform_lr: bool = False,
+) -> tuple[dict[int, tuple[torch.Tensor, dict[str, Any]]], list[dict[str, Any]], Mapping[Any, Any]]:
+    """Validate a HybridMuon checkpoint state_dict without mutating the optimizer."""
+    if not isinstance(state_dict, Mapping):
+        raise ValueError("HybridMuon state_dict must be a mapping")
+    saved_state = state_dict.get("state")
+    saved_groups = state_dict.get("param_groups")
+    if not isinstance(saved_state, Mapping) or not isinstance(saved_groups, list):
+        raise ValueError("HybridMuon state_dict['state'] must be a mapping and 'param_groups' must be a list")
+    if len(saved_groups) != len(optimizer.param_groups):
+        raise ValueError(
+            f"Loaded state dict has {len(saved_groups)} param_groups, expected {len(optimizer.param_groups)}"
+        )
+
+    id_to_param: dict[int, tuple[torch.Tensor, dict[str, Any]]] = {}
+    new_groups: list[dict[str, Any]] = []
+    expected_pid = 0
+    master_lr = 0.0
+    required_option_keys = tuple(k for k in optimizer.defaults if k != "qqtools_kind")
+    for g_idx, (live_group, saved_group) in enumerate(zip(optimizer.param_groups, saved_groups, strict=True)):
+        path = f"param_groups[{g_idx}]"
+        if not isinstance(saved_group, Mapping):
+            raise ValueError(f"{path} must be a mapping")
+        kind = saved_group.get("qqtools_kind")
+        if kind != HYBRID_MUON_KIND:
+            raise ValueError(f"{path}.qqtools_kind must be {HYBRID_MUON_KIND!r}, got {kind!r}")
+        saved_pids = saved_group.get("params")
+        if not isinstance(saved_pids, list) or len(saved_pids) != len(live_group["params"]):
+            raise ValueError(f"{path} parameter count mismatch during load_state_dict")
+        expected_use_muon, expected_decay_exempt = optimizer._expected_group_roles[g_idx]
+        if check_live_roles and (
+            live_group.get("use_muon") != expected_use_muon or live_group.get("decay_exempt") != expected_decay_exempt
+        ):
+            raise ValueError(f"{path} live HybridMuon group role mismatch")
+        if "use_muon" not in saved_group:
+            raise ValueError(f"{path} is missing required 'use_muon'")
+        use_muon = _check_strict_bool(saved_group["use_muon"], f"{path}.use_muon")
+        if use_muon != expected_use_muon or use_muon != live_group["use_muon"]:
+            raise ValueError(f"{path}.use_muon mismatch during load_state_dict")
+        if "decay_exempt" not in saved_group:
+            raise ValueError(f"{path} is missing required 'decay_exempt'")
+        decay_exempt = _check_strict_bool(saved_group["decay_exempt"], f"{path}.decay_exempt")
+        if decay_exempt != expected_decay_exempt or decay_exempt != live_group["decay_exempt"]:
+            raise ValueError(f"{path}.decay_exempt mismatch during load_state_dict")
+
+        missing_keys = [k for k in required_option_keys if k not in saved_group]
+        if missing_keys:
+            raise ValueError(f"{path} is missing required HybridMuon option(s): {missing_keys}")
+        normalized = _validate_hybrid_muon_options({k: saved_group[k] for k in required_option_keys}, prefix=path)
+        if g_idx == 0:
+            master_lr = float(normalized["lr"])
+        elif require_uniform_lr and not math.isclose(float(normalized["lr"]), master_lr, rel_tol=1e-12, abs_tol=1e-15):
+            raise ValueError(f"{path}.lr={normalized['lr']!r} does not match master lr={master_lr!r}")
+        updated_group = dict(saved_group)
+        updated_group.update(normalized)
+        updated_group["params"] = list(live_group["params"])
+        updated_group["use_muon"] = use_muon
+        updated_group["decay_exempt"] = decay_exempt
+        updated_group["qqtools_kind"] = HYBRID_MUON_KIND
+        new_groups.append(updated_group)
+
+        for p_idx, (pid, param) in enumerate(zip(saved_pids, live_group["params"], strict=True)):
+            if type(pid) is not int or pid != expected_pid:
+                raise ValueError(
+                    f"{path}.params[{p_idx}] expected sequential integer parameter ID {expected_pid}, got {pid!r}"
+                )
+            id_to_param[pid] = (param, updated_group)
+            expected_pid += 1
+
+    for pid in saved_state:
+        if type(pid) is not int or pid not in id_to_param:
+            raise ValueError(f"Unknown parameter ID {pid!r} in HybridMuon state_dict['state']")
+
+    validated_entries: dict[int, dict[str, torch.Tensor]] = {}
+    for pid, entry in saved_state.items():
+        param, group = id_to_param[pid]
+        validated_entries[pid] = validate_hybrid_state_entry(
+            entry,
+            param,
+            use_muon=group["use_muon"],
+            amsgrad=group["amsgrad"],
+            path=f"state[{pid}]",
+            check_device=False,
+            check_finite=True,
+            fresh_expected=fresh_expected,
+        )
+    return id_to_param, new_groups, validated_entries
+
+
 class HybridMuon(Optimizer):
     """Single-optimizer wrapper routing 2D matrix groups to Muon and remaining groups to AdamW.
 
@@ -1002,6 +1097,27 @@ class HybridMuon(Optimizer):
 
         return loss
 
+    def _apply_validated_state_dict(
+        self,
+        state_dict: Mapping[str, Any],
+        validated: tuple[dict[int, tuple[torch.Tensor, dict[str, Any]]], list[dict[str, Any]], Mapping[Any, Any]],
+    ) -> None:
+        id_to_param, new_groups, validated_entries = validated
+        saved_state = state_dict["state"]
+        new_state: defaultdict[torch.Tensor, dict[str, Any]] = defaultdict(dict)
+        for pid, validated_tensors in validated_entries.items():
+            if not validated_tensors:
+                continue
+            param, group = id_to_param[pid]
+            work_dtype = _work_dtype_for(param)
+            materialized: dict[str, Any] = {} if group["use_muon"] else {"step": saved_state[pid]["step"]}
+            for key, raw_t in validated_tensors.items():
+                materialized[key] = raw_t.detach().to(device=param.device, dtype=work_dtype, copy=True)
+            new_state[param] = materialized
+
+        self.param_groups = new_groups
+        self.state = new_state
+
     def load_state_dict(self, state_dict: Mapping[str, Any]) -> None:
         """Load validated state directly into working precision without low-precision round-trips.
 
@@ -1011,90 +1127,7 @@ class HybridMuon(Optimizer):
         payload up front and binds promoted tensors directly from the original
         validated copies into each parameter's working precision.
         """
-        if not isinstance(state_dict, Mapping):
-            raise ValueError("HybridMuon state_dict must be a mapping")
-        if "state" not in state_dict or "param_groups" not in state_dict:
-            raise ValueError("HybridMuon state_dict must contain 'state' and 'param_groups'")
-        saved_state = state_dict["state"]
-        saved_groups = state_dict["param_groups"]
-        if not isinstance(saved_state, Mapping) or not isinstance(saved_groups, list):
-            raise ValueError("HybridMuon state_dict['state'] must be a mapping and 'param_groups' must be a list")
-        if len(saved_groups) != len(self.param_groups):
-            raise ValueError(
-                f"Loaded state dict has {len(saved_groups)} param_groups, expected {len(self.param_groups)}"
-            )
-
-        id_to_param: dict[int, tuple[torch.Tensor, dict[str, Any]]] = {}
-        new_groups: list[dict[str, Any]] = []
-        expected_pid = 0
-        required_option_keys = tuple(k for k in self.defaults if k != "qqtools_kind")
-        for g_idx, (live_group, saved_group) in enumerate(zip(self.param_groups, saved_groups, strict=True)):
-            path = f"param_groups[{g_idx}]"
-            if not isinstance(saved_group, Mapping):
-                raise ValueError(f"{path} must be a mapping")
-            saved_pids = saved_group.get("params")
-            if not isinstance(saved_pids, list) or len(saved_pids) != len(live_group["params"]):
-                raise ValueError(f"{path} parameter count mismatch during load_state_dict")
-            kind = saved_group.get("qqtools_kind")
-            if kind != HYBRID_MUON_KIND:
-                raise ValueError(f"{path}.qqtools_kind must be {HYBRID_MUON_KIND!r}, got {kind!r}")
-            if "use_muon" not in saved_group:
-                raise ValueError(f"{path} is missing required 'use_muon'")
-            expected_use_muon, expected_decay_exempt = self._expected_group_roles[g_idx]
-            use_muon = _check_strict_bool(saved_group["use_muon"], f"{path}.use_muon")
-            if use_muon != expected_use_muon or use_muon != live_group["use_muon"]:
-                raise ValueError(f"{path}.use_muon mismatch during load_state_dict")
-            if "decay_exempt" not in saved_group:
-                raise ValueError(f"{path} is missing required 'decay_exempt'")
-            decay_exempt = _check_strict_bool(saved_group["decay_exempt"], f"{path}.decay_exempt")
-            if decay_exempt != expected_decay_exempt or decay_exempt != live_group["decay_exempt"]:
-                raise ValueError(f"{path}.decay_exempt mismatch during load_state_dict")
-
-            missing_keys = [k for k in required_option_keys if k not in saved_group]
-            if missing_keys:
-                raise ValueError(f"{path} is missing required HybridMuon option(s): {missing_keys}")
-            normalized = _validate_hybrid_muon_options({k: saved_group[k] for k in required_option_keys}, prefix=path)
-            updated_group = dict(saved_group)
-            updated_group.update(normalized)
-            updated_group["params"] = list(live_group["params"])
-            updated_group["use_muon"] = use_muon
-            updated_group["decay_exempt"] = decay_exempt
-            updated_group["qqtools_kind"] = HYBRID_MUON_KIND
-            new_groups.append(updated_group)
-
-            for p_idx, (pid, param) in enumerate(zip(saved_pids, live_group["params"], strict=True)):
-                if type(pid) is not int or pid != expected_pid:
-                    raise ValueError(
-                        f"{path}.params[{p_idx}] expected sequential integer parameter ID {expected_pid}, got {pid!r}"
-                    )
-                id_to_param[pid] = (param, updated_group)
-                expected_pid += 1
-
-        for pid in saved_state:
-            if type(pid) is not int or pid not in id_to_param:
-                raise ValueError(f"Unknown parameter ID {pid!r} in HybridMuon state_dict['state']")
-
-        new_state: defaultdict[torch.Tensor, dict[str, Any]] = defaultdict(dict)
-        for pid, entry in saved_state.items():
-            param, group = id_to_param[pid]
-            use_muon = group["use_muon"]
-            amsgrad = group["amsgrad"]
-            validated_tensors = validate_hybrid_state_entry(
-                entry,
-                param,
-                use_muon=use_muon,
-                amsgrad=amsgrad,
-                path=f"state[{pid}]",
-                check_device=False,
-                check_finite=True,
-            )
-            if not validated_tensors:
-                continue
-            work_dtype = _work_dtype_for(param)
-            materialized: dict[str, Any] = {} if use_muon else {"step": entry["step"]}
-            for key, raw_t in validated_tensors.items():
-                materialized[key] = raw_t.detach().to(device=param.device, dtype=work_dtype, copy=True)
-            new_state[param] = materialized
-
-        self.param_groups = new_groups
-        self.state = new_state
+        validated = validate_hybrid_checkpoint_state(
+            self, state_dict, fresh_expected=False, check_live_roles=False, require_uniform_lr=False
+        )
+        self._apply_validated_state_dict(state_dict, validated)
