@@ -148,6 +148,61 @@ python entry.py \
 
 Configuration follows a standard YAML structure. See [qConfig Reference](../spec/qconfig.md) for details.
 
+## HybridMuon (Built-in Muon + AdamW)
+
+For models dominated by dense 2D linear layers, switch `optim.optimizer` to `hybrid_muon` without changing scheduler or checkpoint configuration:
+
+```yaml
+optim:
+  loss: mse
+  optimizer: hybrid_muon
+  optimizer_params:
+    lr: 0.001
+    weight_decay: 0.01
+    ns_dtype: auto       # FP64->FP64, FP32->FP32 on every device; opt into bfloat16 on native-BF16 CUDA
+    adamw_lr_scale: 1.0  # desired_aux_lr / master_lr
+  scheduler: cosine
+  scheduler_params: {T_max: 60000, eta_min: 1.0e-5}
+```
+
+### Routing and model hooks
+
+`qpipeline` automatically assigns a trainable parameter to Muon iff `p.ndim == 2 and min(p.shape) >= 8`, it is not owned directly by `nn.Embedding`, `nn.EmbeddingBag`, `nn.LayerNorm`, or `nn.RMSNorm` (preserving weight-tied embeddings), and it is not excluded by model hooks. Narrow readout matrices such as `Linear(256, 1)` or `Linear(256, 3)` automatically stay on AdamW. Declare wider domain-specific matrix exceptions via `no_muon() -> Iterable[str]` or `no_muon_deep() -> Iterable[str]`; weight-decay exemptions stay orthogonal via `no_decay()` / `no_decay_deep()`:
+
+```python
+class MyModel(nn.Module):
+    def no_muon_deep(self):
+        return {"readout.weight", "rbf.centers"}
+
+    def no_decay_deep(self):
+        return [name for name, p in self.named_parameters() if p.ndim < 2]
+```
+
+### Scaling auxiliary AdamW learning rate
+
+`adamw_lr_scale` equals `desired_aux_lr / master_lr`. If you raise the master `lr` above an AdamW baseline while keeping auxiliary parameters (embeddings, readout heads, norms, biases, scalar scales) at their prior LR, reduce `adamw_lr_scale` proportionally—for example, raising master `lr` from `0.001` to `0.005` with `adamw_lr_scale: 0.2` preserves an auxiliary LR of `0.001`. Note that this multiplier also scales auxiliary decoupled weight decay, and preserves a prior schedule trajectory only when the master schedule (including absolute floors) scales proportionally.
+
+### Standalone Python API and numerical exception contract
+
+```python
+import torch
+from qqtools.torch.optim import HybridMuon, NonFiniteGradientError
+
+optimizer = HybridMuon(
+    [
+        {"params": [hidden.weight], "use_muon": True},
+        {"params": [head.weight], "use_muon": False},
+        {"params": [hidden.bias, head.bias], "use_muon": False, "weight_decay": 0.0},
+    ],
+    lr=0.001,
+    weight_decay=0.01,
+)
+```
+
+`NonFiniteGradientError(FloatingPointError)` is the sole exception granting the optimizer's pre-write zero-mutation guarantee: when all participating parameters and existing optimizer states are finite while at least one participating gradient is non-finite, `step()` leaves parameters, state keys/tensors, step counters, and group metadata untouched. All other exceptions (`FloatingPointError` for existing parameter/state corruption or post-write arithmetic failures, `ValueError` for contract violations, OOM, etc.) carry no rollback guarantee—discard the session and recover from checkpoint. `qpipeline` remains fail-closed; standalone DDP callers wishing to skip bad-gradient steps must coordinate a global finite check *before* any rank enters `step()`.
+
+`hybrid_muon` is also supported in `optim.phases` and arrow-DSL schedules, including in-place `ns_dtype` / `adamw_lr_scale` changes and clean switches to or from `adamw`, `adam`, or `sgd`.
+
 ## Phased Optimization & Checkpoint Forking
 
 For a 10,000-update run, warm up for 1,000 updates, hold the learning rate for 7,000, then decay to zero over 2,000. Add these settings to your training config.
@@ -261,7 +316,7 @@ Because `batch_metric` and `post_metrics_to_value` remain phase-independent, tas
 
 In the runner, read `RunningAgent.optimizer` when needed. This read-only property follows optimizer replacements.
 
-**Operational compatibility (L0, `v1.5.6` → next release)**: upgrade is package-only (`pip install --upgrade qqtools`), with zero migration command and no required interruption for existing runs. Stage-local arrow DSL writes the unchanged `optim_phase_state.version == 1` schema (9-key built-in / 10-key `expr` serialization and name-agnostic `plan_digest`). Rolling back a stage-local arrow DSL checkpoint to `v1.5.6` requires only rewriting the config to equivalent flat `optim.phases` (no checkpoint migration). Plans compiled to `constant`, `linear`, or `cosine` also remain bidirectionally checkpoint-compatible with `v1.5.4` (rolling back arrow-DSL `linear(...)` to `v1.5.4` requires structured `optim.phases` with explicit `eta_min`, and `v1.5.4` rejects checkpoints containing `one_minus_sqrt` or `expr` fail-fast). Homogeneous package versions are required within each DDP process group. Invalid non-arrow root `optim.scheduler` strings alongside `optim.phases` and duplicate explicit keys within the same qConfig YAML mapping now fail fast.
+**Operational compatibility (L0, `v1.5.6` → next release)**: upgrade is package-only (`pip install --upgrade qqtools`), with zero migration command and no required interruption for existing runs. Native-optimizer (`adamw`/`adam`/`sgd`) stage-local arrow DSL writes the unchanged `optim_phase_state.version == 1` schema (9-key built-in / 10-key `expr` serialization and name-agnostic `plan_digest`). Rolling back a native-optimizer stage-local arrow DSL checkpoint to `v1.5.6` requires only rewriting the config to equivalent flat `optim.phases` (no checkpoint migration). Checkpoints produced by `hybrid_muon` (standard or phased) require a release supporting `hybrid_muon` — training-state rollback to earlier releases such as `v1.5.6` is unsupported (earlier readers reject phased `hybrid_muon` checkpoints, and may silently accept incompatible standard checkpoints into native optimizers). Use weight-only `init_file` to initialize weights on an older release. Native-optimizer plans compiled to `constant`, `linear`, or `cosine` also remain bidirectionally checkpoint-compatible with `v1.5.4` (rolling back arrow-DSL `linear(...)` to `v1.5.4` requires structured `optim.phases` with explicit `eta_min`, and `v1.5.4` rejects checkpoints containing `one_minus_sqrt` or `expr` fail-fast). Homogeneous package versions are required within each DDP process group. Invalid non-arrow root `optim.scheduler` strings alongside `optim.phases` and duplicate explicit keys within the same qConfig YAML mapping now fail fast.
 
 The WSD arrow DSL supports five flat verbs (`warmup`, `stable`, `linear`, `cosine`, `one_minus_sqrt`). For custom fixed-budget curves, use structured `optim.phases` with `scheduler: expr` (e.g. `expr: "1 / sqrt(1 + 9 * u)"`, zero `eval()`), and inspect the `entry` column in the startup `format_plan_summary()` table for boundary jumps. Standalone standard-mode `scheduler: expr` (`expr` + `T_max`) shares the same safe AST `u in [0, 1]` curve syntax as `optim.phases` `expr`. Legacy `scheduler: lambda` is deprecated (scheduled for removal in `1.6.0`); see the [phase rules](../spec/qconfig.md#phased-optimization), [fork constraints](../spec/qconfig.md#resume_mode-checkpoint-restore), and [Lambda LR migration paths](../spec/qconfig.md#lambda-lr-deprecated).
 

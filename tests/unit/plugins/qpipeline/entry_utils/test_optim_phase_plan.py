@@ -576,11 +576,14 @@ def test_real_config_schema():
         "dampening",
         "nesterov",
         "alpha",
+        "ns_steps",
+        "ns_dtype",
+        "adamw_lr_scale",
     }
     assert root["properties"]["lr"]["minimum"] == 1e-8
     assert set(patch["properties"]) == set(root["properties"]) - {"alpha"}
     assert props["scheduler_params"] == {"type": ["object", "null"]}
-    assert "allOf" in phase and len(phase["allOf"]) == 7
+    assert "allOf" in phase and len(phase["allOf"]) == 8
     assert props["ema_decay"] == {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}
     assert props["reset_optimizer"] == {"type": "boolean"}
     assert props["until"] == {"$ref": "#/properties/phases/additionalProperties/properties/steps"}

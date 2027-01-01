@@ -21,7 +21,21 @@ OPTIMIZER_PARAMS = {
     "adam": ["lr", "weight_decay", "betas", "eps", "amsgrad"],
     "sgd": ["lr", "momentum", "dampening", "weight_decay", "nesterov"],
     "rmsprop": ["lr", "alpha", "weight_decay", "momentum"],
+    "hybrid_muon": [
+        "lr",
+        "weight_decay",
+        "momentum",
+        "nesterov",
+        "ns_steps",
+        "ns_dtype",
+        "betas",
+        "eps",
+        "amsgrad",
+        "adamw_lr_scale",
+    ],
 }
+
+HYBRID_MUON_NS_DTYPE_CHOICES = ("auto", "bfloat16", "float32")
 
 # Interactive presets (note: omitted runtime weight_decay defaults to 0.0 per ADR-QPIPELINE-0008)
 OPTIMIZER_DEFAULTS = {
@@ -47,6 +61,17 @@ OPTIMIZER_DEFAULTS = {
         "alpha": 0.99,
         "momentum": 0.0,
     },
+    "hybrid_muon": {
+        "weight_decay": 0.0,
+        "momentum": 0.95,
+        "nesterov": True,
+        "ns_steps": 5,
+        "ns_dtype": "auto",
+        "betas": [0.9, 0.999],
+        "eps": 1.0e-8,
+        "amsgrad": False,
+        "adamw_lr_scale": 1.0,
+    },
 }
 
 EMA_DEFAULTS = {
@@ -61,14 +86,28 @@ EMA_DEVICE_CHOICES = ("cpu", "model")
 EMA_ACCUM_DTYPE_CHOICES = ("none", "float32", "float64")
 
 
-def parse_optimizer_input(value: str, default_value, *, param_name: str | None = None):
+def parse_optimizer_input(
+    value: str,
+    default_value,
+    *,
+    param_name: str | None = None,
+    optimizer_name: str | None = None,
+):
     """Parse and validate optimizer parameter input."""
     if param_name == "lr":
         return parse_finite_float(value, min_value=1.0e-8)
     if param_name == "eps":
         return parse_finite_float(value, min_value=1.0e-10)
+    if param_name == "momentum" and optimizer_name == "hybrid_muon":
+        return parse_finite_float(value, min_value=0.0, exclusive_max=1.0)
     if param_name in ("weight_decay", "momentum", "dampening", "alpha"):
         return parse_finite_float(value, min_value=0.0)
+    if param_name == "ns_steps":
+        return parse_int(value, min_value=1)
+    if param_name == "ns_dtype":
+        return parse_enum(value, HYBRID_MUON_NS_DTYPE_CHOICES)
+    if param_name == "adamw_lr_scale":
+        return parse_finite_float(value, exclusive_min=0.0)
     if param_name == "betas":
         return parse_betas(value)
     if param_name in ("amsgrad", "nesterov"):
@@ -177,23 +216,43 @@ def prompt_optimizer_params() -> dict:
 
     default_values = qt.qDict(OPTIMIZER_DEFAULTS["global"]).recursive_update(OPTIMIZER_DEFAULTS.get(optimizer, {}))
 
+    if optimizer == "hybrid_muon":
+        print_formatted_text(
+            "  📖 HybridMuon routes eligible 2D matrices (>= 8 on both axes, excluding Embedding/Norm/no_muon) "
+            "to Muon and remaining parameters to AdamW."
+        )
+        print_formatted_text(
+            "  📖 adamw_lr_scale = desired_aux_lr / master_lr (e.g., master lr 0.001 -> 0.005 with "
+            "adamw_lr_scale=0.2 keeps auxiliary AdamW LR at 0.001; note this also scales auxiliary weight decay)."
+        )
+
     params: dict = {}
     for param_name in OPTIMIZER_PARAMS[optimizer]:
+        completer = WordCompleter(HYBRID_MUON_NS_DTYPE_CHOICES) if param_name == "ns_dtype" else None
         while True:
             default_value = default_values.get(param_name)
             prompt_msg = f"  {param_name}"
             if param_name == "weight_decay":
                 prompt_msg += f" (preset: {default_value}; omitted runtime default is 0.0)"
+            elif param_name == "ns_dtype":
+                prompt_msg += f" [{'/'.join(HYBRID_MUON_NS_DTYPE_CHOICES)}] (default: {default_value})"
+            elif param_name == "adamw_lr_scale":
+                prompt_msg += f" (desired_aux_lr / master_lr, default: {default_value})"
             elif default_value is not None:
                 prompt_msg += f" (default: {default_value})"
             prompt_msg += ": "
 
-            value = prompt(prompt_msg).strip()
+            value = prompt(prompt_msg, completer=completer).strip()
             if not value and default_value is not None:
                 parsed = list(default_value) if isinstance(default_value, (list, tuple)) else default_value
             else:
                 try:
-                    parsed = parse_optimizer_input(value, default_value, param_name=param_name)
+                    parsed = parse_optimizer_input(
+                        value,
+                        default_value,
+                        param_name=param_name,
+                        optimizer_name=optimizer,
+                    )
                 except (ValueError, SyntaxError) as exc:
                     print_formatted_text(f"  ❌ Invalid input for {param_name}: {exc}")
                     continue
@@ -205,6 +264,14 @@ def prompt_optimizer_params() -> dict:
                 and (params.get("momentum", 0.0) <= 0.0 or params.get("dampening", 0.0) != 0.0)
             ):
                 print_formatted_text("  ❌ SGD nesterov=True requires momentum > 0 and dampening == 0.")
+                continue
+            if (
+                optimizer == "hybrid_muon"
+                and param_name == "nesterov"
+                and parsed is True
+                and params.get("momentum", 0.0) <= 0.0
+            ):
+                print_formatted_text("  ❌ HybridMuon nesterov=True requires momentum > 0.")
                 continue
 
             params[param_name] = parsed

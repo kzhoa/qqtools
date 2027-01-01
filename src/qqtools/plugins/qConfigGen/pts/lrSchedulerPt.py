@@ -70,7 +70,7 @@ WARMUP_DEFAULTS = {
 }
 
 STEP_ON_CHOICES = ("optimizer_step", "valid_end")
-PHASED_SUPPORTED_OPTIMIZERS = frozenset({"adamw", "adam", "sgd"})
+PHASED_SUPPORTED_OPTIMIZERS = frozenset({"adamw", "adam", "sgd", "hybrid_muon"})
 
 
 def parse_scheduler_input(
@@ -139,8 +139,8 @@ def _prompt_schedule_mode(*, optimizer: str | None, can_use_phased: bool) -> str
         if lowered == "phased" and can_use_phased:
             if optimizer is not None and optimizer.lower() not in PHASED_SUPPORTED_OPTIMIZERS:
                 print_formatted_text(
-                    f"❌ Phased optimization supports only adamw, adam, or sgd (current optimizer: {optimizer!r}). "
-                    "Choose 'standard' or 'none'."
+                    f"❌ Phased optimization supports only adamw, adam, sgd, or hybrid_muon "
+                    f"(current optimizer: {optimizer!r}). Choose 'standard' or 'none'."
                 )
                 continue
             return "phased"

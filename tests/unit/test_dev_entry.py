@@ -385,6 +385,7 @@ def test_existing_shared_environment_is_reused_dependency_only_with_primary_cons
             "pytest-xdist": "3.9.0",
             "ruff": "0.17.7",
             "build": "1.6.1",
+            "jsonschema": "4.26.0",
         }
         return EnvironmentMetadata(installed=installed, markers={r: True for r in reqs})
 
@@ -1209,6 +1210,7 @@ def test_env_removes_only_confirmed_editable_qqtools_and_rejects_wheel_install(e
         "pytest-xdist": "3.9.0",
         "ruff": "0.17.7",
         "build": "1.6.1",
+        "jsonschema": "4.26.0",
     }
     monkeypatch.setattr(entry, "valid_environment", lambda _py, _exp=(3, 13): True)
     monkeypatch.setattr(entry, "_prepare_qexp_minimal_venv", lambda _profile, *, no_wait=False: 0)

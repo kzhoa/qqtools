@@ -46,9 +46,12 @@ rejecting invalid non-arrow root `scheduler` values alongside `optim.phases`,
 and rejecting duplicate explicit keys within the same qConfig YAML mapping
 eliminate silent shadowing and parser drift.
 
-Phased optimizer support remains restricted to `adamw`, `adam`, and `sgd` until
-additional optimizers receive dedicated state contracts: on PyTorch 2.8,
-`RMSprop` raises `KeyError` on in-place `momentum: 0 -> >0` or
-`centered: False -> True` and retains dormant buffers in reverse, while `Adagrad`
-allocates non-empty state at construction (conflicting with empty-state fresh
-checkpoint validation) and applies an internal `lr_decay` effective-LR divisor.
+Phased optimizer support admits `adamw`, `adam`, `sgd`, and built-in
+`hybrid_muon` (which defines a dedicated state, group-role, and conditional
+`hybrid_layout_hash` contract while preserving v1 checkpoint compatibility for
+native-only plans). Additional optimizers remain excluded until they receive
+dedicated state contracts: on PyTorch 2.8, `RMSprop` raises `KeyError` on
+in-place `momentum: 0 -> >0` or `centered: False -> True` and retains dormant
+buffers in reverse, while `Adagrad` allocates non-empty state at construction
+(conflicting with empty-state fresh checkpoint validation) and applies an
+internal `lr_decay` effective-LR divisor.

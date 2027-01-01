@@ -511,15 +511,20 @@ For a backbone, `no_decay_deep()` might return `['cls_token', 'pos_embed',
 'blocks.0.norm1.weight', 'blocks.0.norm1.bias']`; the list must cover its intended
 subtree exclusions. If both methods exist, only `no_decay_deep` applies.
 
-Discovery is a no-op when weight decay is zero or omitted (omitted `weight_decay`
-defaults to `0.0` across all framework-constructed optimizers, including `AdamW`,
-overriding PyTorch's `0.01` default; see
+For native optimizers (`adamw`, `adam`, `sgd`), `no_decay` discovery is a no-op
+when weight decay is zero or omitted (omitted `weight_decay` defaults to `0.0`
+across all framework-constructed optimizers, including `AdamW`, overriding
+PyTorch's `0.01` default; see
 [ADR-QPIPELINE-0008](../../../../docs/adr/qpipeline/0008-zero-default-weight-decay-semantics.md)).
 Frozen parameters are excluded from optimizer groups, and unknown parameter names
 warn and are skipped. When exclusions exist, the regular and exempt groups share
 other optimizer settings but use configured weight decay and zero respectively.
-Without exclusions, the optimizer retains a single group.
+Without exclusions, a native optimizer retains a single group. By contrast,
+`hybrid_muon` always runs both `no_muon` and `no_decay` discovery and preserves
+distinct non-empty `(use_muon, decay_exempt)` parameter-group slots (up to four)
+even when `weight_decay` is `0.0`, keeping checkpoint layouts stable across decay
+changes.
 
 ## Configuration and phased optimization
 
-`$BASE` inherits configuration files (duplicate explicit keys within the same YAML mapping are rejected on qConfig load); `log_dir` selects the logs, checkpoints, and metrics location; `ckp_file` selects a checkpoint. See the [configuration specification](../../../../docs/spec/qconfig.md) for supported fields, dtype/EMA settings, and [phased optimization](../../../../docs/spec/qconfig.md#phased-optimization) (including stage-local WSD arrow DSL under `optim.phases.<stage>.scheduler` and optimizer switching for `adamw`, `adam`, and `sgd`). Applications needing custom batch dtype conversion can perform it in `pre_batch_forward`.
+`$BASE` inherits configuration files (duplicate explicit keys within the same YAML mapping are rejected on qConfig load); `log_dir` selects the logs, checkpoints, and metrics location; `ckp_file` selects a checkpoint. See the [configuration specification](../../../../docs/spec/qconfig.md) for supported fields, dtype/EMA settings, and [phased optimization](../../../../docs/spec/qconfig.md#phased-optimization) (including stage-local WSD arrow DSL under `optim.phases.<stage>.scheduler` and optimizer switching for `adamw`, `adam`, `sgd`, and `hybrid_muon`). Applications needing custom batch dtype conversion can perform it in `pre_batch_forward`.

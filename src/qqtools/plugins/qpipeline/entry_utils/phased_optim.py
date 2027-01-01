@@ -5,7 +5,7 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields, replace
 from decimal import Decimal
 from types import MappingProxyType
@@ -13,18 +13,30 @@ from typing import Any, Literal, Self
 
 from torch import Tensor, nn, optim
 
+from qqtools.torch.optim import HybridMuon
+from qqtools.torch.optim.hybrid_muon import HYBRID_MUON_KIND, _resolve_ns_dtype, validate_hybrid_state_entry
+
 from ._curve_expr import EXPR_CANONICAL_MAX, compile_cached_expr, eval_expr_factor, parse_and_canonicalize_expr
 from ._curve_expr import check_non_negative_finite as _float
-from .no_decay import build_param_groups, hash_param_group_names
+from .no_decay import (
+    HybridPartition,
+    build_hybrid_param_groups,
+    build_param_groups,
+    collect_no_decay_params,
+    hash_param_group_names,
+    partition_hybrid_params,
+    unwrap_logical_model,
+)
+from .optimizer import HYBRID_MUON_DEFAULTS, normalize_hybrid_muon_params
 from .qema import resolve_ema_params
 from .scheduler import SCHEDULER_GETTERS, is_disabled_scheduler_name
 
-OptimizerName = Literal["adamw", "adam", "sgd"]
+OptimizerName = Literal["adamw", "adam", "sgd", "hybrid_muon"]
 CurveName = Literal["constant", "linear", "cosine", "one_minus_sqrt", "expr"]
 
 _ADAM = {"weight_decay": 0.0, "betas": (0.9, 0.999), "eps": 1e-8, "amsgrad": False}
 _SGD = {"weight_decay": 0.0, "momentum": 0.0, "dampening": 0.0, "nesterov": False}
-_DEFAULTS = {"adamw": _ADAM, "adam": _ADAM, "sgd": _SGD}
+_DEFAULTS = {"adamw": _ADAM, "adam": _ADAM, "sgd": _SGD, "hybrid_muon": HYBRID_MUON_DEFAULTS}
 _CURVES = {
     "constant": set(),
     "linear": {"start_factor", "end_factor", "eta_min"},
@@ -145,12 +157,14 @@ def _decay(value: Any, path: str) -> float:
 
 def _optimizer(value: Any, path: str) -> OptimizerName:
     if not isinstance(value, str) or value.lower() not in _DEFAULTS:
-        raise ValueError(f"{path} must be adamw, adam or sgd")
+        raise ValueError(f"{path} must be adamw, adam, sgd or hybrid_muon")
     return value.lower()
 
 
 def _params(optimizer: OptimizerName, data: Mapping, path: str) -> dict[str, Any]:
     _keys(data, set(_DEFAULTS[optimizer]) | {"lr"}, path, exact=True)
+    if optimizer == "hybrid_muon":
+        return normalize_hybrid_muon_params(data, path=path, require_min_root_lr=False)
     params = {}
     for key, value in data.items():
         field = f"{path}.{key}"
@@ -165,7 +179,7 @@ def _params(optimizer: OptimizerName, data: Mapping, path: str) -> dict[str, Any
             params[key] = betas
         else:
             params[key] = _float(value, field)
-    if params.get("nesterov") and (params["momentum"] <= 0 or params["dampening"] != 0):
+    if optimizer == "sgd" and params.get("nesterov") and (params["momentum"] <= 0 or params["dampening"] != 0):
         raise ValueError(f"{path}.nesterov requires positive momentum and zero dampening")
     return params
 
@@ -243,7 +257,10 @@ def _validate_in_place(previous: OptimPhase, phase: OptimPhase) -> None:
     for key in ("betas", "amsgrad"):
         if before.get(key) != after.get(key):
             raise ValueError(f"{path}.optimizer_params.{key} change requires reset_optimizer: true")
-    if before.get("momentum", 0) > 0 and after["momentum"] == 0:
+    if previous.optimizer == "hybrid_muon":
+        if before["momentum"] != after["momentum"]:
+            raise ValueError(f"{path}.optimizer_params.momentum change requires reset_optimizer: true")
+    elif previous.optimizer == "sgd" and before.get("momentum", 0) > 0 and after["momentum"] == 0:
         raise ValueError(f"{path}.optimizer_params.momentum removal requires reset_optimizer: true")
 
 
@@ -280,6 +297,10 @@ class OptimPhasePlan:
     @property
     def budget(self) -> int:
         return self.phases[-1].end_step
+
+    @property
+    def has_hybrid_muon(self) -> bool:
+        return any(phase.optimizer == "hybrid_muon" for phase in self.phases)
 
     @property
     def plan_digest(self) -> str:
@@ -367,9 +388,20 @@ class ParamGroupLayout:
     decay_group_indices: tuple[int, ...]
     no_decay_group_indices: tuple[int, ...]
     param_group_names_hash: str
+    hybrid: HybridPartition | None = None
+
+    @property
+    def hybrid_layout_hash(self) -> str | None:
+        return None if self.hybrid is None else self.hybrid.hybrid_layout_hash
 
     @classmethod
-    def from_model(cls, logical_model: nn.Module, *, optim_model: nn.Module | None = None) -> Self:
+    def from_model(
+        cls,
+        logical_model: nn.Module,
+        *,
+        optim_model: nn.Module | None = None,
+        include_hybrid: bool = False,
+    ) -> Self:
         """Bind logical names to the exact ordered parameters used for optimization."""
         optim_model = logical_model if optim_model is None else optim_model
         names = {id(p): name for name, p in logical_model.named_parameters() if p.requires_grad}
@@ -377,11 +409,28 @@ class ParamGroupLayout:
             raise ValueError("Expected at least one trainable parameter")
         if list(names) != [id(p) for p in optim_model.parameters() if p.requires_grad]:
             raise ValueError("optim_model trainable parameter identity or order mismatch")
-        raw = build_param_groups(logical_model, {"weight_decay": 0.0}, force_split_no_decay=True)
+        no_decay_names = collect_no_decay_params(logical_model)
+        raw = build_param_groups(
+            logical_model, {"weight_decay": 0.0}, no_decay_names=no_decay_names, force_split_no_decay=True
+        )
         groups = tuple(tuple(group["params"]) for group in raw)
         group_names = tuple(tuple(names[id(p)] for p in group) for group in groups)
         digest = hash_param_group_names(group_names)
-        return cls(groups, group_names, (0,), (1,) if len(groups) == 2 else (), digest)
+        resolved_no_decay = group_names[1] if len(group_names) == 2 else ()
+        hybrid = (
+            partition_hybrid_params(logical_model, optim_model=optim_model, no_decay_names=resolved_no_decay)
+            if include_hybrid
+            else None
+        )
+        return cls(groups, group_names, (0,), (1,) if len(groups) == 2 else (), digest, hybrid=hybrid)
+
+    def with_hybrid(self, logical_model: nn.Module, *, optim_model: nn.Module | None = None) -> Self:
+        """Return a layout carrying the frozen hybrid partition over the same model."""
+        if self.hybrid is not None:
+            return self
+        resolved_no_decay = self.group_names[1] if len(self.group_names) == 2 else ()
+        hybrid = partition_hybrid_params(logical_model, optim_model=optim_model, no_decay_names=resolved_no_decay)
+        return replace(self, hybrid=hybrid)
 
 
 def parse_step_literal(value: int | str) -> int:
@@ -707,7 +756,10 @@ def _compile_optim_phases(
 
     optimizer = _optimizer(optim.get("optimizer"), "optim.optimizer")
     root = _mapping(optim.get("optimizer_params"), "optim.optimizer_params")
-    params = _params(optimizer, {**_DEFAULTS[optimizer], **root}, "optim.optimizer_params")
+    if optimizer == "hybrid_muon":
+        params = normalize_hybrid_muon_params(root, path="optim.optimizer_params", require_min_root_lr=True)
+    else:
+        params = _params(optimizer, {**_DEFAULTS[optimizer], **root}, "optim.optimizer_params")
     resolved_ema = resolve_ema_params(optim.get("ema_params"))
     decay = resolved_ema.ema_decay if resolved_ema.ema else None
 
@@ -794,6 +846,14 @@ def format_plan_summary(plan: OptimPhasePlan) -> str:
     return "\n".join(lines)
 
 
+def expected_phase_state_keys(plan: OptimPhasePlan) -> set[str]:
+    """Return the exact key set required in ``optim_phase_state`` for a plan."""
+    keys = {"version", "completed_steps", "param_group_names_hash", "plan"}
+    if plan.has_hybrid_muon:
+        keys.add("hybrid_layout_hash")
+    return keys
+
+
 def validate_phase_checkpoint_state(
     *,
     requested_plan: OptimPhasePlan,
@@ -801,22 +861,34 @@ def validate_phase_checkpoint_state(
     phase_state: Mapping[str, Any],
     global_step: int,
     allow_future_edit: bool = False,
+    hybrid_layout_hash: str | None = None,
+    _saved_plan: OptimPhasePlan | None = None,
 ) -> OptimPhasePlan:
     """Validate the saved plan and executed history before applying any checkpoint state."""
     _bool(allow_future_edit, "allow_future_edit")
-    required = {"version", "completed_steps", "param_group_names_hash", "plan"}
-    _keys(_mapping(phase_state, "phase_state"), required, "phase_state", exact=True)
-    if type(phase_state["version"]) is not int or phase_state["version"] != 1:
+    phase_map = _mapping(phase_state, "phase_state")
+    if "plan" not in phase_map:
+        raise ValueError("phase_state.plan is required")
+    saved = _saved_plan if _saved_plan is not None else OptimPhasePlan.from_dict(phase_map["plan"])
+    _keys(phase_map, expected_phase_state_keys(saved), "phase_state", exact=True)
+    if type(phase_map["version"]) is not int or phase_map["version"] != 1:
         raise ValueError("Unsupported phase_state.version")
     if type(global_step) is not int or global_step < 0:
         raise ValueError("global_step must be a non-negative integer")
-    if type(phase_state["completed_steps"]) is not int or phase_state["completed_steps"] != global_step:
+    if type(phase_map["completed_steps"]) is not int or phase_map["completed_steps"] != global_step:
         raise ValueError("phase_state.completed_steps must equal global_step")
     if not isinstance(param_group_names_hash, str) or not param_group_names_hash:
         raise ValueError("Expected a non-empty param_group_names_hash")
-    if phase_state["param_group_names_hash"] != param_group_names_hash:
+    if phase_map["param_group_names_hash"] != param_group_names_hash:
         raise ValueError("phase_state.param_group_names_hash mismatch")
-    saved = OptimPhasePlan.from_dict(phase_state["plan"])
+    if saved.has_hybrid_muon:
+        saved_hybrid_hash = phase_map["hybrid_layout_hash"]
+        if not isinstance(saved_hybrid_hash, str) or not saved_hybrid_hash:
+            raise ValueError("Expected a non-empty phase_state.hybrid_layout_hash")
+        if not isinstance(hybrid_layout_hash, str) or not hybrid_layout_hash:
+            raise ValueError("Expected a non-empty live hybrid_layout_hash for a saved HybridMuon plan")
+        if saved_hybrid_hash != hybrid_layout_hash:
+            raise ValueError("phase_state.hybrid_layout_hash mismatch")
     if global_step > min(saved.budget, requested_plan.budget):
         raise ValueError("global_step exceeds plan budget")
     if not allow_future_edit:
@@ -837,24 +909,137 @@ def validate_phase_checkpoint_state(
     return saved
 
 
-_OPTIMIZERS = {"adamw": optim.AdamW, "adam": optim.Adam, "sgd": optim.SGD}
+_OPTIMIZERS = {"adamw": optim.AdamW, "adam": optim.Adam, "sgd": optim.SGD, "hybrid_muon": HybridMuon}
 _FACTORY = object()
 
 
+def _active_param_groups(phase: OptimPhase, groups: ParamGroupLayout) -> tuple[tuple[nn.Parameter, ...], ...]:
+    if phase.optimizer == "hybrid_muon":
+        if groups.hybrid is None:
+            raise ValueError("HybridMuon phase requires a hybrid parameter layout")
+        return groups.hybrid.groups
+    return groups.groups
+
+
 def _weight_decay(phase: OptimPhase, groups: ParamGroupLayout, index: int) -> float:
+    if phase.optimizer == "hybrid_muon":
+        if groups.hybrid is None:
+            raise ValueError("HybridMuon phase requires a hybrid parameter layout")
+        return 0.0 if groups.hybrid.group_decay_exempt[index] else phase.optimizer_params["weight_decay"]
     return phase.optimizer_params["weight_decay"] if index in groups.decay_group_indices else 0.0
+
+
+def _native_tensor_is_finite(tensor: Tensor) -> bool:
+    """Check finiteness across dense, complex, and sparse native PyTorch state tensors."""
+    if tensor.is_sparse:
+        values = tensor._values()
+        return _native_tensor_is_finite(values) if values.numel() > 0 else True
+    if tensor.is_complex():
+        return bool(tensor.real.isfinite().all().item() and tensor.imag.isfinite().all().item())
+    if tensor.is_floating_point():
+        return bool(tensor.isfinite().all().item())
+    return True
+
+
+def _validate_native_state_entry(
+    entry: Any,
+    param: nn.Parameter,
+    *,
+    phase: OptimPhase,
+    pid: int | str,
+    fresh_expected: bool = False,
+) -> None:
+    """Validate one native (AdamW/Adam/SGD) optimizer state entry for save or restore."""
+    _mapping(entry, "optimizer_state.state entry")
+    if (
+        phase.optimizer == "sgd"
+        and phase.optimizer_params.get("momentum") == 0
+        and entry.get("momentum_buffer") is not None
+    ):
+        raise ValueError("Unexpected momentum_buffer for SGD without momentum")
+    if not entry:
+        return
+    if fresh_expected:
+        raise ValueError("Expected empty optimizer state at initialization or rebuild")
+    if phase.optimizer == "sgd":
+        keys: tuple[str, ...] = ("momentum_buffer",) if phase.optimizer_params["momentum"] > 0 else ()
+    else:
+        step = entry.get("step")
+        if isinstance(step, Tensor) and step.ndim == 0:
+            step = step.item()
+        if isinstance(step, bool) or not isinstance(step, (int, float)) or step < 0:
+            raise ValueError("Invalid Adam optimizer step")
+        if isinstance(step, float) and (not math.isfinite(step) or step != int(step)):
+            raise ValueError("Invalid Adam optimizer step")
+        keys = ("exp_avg", "exp_avg_sq")
+        if phase.optimizer_params["amsgrad"]:
+            keys += ("max_exp_avg_sq",)
+    tensors: dict[str, Tensor] = {}
+    for key in keys:
+        tensor = entry.get(key)
+        if not isinstance(tensor, Tensor) or tensor.shape != param.shape:
+            raise ValueError(f"Invalid optimizer state tensor {key} for parameter {pid}")
+        if not _native_tensor_is_finite(tensor):
+            raise ValueError(f"Non-finite optimizer state tensor {key} for parameter {pid}")
+        tensors[key] = tensor
+    if phase.optimizer in ("adam", "adamw"):
+        exp_avg_sq = tensors["exp_avg_sq"]
+        if not exp_avg_sq.is_sparse and not exp_avg_sq.is_complex():
+            if bool((exp_avg_sq < 0).any().item()):
+                raise ValueError(f"Negative optimizer state tensor exp_avg_sq for parameter {pid}")
+            if phase.optimizer_params["amsgrad"]:
+                max_sq = tensors["max_exp_avg_sq"]
+                if not max_sq.is_sparse and not max_sq.is_complex():
+                    if bool((max_sq < 0).any().item()):
+                        raise ValueError(f"Negative optimizer state tensor max_exp_avg_sq for parameter {pid}")
+                    if bool((max_sq < exp_avg_sq).any().item()):
+                        raise ValueError(f"Optimizer state max_exp_avg_sq < exp_avg_sq for parameter {pid}")
+
+
+def validate_phased_live_optimizer_state(
+    optimizer: optim.Optimizer,
+    phase: OptimPhase,
+    *,
+    fresh_expected: bool = False,
+) -> None:
+    """Validate live optimizer state integrity for either HybridMuon or native phased leaves."""
+    if isinstance(optimizer, HybridMuon):
+        optimizer.validate_live_integrity(fresh_expected=fresh_expected)
+        return
+    live_params = {p for group in optimizer.param_groups for p in group["params"]}
+    for idx, (param, entry) in enumerate(optimizer.state.items()):
+        if param not in live_params:
+            raise ValueError("Optimizer live state contains orphan parameter key")
+        _validate_native_state_entry(
+            entry,
+            param,
+            phase=phase,
+            pid=f"live:{idx}",
+            fresh_expected=fresh_expected,
+        )
 
 
 def _validate_groups(
     param_groups, groups: ParamGroupLayout, phase: OptimPhase, lr: float, *, require_decoupled_key: bool = False
 ) -> None:
-    if not isinstance(param_groups, list) or len(param_groups) != len(groups.groups):
+    active = _active_param_groups(phase, groups)
+    if not isinstance(param_groups, list) or len(param_groups) != len(active):
         raise ValueError("Optimizer param_groups count mismatch")
     for i, group in enumerate(param_groups):
         path = f"param_groups[{i}]"
         params = _mapping(group, path).get("params")
-        if not isinstance(params, list) or len(params) != len(groups.groups[i]):
+        if not isinstance(params, list) or len(params) != len(active[i]):
             raise ValueError(f"{path} parameter count mismatch")
+        if phase.optimizer == "hybrid_muon":
+            assert groups.hybrid is not None
+            if group.get("qqtools_kind") != HYBRID_MUON_KIND:
+                raise ValueError(f"{path}.qqtools_kind mismatch")
+            if group.get("use_muon") is not groups.hybrid.group_use_muon[i]:
+                raise ValueError(f"{path}.use_muon mismatch")
+            if group.get("decay_exempt") is not groups.hybrid.group_decay_exempt[i]:
+                raise ValueError(f"{path}.decay_exempt mismatch")
+        elif "qqtools_kind" in group:
+            raise ValueError(f"{path} unexpected qqtools_kind tag for native optimizer {phase.optimizer}")
         actual = _params(phase.optimizer, {k: group.get(k) for k in phase.optimizer_params}, path)
         for key, expected in phase.optimizer_params.items():
             if key == "weight_decay":
@@ -863,7 +1048,7 @@ def _validate_groups(
                 raise ValueError(f"{path}.{key} mismatch")
         if not math.isclose(actual["lr"], lr, rel_tol=1e-12, abs_tol=1e-15):
             raise ValueError(f"{path}.lr mismatch")
-        if (
+        if phase.optimizer != "hybrid_muon" and (
             (
                 (require_decoupled_key or "decoupled_weight_decay" in group)
                 and group.get("decoupled_weight_decay") is not (phase.optimizer == "adamw")
@@ -882,34 +1067,39 @@ def _validate_optimizer_state(payload, groups, phase, lr, *, fresh_expected=Fals
     ids = [pid for group in payload["param_groups"] for pid in group["params"]]
     if any(type(pid) is not int or pid != i for i, pid in enumerate(ids)):
         raise ValueError("Expected sequential integer parameter IDs starting at zero")
-    flat_params = [p for group in groups.groups for p in group]
+    active = _active_param_groups(phase, groups)
+    flat_params = [p for group in active for p in group]
+    if phase.optimizer == "hybrid_muon":
+        assert groups.hybrid is not None
+        flat_use_muon = [
+            use_muon for group, use_muon in zip(active, groups.hybrid.group_use_muon, strict=True) for _ in group
+        ]
+        amsgrad = phase.optimizer_params["amsgrad"]
+        for pid, entry in state.items():
+            if type(pid) is not int or not 0 <= pid < len(ids):
+                raise ValueError("Unknown optimizer state parameter ID")
+            validate_hybrid_state_entry(
+                entry,
+                flat_params[pid],
+                use_muon=flat_use_muon[pid],
+                amsgrad=amsgrad,
+                path=f"optimizer_state.state[{pid}]",
+                check_device=False,
+                check_finite=True,
+                fresh_expected=fresh_expected,
+            )
+        return
+
     for pid, entry in state.items():
         if type(pid) is not int or not 0 <= pid < len(ids):
             raise ValueError("Unknown optimizer state parameter ID")
-        _mapping(entry, "optimizer_state.state entry")
-        if phase.optimizer_params.get("momentum") == 0 and entry.get("momentum_buffer") is not None:
-            raise ValueError("Unexpected momentum_buffer for SGD without momentum")
-        if not entry:
-            continue
-        if fresh_expected:
-            raise ValueError("Expected empty optimizer state at initialization or rebuild")
-        if phase.optimizer == "sgd":
-            keys = ("momentum_buffer",) if phase.optimizer_params["momentum"] > 0 else ()
-        else:
-            step = entry.get("step")
-            if isinstance(step, Tensor) and step.ndim == 0:
-                step = step.item()
-            if isinstance(step, bool) or not isinstance(step, (int, float)) or step < 0:
-                raise ValueError("Invalid Adam optimizer step")
-            if isinstance(step, float) and (not math.isfinite(step) or step != int(step)):
-                raise ValueError("Invalid Adam optimizer step")
-            keys = ("exp_avg", "exp_avg_sq")
-            if phase.optimizer_params["amsgrad"]:
-                keys += ("max_exp_avg_sq",)
-        for key in keys:
-            tensor = entry.get(key)
-            if not isinstance(tensor, Tensor) or tensor.shape != flat_params[pid].shape:
-                raise ValueError(f"Invalid optimizer state tensor {key} for parameter {pid}")
+        _validate_native_state_entry(
+            entry,
+            flat_params[pid],
+            phase=phase,
+            pid=pid,
+            fresh_expected=fresh_expected,
+        )
 
 
 class OptimPhaseController:
@@ -927,7 +1117,10 @@ class OptimPhaseController:
         lr = plan._lr_at_index(self._phase_index, step)
         self._optimizer = self._build_optimizer(phase, lr)
         if state is not None:
-            self.optimizer.load_state_dict(copy.deepcopy(dict(state)))
+            if isinstance(self.optimizer, HybridMuon):
+                self.optimizer.load_state_dict(dict(state))
+            else:
+                self.optimizer.load_state_dict(copy.deepcopy(dict(state)))
             self._apply_phase(phase, lr)
         if set_ema_decay is not None:
             set_ema_decay(phase.ema_decay)
@@ -936,6 +1129,8 @@ class OptimPhaseController:
     def _validate_inputs(plan, groups, set_ema_decay) -> None:
         if not isinstance(plan, OptimPhasePlan) or not isinstance(groups, ParamGroupLayout) or not any(groups.groups):
             raise ValueError("Expected an OptimPhasePlan and non-empty ParamGroupLayout")
+        if plan.has_hybrid_muon and groups.hybrid is None:
+            raise ValueError("HybridMuon plan requires ParamGroupLayout built with include_hybrid=True")
         if plan.phases[0].ema_decay is None:
             if set_ema_decay is not None:
                 raise ValueError("set_ema_decay requires EMA")
@@ -960,20 +1155,32 @@ class OptimPhaseController:
         global_step: int,
         allow_future_edit: bool = False,
         set_ema_decay: Callable[[float], None] | None = None,
+        _validated_saved_plan: OptimPhasePlan | None = None,
     ) -> Self:
         _bool(allow_future_edit, "allow_future_edit")
         cls._validate_inputs(plan, groups, set_ema_decay)
-        saved = validate_phase_checkpoint_state(
-            requested_plan=plan,
-            param_group_names_hash=groups.param_group_names_hash,
-            phase_state=phase_state,
-            global_step=global_step,
-            allow_future_edit=allow_future_edit,
+        saved = (
+            _validated_saved_plan
+            if _validated_saved_plan is not None
+            else validate_phase_checkpoint_state(
+                requested_plan=plan,
+                param_group_names_hash=groups.param_group_names_hash,
+                phase_state=phase_state,
+                global_step=global_step,
+                allow_future_edit=allow_future_edit,
+                hybrid_layout_hash=groups.hybrid_layout_hash,
+            )
         )
         parent = saved.phases[saved.phase_index_at(global_step)]
         parent_action = saved.action_at(global_step)
         fresh = global_step == 0 or parent_action != "keep"
-        _validate_optimizer_state(optimizer_state, groups, parent, saved.lr_at(global_step), fresh_expected=fresh)
+        _validate_optimizer_state(
+            optimizer_state,
+            groups,
+            parent,
+            saved.lr_at(global_step),
+            fresh_expected=fresh,
+        )
         # At zero steps a fork has no optimizer history to carry across structural edits.
         child = plan.phases[plan.phase_index_at(global_step)]
         if allow_future_edit and global_step == 0:
@@ -1022,6 +1229,16 @@ class OptimPhaseController:
 
     def _build_optimizer(self, phase: OptimPhase, lr: float | None = None) -> optim.Optimizer:
         lr = phase.start_lr if lr is None else lr
+        if phase.optimizer == "hybrid_muon":
+            if self._groups.hybrid is None:
+                raise ValueError("HybridMuon phase requires a hybrid parameter layout")
+            groups = build_hybrid_param_groups(
+                self._groups.hybrid,
+                phase.optimizer_params,
+                lr=lr,
+                initial_lr=lr,
+            )
+            return HybridMuon(groups, **dict(phase.optimizer_params, lr=lr))
         groups = [
             dict(
                 params=list(params),
@@ -1034,6 +1251,16 @@ class OptimPhaseController:
         return _OPTIMIZERS[phase.optimizer](groups, **dict(phase.optimizer_params, lr=lr))
 
     def _apply_phase(self, phase: OptimPhase, lr: float) -> None:
+        if phase.optimizer == "hybrid_muon":
+            keys = ("nesterov", "ns_steps", "ns_dtype", "eps", "adamw_lr_scale")
+            options = {key: phase.optimizer_params[key] for key in keys}
+            for i, group in enumerate(self.optimizer.param_groups):
+                if group.get("use_muon") or options["ns_dtype"] == "bfloat16":
+                    for param in group["params"]:
+                        _resolve_ns_dtype(param, options["ns_dtype"])
+                group.update(options)
+                group.update(lr=lr, initial_lr=lr, weight_decay=_weight_decay(phase, self._groups, i))
+            return
         keys = ("momentum", "dampening", "nesterov") if phase.optimizer == "sgd" else ("eps",)
         options = {key: phase.optimizer_params[key] for key in keys}
         for i, group in enumerate(self.optimizer.param_groups):
@@ -1092,11 +1319,33 @@ class OptimPhaseController:
             self._drop_optimizer(primary_error=exc)
             raise
 
+    def validate_model_binding(self, model: nn.Module) -> None:
+        """Verify active optimizer parameters still match the current model identity and order."""
+        logical_model = unwrap_logical_model(model)
+        logical_param_names = {id(p): name for name, p in logical_model.named_parameters()}
+        optim_param_ids = {id(p) for p in model.parameters()}
+        phase = self._plan.phases[self._phase_index]
+        active_groups = _active_param_groups(phase, self._groups)
+        active_names = (
+            self._groups.hybrid.group_names
+            if phase.optimizer == "hybrid_muon" and self._groups.hybrid is not None
+            else self._groups.group_names
+        )
+        for group_params, group_names in zip(active_groups, active_names, strict=True):
+            for param, expected_name in zip(group_params, group_names, strict=True):
+                pid = id(param)
+                if pid not in optim_param_ids or logical_param_names.get(pid) != expected_name:
+                    raise RuntimeError(
+                        f"Phased optimizer parameter {expected_name!r} no longer matches current model parameter."
+                    )
+
     def phase_state_dict(self) -> dict[str, Any]:
         phase = self._plan.phases[self._phase_index]
         if type(self.optimizer) is not _OPTIMIZERS[phase.optimizer]:
             raise RuntimeError("Optimizer class mismatch")
         live = self.optimizer.param_groups
+        fresh_expected = self._completed_steps == 0 or self._plan.action_at(self._completed_steps) != "keep"
+        active = _active_param_groups(phase, self._groups)
         try:
             _validate_groups(
                 live,
@@ -1107,14 +1356,19 @@ class OptimPhaseController:
                     phase.optimizer == "adamw" and "decoupled_weight_decay" in self.optimizer.defaults
                 ),
             )
+            validate_phased_live_optimizer_state(self.optimizer, phase, fresh_expected=fresh_expected)
         except ValueError as exc:
             raise RuntimeError(str(exc)) from exc
-        for group, expected in zip(live, self._groups.groups, strict=True):
+        for group, expected in zip(live, active, strict=True):
             if any(a is not b for a, b in zip(group["params"], expected, strict=True)):
                 raise RuntimeError("Optimizer parameter identity or order mismatch")
-        return {
+        result: dict[str, Any] = {
             "version": 1,
             "completed_steps": self._completed_steps,
             "param_group_names_hash": self._groups.param_group_names_hash,
             "plan": self._plan.to_dict(),
         }
+        if self._plan.has_hybrid_muon:
+            assert self._groups.hybrid is not None
+            result["hybrid_layout_hash"] = self._groups.hybrid.hybrid_layout_hash
+        return result

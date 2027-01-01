@@ -441,7 +441,10 @@
                             "momentum": false,
                             "dampening": false,
                             "nesterov": false,
-                            "alpha": false
+                            "alpha": false,
+                            "ns_steps": false,
+                            "ns_dtype": false,
+                            "adamw_lr_scale": false
                         }
                     }
                 }
@@ -465,7 +468,34 @@
                             "betas": false,
                             "eps": false,
                             "amsgrad": false,
-                            "alpha": false
+                            "alpha": false,
+                            "ns_steps": false,
+                            "ns_dtype": false,
+                            "adamw_lr_scale": false
+                        },
+                        "if": {
+                            "type": "object",
+                            "required": [
+                                "nesterov"
+                            ],
+                            "properties": {
+                                "nesterov": {
+                                    "const": true
+                                }
+                            }
+                        },
+                        "then": {
+                            "required": [
+                                "momentum"
+                            ],
+                            "properties": {
+                                "momentum": {
+                                    "exclusiveMinimum": 0
+                                },
+                                "dampening": {
+                                    "const": 0
+                                }
+                            }
                         }
                     }
                 }
@@ -489,7 +519,56 @@
                             "betas": false,
                             "amsgrad": false,
                             "dampening": false,
-                            "nesterov": false
+                            "nesterov": false,
+                            "ns_steps": false,
+                            "ns_dtype": false,
+                            "adamw_lr_scale": false
+                        }
+                    }
+                }
+            }
+        },
+        {
+            "if": {
+                "required": [
+                    "optimizer"
+                ],
+                "properties": {
+                    "optimizer": {
+                        "const": "hybrid_muon"
+                    }
+                }
+            },
+            "then": {
+                "properties": {
+                    "optimizer_params": {
+                        "properties": {
+                            "dampening": false,
+                            "alpha": false,
+                            "momentum": {
+                                "minimum": 0,
+                                "exclusiveMaximum": 1
+                            }
+                        },
+                        "if": {
+                            "type": "object",
+                            "not": {
+                                "required": [
+                                    "nesterov"
+                                ],
+                                "properties": {
+                                    "nesterov": {
+                                        "const": false
+                                    }
+                                }
+                            }
+                        },
+                        "then": {
+                            "properties": {
+                                "momentum": {
+                                    "exclusiveMinimum": 0
+                                }
+                            }
                         }
                     }
                 }
@@ -527,7 +606,8 @@
                         "enum": [
                             "adamw",
                             "adam",
-                            "sgd"
+                            "sgd",
+                            "hybrid_muon"
                         ]
                     },
                     "optimizer_params": {
@@ -819,7 +899,8 @@
                 "adamw",
                 "sgd",
                 "adam",
-                "rmsprop"
+                "rmsprop",
+                "hybrid_muon"
             ],
             "description": "Optimizer type"
         },
@@ -842,7 +923,7 @@
                     ],
                     "minItems": 2,
                     "maxItems": 2,
-                    "description": "Adam/AdamW beta parameters in [0, 1)"
+                    "description": "Adam/AdamW/HybridMuon beta parameters in [0, 1)"
                 },
                 "eps": {
                     "type": "number",
@@ -857,12 +938,12 @@
                 "weight_decay": {
                     "type": "number",
                     "minimum": 0,
-                    "description": "L2 regularization (omitted runtime default is 0.0 per ADR-QPIPELINE-0008)"
+                    "description": "Weight decay (omitted runtime default is 0.0 per ADR-QPIPELINE-0008)"
                 },
                 "momentum": {
                     "type": "number",
                     "minimum": 0,
-                    "description": "SGD / RMSprop momentum"
+                    "description": "SGD / RMSprop / HybridMuon momentum"
                 },
                 "dampening": {
                     "type": "number",
@@ -871,7 +952,7 @@
                 },
                 "nesterov": {
                     "type": "boolean",
-                    "description": "SGD Nesterov momentum (requires momentum > 0 and dampening == 0)"
+                    "description": "Nesterov momentum (SGD requires momentum > 0 and dampening == 0; HybridMuon requires momentum > 0)"
                 },
                 "alpha": {
                     "type": "number",
@@ -880,35 +961,30 @@
                 },
                 "amsgrad": {
                     "type": "boolean"
+                },
+                "ns_steps": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "HybridMuon Newton-Schulz iteration count"
+                },
+                "ns_dtype": {
+                    "type": "string",
+                    "enum": [
+                        "auto",
+                        "bfloat16",
+                        "float32"
+                    ],
+                    "description": "HybridMuon Newton-Schulz polynomial scratch dtype policy"
+                },
+                "adamw_lr_scale": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "HybridMuon auxiliary AdamW LR multiplier (desired_aux_lr / master_lr)"
                 }
             },
             "required": [
                 "lr"
             ],
-            "if": {
-                "type": "object",
-                "required": [
-                    "nesterov"
-                ],
-                "properties": {
-                    "nesterov": {
-                        "const": true
-                    }
-                }
-            },
-            "then": {
-                "required": [
-                    "momentum"
-                ],
-                "properties": {
-                    "momentum": {
-                        "exclusiveMinimum": 0
-                    },
-                    "dampening": {
-                        "const": 0
-                    }
-                }
-            },
             "additionalProperties": false
         },
         "phases": {
@@ -953,7 +1029,8 @@
                         "enum": [
                             "adamw",
                             "adam",
-                            "sgd"
+                            "sgd",
+                            "hybrid_muon"
                         ]
                     },
                     "optimizer_params": {
@@ -998,6 +1075,22 @@
                             },
                             "nesterov": {
                                 "type": "boolean"
+                            },
+                            "ns_steps": {
+                                "type": "integer",
+                                "minimum": 1
+                            },
+                            "ns_dtype": {
+                                "type": "string",
+                                "enum": [
+                                    "auto",
+                                    "bfloat16",
+                                    "float32"
+                                ]
+                            },
+                            "adamw_lr_scale": {
+                                "type": "number",
+                                "exclusiveMinimum": 0
                             }
                         },
                         "if": {
@@ -1218,7 +1311,10 @@
                                     "properties": {
                                         "momentum": false,
                                         "dampening": false,
-                                        "nesterov": false
+                                        "nesterov": false,
+                                        "ns_steps": false,
+                                        "ns_dtype": false,
+                                        "adamw_lr_scale": false
                                     }
                                 }
                             }
@@ -1245,7 +1341,60 @@
                                     "properties": {
                                         "betas": false,
                                         "eps": false,
-                                        "amsgrad": false
+                                        "amsgrad": false,
+                                        "ns_steps": false,
+                                        "ns_dtype": false,
+                                        "adamw_lr_scale": false
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "if": {
+                            "required": [
+                                "optimizer"
+                            ],
+                            "properties": {
+                                "optimizer": {
+                                    "const": "hybrid_muon"
+                                }
+                            }
+                        },
+                        "then": {
+                            "properties": {
+                                "optimizer_params": {
+                                    "type": [
+                                        "object",
+                                        "null"
+                                    ],
+                                    "properties": {
+                                        "dampening": false,
+                                        "momentum": {
+                                            "minimum": 0,
+                                            "exclusiveMaximum": 1
+                                        },
+                                        "eps": {
+                                            "minimum": 1e-10
+                                        }
+                                    },
+                                    "if": {
+                                        "type": "object",
+                                        "required": [
+                                            "nesterov"
+                                        ],
+                                        "properties": {
+                                            "nesterov": {
+                                                "const": true
+                                            }
+                                        }
+                                    },
+                                    "then": {
+                                        "properties": {
+                                            "momentum": {
+                                                "exclusiveMinimum": 0
+                                            }
+                                        }
                                     }
                                 }
                             }

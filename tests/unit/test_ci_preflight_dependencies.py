@@ -5,6 +5,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 EXPECTED_CI_PREFLIGHT = {
+    "jsonschema",
     "lmdb",
     "prompt_toolkit",
     "pytest",

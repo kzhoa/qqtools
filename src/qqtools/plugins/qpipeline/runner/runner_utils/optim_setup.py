@@ -5,14 +5,23 @@ import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Protocol
 
 import torch
 import torch.distributed as dist
 from torch import nn
 
-from ...entry_utils.no_decay import unwrap_logical_model
-from ...entry_utils.optimizer import prepare_optimizer
+from qqtools.torch.optim import HybridMuon
+from qqtools.torch.optim.hybrid_muon import HYBRID_MUON_KIND, HYBRID_MUON_REQUIRED_OPTION_KEYS, _resolve_ns_dtype
+
+from ...entry_utils.no_decay import (
+    HybridPartition,
+    compute_optimizer_param_group_names_hash,
+    partition_hybrid_params,
+    unwrap_logical_model,
+)
+from ...entry_utils.optimizer import normalize_hybrid_muon_params, prepare_optimizer
 from ...entry_utils.phased_optim import OptimPhaseController, OptimPhasePlan, ParamGroupLayout, _compile_optim_phases
 from ...entry_utils.qema import accum_dtype_to_name, normalize_concrete_device, qEMA, resolve_ema_params
 from ...entry_utils.scheduler import (
@@ -42,13 +51,110 @@ class OptimUpdates(Protocol):
     after_update: Callable[[], None] | None
 
 
+def _check_uniform_hybrid_lr(optimizer: HybridMuon) -> None:
+    """Enforce the single shared master LR invariant across standard-mode HybridMuon groups."""
+    groups = optimizer.param_groups
+    if not groups:
+        raise ValueError("HybridMuon contains no param_groups.")
+    lrs: list[float] = []
+    for idx, group in enumerate(groups):
+        if "lr" not in group:
+            raise ValueError(f"param_groups[{idx}] is missing required HybridMuon option 'lr'.")
+        raw_lr = group["lr"]
+        if isinstance(raw_lr, bool) or not isinstance(raw_lr, (int, float)) or not math.isfinite(float(raw_lr)):
+            raise ValueError(f"param_groups[{idx}].lr must be a finite number, got {raw_lr!r}.")
+        lrs.append(float(raw_lr))
+    master_lr = lrs[0]
+    for idx, lr in enumerate(lrs[1:], start=1):
+        if not math.isclose(lr, master_lr, rel_tol=1e-12, abs_tol=1e-15):
+            raise ValueError(
+                f"Standard HybridMuon requires a single shared master lr across param_groups "
+                f"(param_groups[0].lr={master_lr!r}, param_groups[{idx}].lr={lr!r})."
+            )
+
+
+def _resolve_ns_dtypes_for_partition(partition: HybridPartition, ns_dtype: str) -> tuple[tuple[str, ...], ...]:
+    return tuple(
+        tuple(str(_resolve_ns_dtype(p, ns_dtype)) for p in params) if (use_muon or ns_dtype == "bfloat16") else ()
+        for params, use_muon in zip(partition.groups, partition.group_use_muon, strict=True)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class StandardHybridExpectation:
+    """Immutable construction-time contract for a standard-mode HybridMuon optimizer."""
+
+    group_params: tuple[tuple[torch.Tensor, ...], ...]
+    group_options: tuple[Mapping[str, Any], ...]
+    initial_lrs: tuple[float, ...]
+    param_group_names_hash: str | None
+
+    @classmethod
+    def from_optimizer(
+        cls,
+        optimizer: HybridMuon,
+        *,
+        model: nn.Module | None = None,
+    ) -> "StandardHybridExpectation":
+        group_params: list[tuple[torch.Tensor, ...]] = []
+        group_options: list[Mapping[str, Any]] = []
+        initial_lrs: list[float] = []
+        for idx, group in enumerate(optimizer.param_groups):
+            opts = normalize_hybrid_muon_params(
+                {k: group[k] for k in HYBRID_MUON_REQUIRED_OPTION_KEYS if k in group},
+                path=f"live.param_groups[{idx}]",
+                require_min_root_lr=False,
+            )
+            non_lr_opts = MappingProxyType({k: v for k, v in opts.items() if k != "lr"})
+            group_params.append(tuple(group["params"]))
+            group_options.append(non_lr_opts)
+            raw_initial = group["initial_lr"] if "initial_lr" in group else opts["lr"]
+            if (
+                isinstance(raw_initial, bool)
+                or not isinstance(raw_initial, (int, float))
+                or not math.isfinite(float(raw_initial))
+                or float(raw_initial) < 0.0
+            ):
+                raise ValueError(f"live.param_groups[{idx}].initial_lr must be a finite non-negative number.")
+            initial_lrs.append(float(raw_initial))
+        names_hash = compute_optimizer_param_group_names_hash(model, optimizer) if model is not None else None
+        return cls(
+            group_params=tuple(group_params),
+            group_options=tuple(group_options),
+            initial_lrs=tuple(initial_lrs),
+            param_group_names_hash=names_hash,
+        )
+
+
 class StandardOptimRuntime:
-    def __init__(self, optimizer: torch.optim.Optimizer, scheduler: qWarmupScheduler | None) -> None:
+    def __init__(
+        self,
+        optimizer: torch.optim.Optimizer,
+        scheduler: qWarmupScheduler | None,
+        *,
+        hybrid_expectation: StandardHybridExpectation | None = None,
+        model: nn.Module | None = None,
+    ) -> None:
         self.optimizer = optimizer
         self.scheduler = scheduler
         self.zero_grad = optimizer.zero_grad
-        self.step = optimizer.step
         self.after_update = scheduler.step_after_optimizer_update if scheduler is not None else None
+        if isinstance(optimizer, HybridMuon):
+            _check_uniform_hybrid_lr(optimizer)
+            self.hybrid_expectation: StandardHybridExpectation | None = (
+                hybrid_expectation
+                if hybrid_expectation is not None
+                else StandardHybridExpectation.from_optimizer(optimizer, model=model)
+            )
+            self.step = self._step_hybrid
+        else:
+            self.hybrid_expectation = None
+            self.step = optimizer.step
+
+    def _step_hybrid(self) -> Any:
+        assert isinstance(self.optimizer, HybridMuon)
+        _check_uniform_hybrid_lr(self.optimizer)
+        return self.optimizer.step()
 
     def current_lr(self) -> float:
         return self.optimizer.param_groups[0]["lr"]
@@ -96,6 +202,42 @@ def _freeze_primitive_state(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return tuple(_freeze_primitive_state(item) for item in value if not callable(item))
     return type(value).__name__
+
+
+def build_standard_optimizer_descriptor(
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+) -> tuple[Any, ...]:
+    """Build a DDP agreement descriptor for a live standard-mode optimizer."""
+    if not isinstance(optimizer, HybridMuon):
+        return (type(optimizer).__name__,)
+    logical_model = unwrap_logical_model(model)
+    id_to_name = {id(p): name for name, p in logical_model.named_parameters()}
+    groups_desc: list[tuple[Any, ...]] = []
+    for group in optimizer.param_groups:
+        names = tuple(id_to_name.get(id(p)) for p in group["params"])
+        resolved_ns = (
+            tuple(str(_resolve_ns_dtype(p, group["ns_dtype"])) for p in group["params"]) if group["use_muon"] else ()
+        )
+        groups_desc.append(
+            (
+                names,
+                group["use_muon"],
+                group["decay_exempt"],
+                normalize_comparable(float(group["lr"])),
+                normalize_comparable(float(group["weight_decay"])),
+                normalize_comparable(float(group["momentum"])),
+                group["nesterov"],
+                group["ns_steps"],
+                group["ns_dtype"],
+                tuple(normalize_comparable(float(b)) for b in group["betas"]),
+                normalize_comparable(float(group["eps"])),
+                group["amsgrad"],
+                normalize_comparable(float(group["adamw_lr_scale"])),
+                resolved_ns,
+            )
+        )
+    return (HYBRID_MUON_KIND, tuple(groups_desc))
 
 
 def build_standard_restore_scheduler_descriptor(scheduler: qWarmupScheduler | None) -> tuple[Any, ...]:
@@ -243,6 +385,7 @@ class OptimSetup:
     restore_effective: bool = False
     scheduler_target: str = "val_metric"
     _legacy_warmup: tuple[int, int] | None = None
+    _standard_hybrid_partition: HybridPartition | None = None
 
     @property
     def phased(self) -> bool:
@@ -409,7 +552,40 @@ class OptimSetup:
             uses_epoch_suffix = uses_epoch_suffix or uses_phase_epoch_suffix
             if config.use_ema != (self.plan.phases[0].ema_decay is not None):
                 raise ValueError("EMA model presence must match optim.ema_params.ema")
-            self.groups = ParamGroupLayout.from_model(unwrap_logical_model(model), optim_model=model)
+            self.groups = ParamGroupLayout.from_model(
+                unwrap_logical_model(model),
+                optim_model=model,
+                include_hybrid=self.plan.has_hybrid_muon,
+            )
+        hybrid_descriptor: tuple[Any, ...] | None = None
+        self._standard_hybrid_partition = None
+        if not phased:
+            if isinstance(self.optimizer, HybridMuon):
+                hybrid_descriptor = build_standard_optimizer_descriptor(model, self.optimizer)
+            elif self.optimizer is None:
+                opt_name = _field(raw_optim, "optimizer") if raw_optim is not None else None
+                if isinstance(opt_name, str) and opt_name.lower() == HYBRID_MUON_KIND:
+                    raw_opt_params = _field(raw_optim, "optimizer_params")
+                    opt_map = (
+                        raw_opt_params.to_dict()
+                        if callable(getattr(raw_opt_params, "to_dict", None))
+                        else (dict(raw_opt_params) if isinstance(raw_opt_params, Mapping) else raw_opt_params)
+                    )
+                    normalized = normalize_hybrid_muon_params(
+                        opt_map, path="optim.optimizer_params", require_min_root_lr=True
+                    )
+                    partition = partition_hybrid_params(unwrap_logical_model(model), optim_model=model)
+                    self._standard_hybrid_partition = partition
+                    resolved_ns = _resolve_ns_dtypes_for_partition(partition, normalized["ns_dtype"])
+                    hybrid_descriptor = (
+                        HYBRID_MUON_KIND,
+                        partition.hybrid_layout_hash,
+                        partition.group_names,
+                        partition.group_use_muon,
+                        partition.group_decay_exempt,
+                        _freeze_primitive_state(normalized),
+                        resolved_ns,
+                    )
         effective_ema_decay = None
         if ema_model is not None and not phased:
             raw_decay = getattr(ema_model, "decay", None)
@@ -417,7 +593,25 @@ class OptimSetup:
                 raw_decay = resolved_ema.ema_decay
             if raw_decay is not None:
                 effective_ema_decay = normalize_comparable(float(raw_decay))
-        return (
+        if phased and self.plan is not None and self.groups is not None and self.plan.has_hybrid_muon:
+            assert self.groups.hybrid is not None
+            resolved_ns_policies = tuple(
+                (
+                    idx,
+                    phase.optimizer_params["ns_dtype"],
+                    _resolve_ns_dtypes_for_partition(self.groups.hybrid, phase.optimizer_params["ns_dtype"]),
+                )
+                for idx, phase in enumerate(self.plan.phases)
+                if phase.optimizer == HYBRID_MUON_KIND
+            )
+            hybrid_descriptor = (
+                self.groups.hybrid_layout_hash,
+                self.groups.hybrid.group_names,
+                self.groups.hybrid.group_use_muon,
+                self.groups.hybrid.group_decay_exempt,
+                resolved_ns_policies,
+            )
+        base_descriptor: tuple[Any, ...] = (
             "phased" if phased else "standard",
             self.restore_requested,
             self.restore_effective,
@@ -442,15 +636,23 @@ class OptimSetup:
             early_stop_enabled,
             self.plan.plan_digest if self.plan else None,
             self.groups.param_group_names_hash if self.groups else None,
+        )
+        tail_descriptor = (
             uses_phase_epoch_suffix if phased else None,
             self._legacy_warmup[1] if self._legacy_warmup is not None else None,
         )
+        if hybrid_descriptor is not None:
+            return (*base_descriptor, hybrid_descriptor, *tail_descriptor)
+        return (*base_descriptor, *tail_descriptor)
 
     def build_standard(self, model: nn.Module, logger: qLogger) -> tuple[torch.optim.Optimizer, qWarmupScheduler]:
         effective_args = self.resolved_args if self.resolved_args is not None else self.args
         optimizer = self.optimizer
         if optimizer is None:
-            optimizer = prepare_optimizer(effective_args, model, logger=logger)
+            optimizer = prepare_optimizer(
+                effective_args, model, logger=logger, _partition=self._standard_hybrid_partition
+            )
+            self._standard_hybrid_partition = None
         scheduler = self.scheduler
         if _is_legacy_null_scheduler(scheduler):
             scheduler = None
@@ -506,8 +708,12 @@ def verify_ddp_standard_scheduler_agreement(
     scheduler_descriptor: tuple[Any, ...],
     scheduler_target: str,
     distributed: bool,
+    optimizer_descriptor: tuple[Any, ...] | None = None,
 ) -> None:
-    _verify_agreement("standard_scheduler", (scheduler_descriptor, scheduler_target), distributed)
+    payload: tuple[Any, ...] = (scheduler_descriptor, scheduler_target)
+    if optimizer_descriptor is not None:
+        payload = (scheduler_descriptor, scheduler_target, optimizer_descriptor)
+    _verify_agreement("standard_scheduler", payload, distributed)
 
 
 def verify_ddp_standard_restore_agreement(
@@ -517,8 +723,9 @@ def verify_ddp_standard_restore_agreement(
     distributed,
     scheduler_descriptor: tuple[Any, ...] | None = None,
     optimizer_param_group_names_hash: str | None = None,
+    optimizer_descriptor: tuple[Any, ...] | None = None,
 ) -> None:
-    progress = (
+    progress: tuple[Any, ...] = (
         resume_mode,
         state.epoch,
         state.global_step,
@@ -527,6 +734,8 @@ def verify_ddp_standard_restore_agreement(
         scheduler_descriptor,
         optimizer_param_group_names_hash,
     )
+    if optimizer_descriptor is not None:
+        progress = (*progress, optimizer_descriptor)
     _verify_agreement("standard_restore", progress, distributed)
 
 
@@ -542,7 +751,7 @@ def verify_ddp_restore_agreement(
     plan, groups = setup.plan, setup.groups
     if plan is None or groups is None:
         raise ValueError("Phased restore requires a plan and parameter groups")
-    descriptor = (
+    descriptor: tuple[Any, ...] = (
         resume_mode if setup.restore_requested else "fresh",
         saved_plan_digest,
         plan.plan_digest,
@@ -555,6 +764,8 @@ def verify_ddp_restore_agreement(
         controller.current_lr(),
         groups.param_group_names_hash,
     )
+    if plan.has_hybrid_muon:
+        descriptor = (*descriptor, groups.hybrid_layout_hash)
     _verify_agreement("restore_descriptor", (descriptor, normalize_comparable(best_model_state)), distributed)
 
 

@@ -4,7 +4,7 @@ from typing import Any, Dict, List, Literal, Optional, Union
 
 @dataclass
 class OptimizerParamsConfig:
-    """Optimizer parameters. Union of all possible fields for supported optimizers."""
+    """Optimizer parameters. Union of all possible fields for native PyTorch optimizers."""
 
     lr: float
     weight_decay: float = 0.0
@@ -14,6 +14,22 @@ class OptimizerParamsConfig:
     amsgrad: bool = False
     # SGD specific
     momentum: float = 0.0
+
+
+@dataclass
+class HybridMuonParamsConfig:
+    """HybridMuon optimizer parameters."""
+
+    lr: float
+    weight_decay: float = 0.0
+    momentum: float = 0.95
+    nesterov: bool = True
+    ns_steps: int = 5
+    ns_dtype: Literal["auto", "bfloat16", "float32"] = "auto"
+    betas: List[float] = field(default_factory=lambda: [0.9, 0.999])
+    eps: float = 1e-8
+    amsgrad: bool = False
+    adamw_lr_scale: float = 1.0
 
 
 @dataclass
@@ -89,7 +105,7 @@ class OptimConfig:
 
     loss: Union[str, Dict[str, Any]]
     optimizer: str
-    optimizer_params: OptimizerParamsConfig
+    optimizer_params: Union[OptimizerParamsConfig, HybridMuonParamsConfig]
     loss_params: Optional[Dict[str, Any]] = None
     scheduler: Optional[str] = None
     scheduler_params: Optional[SchedulerParamsConfig] = None

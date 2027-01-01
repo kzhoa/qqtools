@@ -8,7 +8,7 @@ Special Features
 """
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
@@ -19,9 +19,16 @@ from torch.profiler import ProfilerActivity, profile
 from torch.utils.data import DataLoader
 
 import qqtools as qt
+from qqtools.torch.optim import HybridMuon
 
-from ..entry_utils.no_decay import compute_optimizer_param_group_names_hash
-from ..entry_utils.phased_optim import OptimPhaseController, format_plan_summary, validate_phase_checkpoint_state
+from ..entry_utils.no_decay import compute_optimizer_param_group_names_hash, unwrap_logical_model
+from ..entry_utils.optimizer import log_hybrid_partition_summary
+from ..entry_utils.phased_optim import (
+    OptimPhaseController,
+    OptimPhasePlan,
+    format_plan_summary,
+    validate_phase_checkpoint_state,
+)
 from ..entry_utils.qema import qEMA
 from ..entry_utils.scheduler import qWarmupScheduler
 from ..entry_utils.type_qconfig import CheckpointConfig, EarlyStopConfig, qConfig
@@ -47,7 +54,9 @@ from .runner_utils.hook_binding import BatchContextUsage, resolve_batch_context_
 from .runner_utils.metrics_jsonl import MetricsJsonlLogger, MetricsJsonlObserver
 from .runner_utils.optim_setup import (
     OptimSetup,
+    StandardHybridExpectation,
     StandardOptimRuntime,
+    build_standard_optimizer_descriptor,
     build_standard_restore_scheduler_descriptor,
     build_validation_scheduler_step,
     leftover_root_warning,
@@ -316,27 +325,71 @@ def _prepare_training_session(
                     plan, groups, set_ema_decay=None if ema_model is None else ema_model.set_decay
                 )
             else:
+                phase_state = checkpoint["optim_phase_state"]
+                restore_groups = groups
+                saved_plan_preview = (
+                    OptimPhasePlan.from_dict(phase_state["plan"])
+                    if isinstance(phase_state, Mapping) and "plan" in phase_state
+                    else None
+                )
+                if (
+                    saved_plan_preview is not None
+                    and saved_plan_preview.has_hybrid_muon
+                    and restore_groups.hybrid is None
+                ):
+                    restore_groups = restore_groups.with_hybrid(unwrap_logical_model(model), optim_model=model)
+                validated_saved_plan = validate_phase_checkpoint_state(
+                    requested_plan=plan,
+                    param_group_names_hash=restore_groups.param_group_names_hash,
+                    phase_state=phase_state,
+                    global_step=step,
+                    allow_future_edit=fork,
+                    hybrid_layout_hash=restore_groups.hybrid_layout_hash,
+                    _saved_plan=saved_plan_preview,
+                )
                 if config.distributed:
-                    saved_digest = validate_phase_checkpoint_state(
-                        requested_plan=plan,
-                        param_group_names_hash=groups.param_group_names_hash,
-                        phase_state=checkpoint["optim_phase_state"],
-                        global_step=step,
-                        allow_future_edit=fork,
-                    ).plan_digest
+                    saved_digest = validated_saved_plan.plan_digest
                 runtime = OptimPhaseController.from_checkpoint(
                     plan,
-                    groups,
+                    restore_groups,
                     optimizer_state=checkpoint["optimizer_state_dict"],
-                    phase_state=checkpoint["optim_phase_state"],
+                    phase_state=phase_state,
                     global_step=step,
                     allow_future_edit=fork,
                     set_ema_decay=None if ema_model is None else ema_model.set_decay,
+                    _validated_saved_plan=validated_saved_plan,
                 )
+            if plan.has_hybrid_muon and groups.hybrid is not None:
+                first_hybrid_phase = next(p for p in plan.phases if p.optimizer == "hybrid_muon")
+                log_hybrid_partition_summary(groups.hybrid, first_hybrid_phase.optimizer_params, logger=logger)
         else:
             optimizer, scheduler = optim_setup.build_standard(model, logger)
 
+        standard_hybrid_expectation = (
+            StandardHybridExpectation.from_optimizer(optimizer, model=model)
+            if (not phased and isinstance(optimizer, HybridMuon))
+            else None
+        )
+
         if is_restoring:
+            if not phased:
+                saved_state = checkpoint.get("state")
+                if isinstance(saved_state, Mapping) and "batch_idx_in_epoch" in saved_state:
+                    saved_cursor = saved_state["batch_idx_in_epoch"]
+                    if (
+                        isinstance(saved_cursor, bool)
+                        or not isinstance(saved_cursor, int)
+                        or not 0 <= saved_cursor <= total_batches
+                    ):
+                        raise ValueError(
+                            f"Invalid checkpoint batch cursor: batch_idx_in_epoch={saved_cursor!r}, "
+                            f"len(train_loader)={total_batches}."
+                        )
+                    if fork and saved_cursor != total_batches and saved_cursor % (config.accum_grad or 1):
+                        raise ValueError("Fork batch_idx_in_epoch is not on an accumulation boundary")
+            restore_kwargs: dict[str, Any] = {}
+            if standard_hybrid_expectation is not None:
+                restore_kwargs["hybrid_expectation"] = standard_hybrid_expectation
             checkpoint_manager.restore_training_state(
                 checkpoint,
                 model=model,
@@ -349,6 +402,7 @@ def _prepare_training_session(
                 early_stopper=early_stopper,
                 best_model_tracker=best_model_tracker,
                 resume_mode=resume_mode,
+                **restore_kwargs,
             )
             _normalize_training_cursor(state, total_batches)
             if fork:
@@ -360,7 +414,12 @@ def _prepare_training_session(
             del checkpoint
 
         if not phased:
-            runtime = StandardOptimRuntime(optimizer, scheduler)
+            runtime = StandardOptimRuntime(
+                optimizer,
+                scheduler,
+                hybrid_expectation=standard_hybrid_expectation,
+                model=model,
+            )
             if config.distributed:
                 standard_scheduler_descriptor = build_standard_restore_scheduler_descriptor(scheduler)
 
@@ -372,6 +431,11 @@ def _prepare_training_session(
     )
 
     if config.distributed and optim_setup.plan is None:
+        standard_optimizer_descriptor = (
+            build_standard_optimizer_descriptor(model, runtime.optimizer)
+            if isinstance(runtime.optimizer, HybridMuon)
+            else None
+        )
         if optim_setup.restore_requested:
             verify_ddp_standard_restore_agreement(
                 resume_mode,
@@ -380,12 +444,14 @@ def _prepare_training_session(
                 config.distributed,
                 standard_scheduler_descriptor,
                 compute_optimizer_param_group_names_hash(model, runtime.optimizer),
+                standard_optimizer_descriptor,
             )
         else:
             verify_ddp_standard_scheduler_agreement(
                 standard_scheduler_descriptor,
                 optim_setup.scheduler_target,
                 config.distributed,
+                standard_optimizer_descriptor,
             )
     elif config.distributed and isinstance(runtime, OptimPhaseController):
         verify_ddp_restore_agreement(

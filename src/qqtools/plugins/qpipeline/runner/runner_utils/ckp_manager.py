@@ -1,7 +1,7 @@
 import copy
 import math
 import re
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, Self, Tuple, Union
@@ -10,16 +10,28 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
+from qqtools.torch.optim import HybridMuon
+from qqtools.torch.optim.hybrid_muon import (
+    HYBRID_MUON_KIND,
+    HYBRID_MUON_REQUIRED_OPTION_KEYS,
+    validate_hybrid_state_entry,
+)
 from qqtools.utils.atomic_file import atomic_output_file
 
 from ...entry_utils.no_decay import compute_optimizer_param_group_names_hash
-from ...entry_utils.phased_optim import OptimPhaseController, OptimPhasePlan
+from ...entry_utils.optimizer import normalize_hybrid_muon_params
+from ...entry_utils.phased_optim import (
+    OptimPhaseController,
+    OptimPhasePlan,
+    expected_phase_state_keys,
+    validate_phased_live_optimizer_state,
+)
 from ...entry_utils.qema import qEMA, validate_ema_state_dict
 from ...entry_utils.scheduler import qSafeExprLR, qWarmupScheduler
 from ...task.qtask import qTaskBase
 from ..hooks import RunnerBoundaryContext, RunnerHooks, ValidationHookContext
 from .common import _is_periodic_trigger
-from .optim_setup import StandardOptimRuntime, validate_checkpoint_restore
+from .optim_setup import StandardHybridExpectation, StandardOptimRuntime, validate_checkpoint_restore
 from .types import RunningState
 
 
@@ -131,6 +143,274 @@ class CheckpointPolicy:
             raise ValueError("checkpoint keep_only_latest_regular must be a boolean")
 
 
+def _extract_strict_hybrid_global_step(checkpoint: Mapping[str, Any]) -> int:
+    """Require complete progress cursor and matching global_step for standard HybridMuon recovery."""
+    if "global_step" not in checkpoint:
+        raise ValueError("HybridMuon checkpoint is missing top-level 'global_step'.")
+    top_step = checkpoint["global_step"]
+    if type(top_step) is not int or top_step < 0:
+        raise ValueError(f"Checkpoint global_step must be a non-negative integer, got {top_step!r}.")
+    saved_state = checkpoint.get("state")
+    if not isinstance(saved_state, Mapping):
+        raise ValueError("HybridMuon checkpoint is missing 'state' mapping.")
+    for key in ("epoch", "global_step", "batch_idx_in_epoch"):
+        if key not in saved_state:
+            raise ValueError(f"HybridMuon checkpoint is missing 'state.{key}'.")
+        val = saved_state[key]
+        if type(val) is not int or val < 0:
+            raise ValueError(f"Checkpoint state.{key} must be a non-negative integer, got {val!r}.")
+    if top_step != saved_state["global_step"]:
+        raise ValueError(
+            f"Checkpoint global_step ({top_step}) disagrees with state.global_step ({saved_state['global_step']})."
+        )
+    return top_step
+
+
+def _validate_standard_hybrid_pre_save(
+    model: nn.Module,
+    optimizer: HybridMuon,
+    scheduler: Optional[Any],
+    *,
+    global_step: int,
+    expectation: StandardHybridExpectation | None = None,
+) -> str:
+    """Validate live standard-mode HybridMuon optimizer, construction contract, model membership, and scheduler."""
+    if type(global_step) is not int or global_step < 0:
+        raise ValueError(f"Checkpoint global_step must be a non-negative integer, got {global_step!r}.")
+    fresh_expected = global_step == 0
+    optimizer.validate_live_integrity(fresh_expected=fresh_expected)
+    names_hash = compute_optimizer_param_group_names_hash(model, optimizer)
+    if names_hash is None:
+        raise ValueError("Cannot save HybridMuon checkpoint: optimizer contains parameters not belonging to model.")
+
+    for g_idx, group in enumerate(optimizer.param_groups):
+        if "initial_lr" in group:
+            raw_initial = group["initial_lr"]
+            if (
+                isinstance(raw_initial, bool)
+                or not isinstance(raw_initial, (int, float))
+                or not math.isfinite(float(raw_initial))
+                or float(raw_initial) < 0.0
+            ):
+                raise ValueError(f"param_groups[{g_idx}].initial_lr must be a finite non-negative number.")
+
+    if expectation is not None:
+        if len(optimizer.param_groups) != len(expectation.group_params):
+            raise ValueError(
+                f"HybridMuon param_groups count ({len(optimizer.param_groups)}) does not match "
+                f"construction count ({len(expectation.group_params)})."
+            )
+        if expectation.param_group_names_hash is not None and names_hash != expectation.param_group_names_hash:
+            raise ValueError("HybridMuon parameter-group layout drifted from construction-time layout.")
+        for g_idx, group in enumerate(optimizer.param_groups):
+            expected_params = expectation.group_params[g_idx]
+            live_params = group["params"]
+            if len(live_params) != len(expected_params) or any(
+                a is not b for a, b in zip(live_params, expected_params, strict=True)
+            ):
+                raise ValueError(f"param_groups[{g_idx}].params identity or order drifted from construction.")
+            live_opts = normalize_hybrid_muon_params(
+                {k: group[k] for k in HYBRID_MUON_REQUIRED_OPTION_KEYS if k in group},
+                path=f"param_groups[{g_idx}]",
+                require_min_root_lr=False,
+            )
+            for key, expected_val in expectation.group_options[g_idx].items():
+                if live_opts[key] != expected_val:
+                    raise ValueError(
+                        f"param_groups[{g_idx}].{key} drifted from construction: "
+                        f"live={live_opts[key]!r}, expected={expected_val!r}."
+                    )
+            if "initial_lr" in group:
+                raw_initial = group["initial_lr"]
+                if not math.isclose(float(raw_initial), expectation.initial_lrs[g_idx], rel_tol=1e-12, abs_tol=1e-15):
+                    raise ValueError(
+                        f"param_groups[{g_idx}].initial_lr mismatch: live={raw_initial!r}, "
+                        f"expected={expectation.initial_lrs[g_idx]!r}."
+                    )
+
+    if isinstance(scheduler, qWarmupScheduler):
+        sched_state = scheduler.state_dict()
+        init_lrs = (
+            list(expectation.initial_lrs)
+            if expectation is not None
+            else [float(g.get("initial_lr", g["lr"])) for g in optimizer.param_groups]
+        )
+        scheduler.validate_strict_state_dict(
+            sched_state,
+            num_groups=len(optimizer.param_groups),
+            expected_initial_lrs=init_lrs,
+            saved_master_lr=float(optimizer.param_groups[0]["lr"]),
+            global_step=global_step,
+        )
+    return names_hash
+
+
+def _validate_standard_optimizer_restore(
+    checkpoint: Mapping[str, Any],
+    *,
+    model: nn.Module,
+    optimizer: Optional[torch.optim.Optimizer],
+    scheduler: Optional[Any],
+    expectation: StandardHybridExpectation | None = None,
+) -> str | None:
+    """Validate bidirectional qqtools_kind and HybridMuon payload integrity before mutating model/optimizer."""
+    if optimizer is None:
+        return None
+    optimizer_state = checkpoint.get("optimizer_state_dict")
+    is_hybrid = isinstance(optimizer, HybridMuon)
+    if not is_hybrid:
+        if optimizer_state is None:
+            return None
+        if isinstance(optimizer_state, Mapping):
+            saved_groups = optimizer_state.get("param_groups")
+            if isinstance(saved_groups, Sequence) and not isinstance(saved_groups, (str, bytes)):
+                for idx, group in enumerate(saved_groups):
+                    if isinstance(group, Mapping) and "qqtools_kind" in group:
+                        raise ValueError(
+                            f"Checkpoint optimizer_state_dict.param_groups[{idx}] carries "
+                            f"qqtools_kind={group['qqtools_kind']!r}, which cannot be restored into "
+                            f"native optimizer {type(optimizer).__name__}."
+                        )
+        return None
+
+    _preflight_state_dict(model, checkpoint["model_state_dict"], "model_state_dict")
+    optimizer._validate_groups_and_capabilities()
+
+    if optimizer_state is None:
+        raise ValueError("Checkpoint is missing 'optimizer_state_dict' for HybridMuon restore.")
+    if not isinstance(optimizer_state, Mapping):
+        raise ValueError("Checkpoint 'optimizer_state_dict' must be a mapping for HybridMuon.")
+    saved_state = optimizer_state.get("state")
+    saved_groups = optimizer_state.get("param_groups")
+    if not isinstance(saved_state, Mapping) or not isinstance(saved_groups, list):
+        raise ValueError("Checkpoint 'optimizer_state_dict' must contain 'state' mapping and 'param_groups' list.")
+
+    checkpoint_global_step = _extract_strict_hybrid_global_step(checkpoint)
+    fresh_expected = checkpoint_global_step == 0
+
+    if "optimizer_param_group_names_hash" not in checkpoint:
+        raise ValueError("Checkpoint for HybridMuon requires 'optimizer_param_group_names_hash'.")
+    saved_hash = checkpoint["optimizer_param_group_names_hash"]
+    if not isinstance(saved_hash, str) or not saved_hash:
+        raise ValueError("Checkpoint 'optimizer_param_group_names_hash' must be a non-empty string.")
+    expected = (
+        expectation if expectation is not None else StandardHybridExpectation.from_optimizer(optimizer, model=model)
+    )
+    current_hash = (
+        expected.param_group_names_hash
+        if expected.param_group_names_hash is not None
+        else compute_optimizer_param_group_names_hash(model, optimizer)
+    )
+    if current_hash is None or current_hash != saved_hash:
+        raise ValueError(
+            "Checkpoint HybridMuon parameter-group layout mismatch: "
+            "parameter names, grouping, or order differ from the checkpoint."
+        )
+
+    live_groups = optimizer.param_groups
+    if len(saved_groups) != len(live_groups) or len(saved_groups) != len(expected.group_params):
+        raise ValueError(
+            f"Checkpoint HybridMuon param_groups count mismatch: saved={len(saved_groups)}, live={len(live_groups)}."
+        )
+
+    saved_master_lr: float | None = None
+    flat_params: list[torch.Tensor] = []
+    flat_use_muon: list[bool] = []
+    flat_amsgrad: list[bool] = []
+    saved_ids: list[int] = []
+
+    for idx, (live_group, saved_group) in enumerate(zip(live_groups, saved_groups, strict=True)):
+        path = f"optimizer_state_dict.param_groups[{idx}]"
+        if not isinstance(saved_group, Mapping):
+            raise ValueError(f"{path} must be a mapping.")
+        if saved_group.get("qqtools_kind") != HYBRID_MUON_KIND:
+            raise ValueError(
+                f"{path}.qqtools_kind must be {HYBRID_MUON_KIND!r}, got {saved_group.get('qqtools_kind')!r}."
+            )
+        expected_use_muon, expected_decay_exempt = optimizer._expected_group_roles[idx]
+        if saved_group.get("use_muon") is not expected_use_muon:
+            raise ValueError(f"{path}.use_muon mismatch.")
+        if "decay_exempt" not in saved_group or saved_group.get("decay_exempt") is not expected_decay_exempt:
+            raise ValueError(f"{path}.decay_exempt mismatch.")
+        pids = saved_group.get("params")
+        if not isinstance(pids, list) or len(pids) != len(expected.group_params[idx]):
+            raise ValueError(f"{path}.params count mismatch.")
+        saved_ids.extend(pids)
+
+        missing_keys = [k for k in HYBRID_MUON_REQUIRED_OPTION_KEYS if k not in saved_group]
+        if missing_keys:
+            raise ValueError(f"{path} is missing required HybridMuon option(s): {missing_keys}.")
+        saved_opts = normalize_hybrid_muon_params(
+            {k: saved_group[k] for k in HYBRID_MUON_REQUIRED_OPTION_KEYS},
+            path=path,
+            require_min_root_lr=False,
+        )
+        for key, expected_val in expected.group_options[idx].items():
+            if saved_opts[key] != expected_val:
+                raise ValueError(f"{path}.{key} mismatch: saved={saved_opts[key]!r}, live={expected_val!r}.")
+
+        if saved_master_lr is None:
+            saved_master_lr = saved_opts["lr"]
+        elif not math.isclose(saved_opts["lr"], saved_master_lr, rel_tol=1e-12, abs_tol=1e-15):
+            raise ValueError(f"{path}.lr disagrees with master lr across HybridMuon groups.")
+
+        live_initial = expected.initial_lrs[idx]
+        if "initial_lr" in saved_group:
+            saved_initial = saved_group["initial_lr"]
+            if (
+                isinstance(saved_initial, bool)
+                or not isinstance(saved_initial, (int, float))
+                or not math.isfinite(float(saved_initial))
+                or float(saved_initial) < 0.0
+            ):
+                raise ValueError(f"{path}.initial_lr must be a finite non-negative number.")
+            if not math.isclose(float(saved_initial), live_initial, rel_tol=1e-12, abs_tol=1e-15):
+                raise ValueError(f"{path}.initial_lr mismatch: saved={saved_initial!r}, live={live_initial!r}.")
+
+        for param in live_group["params"]:
+            flat_params.append(param)
+            flat_use_muon.append(expected_use_muon)
+            flat_amsgrad.append(expected.group_options[idx]["amsgrad"])
+
+    if any(type(pid) is not int or pid != i for i, pid in enumerate(saved_ids)):
+        raise ValueError("Checkpoint HybridMuon optimizer_state_dict requires sequential integer parameter IDs.")
+
+    for pid, entry in saved_state.items():
+        if type(pid) is not int or not 0 <= pid < len(flat_params):
+            raise ValueError(f"Unknown parameter ID {pid!r} in HybridMuon optimizer_state_dict['state'].")
+        validate_hybrid_state_entry(
+            entry,
+            flat_params[pid],
+            use_muon=flat_use_muon[pid],
+            amsgrad=flat_amsgrad[pid],
+            path=f"optimizer_state_dict.state[{pid}]",
+            check_device=False,
+            check_finite=True,
+            fresh_expected=fresh_expected,
+        )
+
+    assert saved_master_lr is not None
+    scheduler_state = checkpoint.get("scheduler_state_dict")
+    if isinstance(scheduler, qWarmupScheduler):
+        if scheduler_state is None:
+            if scheduler.main_scheduler is not None or scheduler.warmup_steps > 0:
+                raise ValueError("Checkpoint is missing scheduler_state_dict for active scheduler.")
+            if not math.isclose(saved_master_lr, expected.initial_lrs[0], rel_tol=1e-12, abs_tol=1e-15):
+                raise ValueError(
+                    f"Checkpoint saved master lr ({saved_master_lr!r}) disagrees with initial lr "
+                    f"({expected.initial_lrs[0]!r}) while scheduler is disabled."
+                )
+        else:
+            scheduler.validate_strict_state_dict(
+                scheduler_state,
+                num_groups=len(live_groups),
+                expected_initial_lrs=expected.initial_lrs,
+                saved_master_lr=saved_master_lr,
+                global_step=checkpoint_global_step,
+            )
+    return current_hash
+
+
 def generate_checkpoint_filename(epoch: int, global_step: int, is_best: bool = False) -> str:
     prefix = "best_" if is_best else ""
     return f"{prefix}epoch{epoch}_step{global_step}.pt"
@@ -165,6 +445,8 @@ class CheckpointManager:
         is_best: bool = False,
         *,
         optim_phase_state: Optional[Mapping[str, Any]] = None,
+        _validated_hybrid_names_hash: Optional[str] = None,
+        _validated_phase_save: bool = False,
     ) -> str:
         """Save on the owner and return its path on every participating rank."""
         is_distributed = self.distributed and dist.is_available() and dist.is_initialized()
@@ -196,6 +478,8 @@ class CheckpointManager:
                     filename=filename,
                     is_best=is_best,
                     optim_phase_state=optim_phase_state,
+                    _validated_hybrid_names_hash=_validated_hybrid_names_hash,
+                    _validated_phase_save=_validated_phase_save,
                 )
                 save_path = self.save_dir / filename
                 save_path.parent.mkdir(parents=True, exist_ok=True)
@@ -437,6 +721,7 @@ class CheckpointManager:
         early_stopper: Optional[Any] = None,
         best_model_tracker: Optional[Any] = None,
         resume_mode: Literal["resume", "fork"] = "resume",
+        hybrid_expectation: Optional[StandardHybridExpectation] = None,
     ) -> None:
         """Apply CPU-staged state after module preflight and optimization validation."""
         _validate_resume_mode(resume_mode)
@@ -451,8 +736,21 @@ class CheckpointManager:
         if scheduler_state is not None and isinstance(scheduler, (qWarmupScheduler, qSafeExprLR)):
             scheduler._validate_state_dict(scheduler_state)
 
+        validated_hybrid_hash = _validate_standard_optimizer_restore(
+            checkpoint,
+            model=model,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            expectation=hybrid_expectation,
+        )
+
         optimizer_state = checkpoint.get("optimizer_state_dict")
-        if "optimizer_param_group_names_hash" in checkpoint and optimizer_state is not None and optimizer is not None:
+        if (
+            validated_hybrid_hash is None
+            and "optimizer_param_group_names_hash" in checkpoint
+            and optimizer_state is not None
+            and optimizer is not None
+        ):
             saved_hash = checkpoint["optimizer_param_group_names_hash"]
             if not isinstance(saved_hash, str) or not saved_hash:
                 raise ValueError("Checkpoint 'optimizer_param_group_names_hash' must be a non-empty string.")
@@ -509,8 +807,53 @@ class CheckpointManager:
         is_best: bool,
         *,
         optim_phase_state: Optional[Mapping[str, Any]] = None,
+        _validated_hybrid_names_hash: Optional[str] = None,
+        _validated_phase_save: bool = False,
     ) -> Dict[str, Any]:
         """Create checkpoint dictionary with current model state."""
+        standard_hybrid_names_hash: str | None = _validated_hybrid_names_hash
+        if isinstance(optimizer, HybridMuon) and optim_phase_state is None and standard_hybrid_names_hash is None:
+            standard_hybrid_names_hash = _validate_standard_hybrid_pre_save(
+                model,
+                optimizer,
+                scheduler,
+                global_step=state.global_step,
+            )
+
+        if optim_phase_state is not None and not _validated_phase_save:
+            if optimizer is None:
+                raise ValueError("Phased checkpoints require an optimizer")
+            if not isinstance(optim_phase_state, Mapping):
+                raise ValueError("optim_phase_state must be a mapping")
+            steps = optim_phase_state.get("completed_steps")
+            if type(steps) is not int or steps < 0 or type(state.global_step) is not int or steps != state.global_step:
+                raise ValueError("optim_phase_state.completed_steps must equal global_step")
+            base_keys = {"version", "completed_steps", "param_group_names_hash", "plan"}
+            if not base_keys.issubset(optim_phase_state) or (
+                set(optim_phase_state) - (base_keys | {"hybrid_layout_hash"})
+            ):
+                raise ValueError("Invalid optim_phase_state keys")
+            version = optim_phase_state["version"]
+            if type(version) is not int or version != 1:
+                raise ValueError("Unsupported optim_phase_state.version")
+            names_hash = optim_phase_state["param_group_names_hash"]
+            if not isinstance(names_hash, str) or not names_hash:
+                raise ValueError("Expected a non-empty param_group_names_hash")
+            saved_plan = OptimPhasePlan.from_dict(optim_phase_state["plan"])
+            if set(optim_phase_state) != expected_phase_state_keys(saved_plan):
+                raise ValueError("Invalid optim_phase_state keys")
+            if saved_plan.has_hybrid_muon:
+                hybrid_hash = optim_phase_state["hybrid_layout_hash"]
+                if not isinstance(hybrid_hash, str) or not hybrid_hash:
+                    raise ValueError("Expected a non-empty hybrid_layout_hash")
+            if steps > saved_plan.budget:
+                raise ValueError("completed_steps exceeds plan budget")
+            if compute_optimizer_param_group_names_hash(model, optimizer) is None:
+                raise ValueError("Cannot save phased checkpoint: optimizer contains parameters not belonging to model.")
+            fresh_expected = steps == 0 or saved_plan.action_at(steps) != "keep"
+            active_phase = saved_plan.phases[saved_plan.phase_index_at(steps)]
+            validate_phased_live_optimizer_state(optimizer, active_phase, fresh_expected=fresh_expected)
+
         checkpoint = {
             "epoch": state.epoch,
             "global_step": state.global_step,
@@ -521,29 +864,15 @@ class CheckpointManager:
         }
 
         if optim_phase_state is None and optimizer is not None:
-            names_hash = compute_optimizer_param_group_names_hash(model, optimizer)
+            names_hash = (
+                standard_hybrid_names_hash
+                if standard_hybrid_names_hash is not None
+                else compute_optimizer_param_group_names_hash(model, optimizer)
+            )
             if names_hash is not None:
                 checkpoint["optimizer_param_group_names_hash"] = names_hash
 
         if optim_phase_state is not None:
-            if optimizer is None:
-                raise ValueError("Phased checkpoints require an optimizer")
-            if not isinstance(optim_phase_state, Mapping):
-                raise ValueError("optim_phase_state must be a mapping")
-            steps = optim_phase_state.get("completed_steps")
-            if type(steps) is not int or steps < 0 or type(state.global_step) is not int or steps != state.global_step:
-                raise ValueError("optim_phase_state.completed_steps must equal global_step")
-            if set(optim_phase_state) != {"version", "completed_steps", "param_group_names_hash", "plan"}:
-                raise ValueError("Invalid optim_phase_state keys")
-            version = optim_phase_state["version"]
-            if type(version) is not int or version != 1:
-                raise ValueError("Unsupported optim_phase_state.version")
-            names_hash = optim_phase_state["param_group_names_hash"]
-            if not isinstance(names_hash, str) or not names_hash:
-                raise ValueError("Expected a non-empty param_group_names_hash")
-            saved_plan = OptimPhasePlan.from_dict(optim_phase_state["plan"])
-            if steps > saved_plan.budget:
-                raise ValueError("completed_steps exceeds plan budget")
             checkpoint["optim_phase_state"] = dict(optim_phase_state)
 
         if early_stopper is not None:
@@ -605,6 +934,11 @@ class CheckpointPlugin:
         self.logger = logger
         self.event_logger = event_logger
         self._optim_runtime: StandardOptimRuntime | OptimPhaseController | None = None
+        self._hybrid_expectation: StandardHybridExpectation | None = (
+            StandardHybridExpectation.from_optimizer(optimizer, model=model)
+            if isinstance(optimizer, HybridMuon)
+            else None
+        )
 
     @classmethod
     def from_runtime(cls, *, optim_runtime: StandardOptimRuntime | OptimPhaseController, **kwargs) -> Self:
@@ -640,31 +974,57 @@ class CheckpointPlugin:
 
     def _guard_save_nan(self, latest_train_loss: Optional[float]):
         local_nan = latest_train_loss is not None and math.isnan(latest_train_loss)
-        phase_state = error = None
+        phase_state = validated_hybrid_names_hash = error = None
         if isinstance(self._optim_runtime, OptimPhaseController):
             try:
+                self._optim_runtime.validate_model_binding(self.model)
                 phase_state = self._optim_runtime.phase_state_dict()
             except Exception as exc:
                 error = (type(exc).__name__, str(exc))
+        else:
+            live_optimizer = self._optim_runtime.optimizer if self._optim_runtime is not None else self.optimizer
+            live_scheduler = self._optim_runtime.scheduler if self._optim_runtime is not None else self.scheduler
+            expectation = (
+                self._optim_runtime.hybrid_expectation
+                if isinstance(self._optim_runtime, StandardOptimRuntime)
+                else self._hybrid_expectation
+            )
+            if isinstance(live_optimizer, HybridMuon):
+                try:
+                    validated_hybrid_names_hash = _validate_standard_hybrid_pre_save(
+                        self.model,
+                        live_optimizer,
+                        live_scheduler,
+                        global_step=self.state.global_step,
+                        expectation=expectation,
+                    )
+                except Exception as exc:
+                    error = (type(exc).__name__, str(exc))
         reports = _gather_reports((local_nan, error), distributed=self.checkpoint_manager.distributed)
         source_ranks = [rank for rank, (nan, _) in enumerate(reports) if nan]
         if source_ranks:
             raise RuntimeError(f"NaN detected before checkpoint persistence on ranks={source_ranks}.")
+        label = "phase" if isinstance(self._optim_runtime, OptimPhaseController) else "optimizer"
         for rank, (_, error) in enumerate(reports):
             if error is not None:
-                raise RuntimeError(f"Checkpoint phase validation failed on rank {rank}: {error[0]}: {error[1]}")
-        return phase_state
+                raise RuntimeError(f"Checkpoint {label} validation failed on rank {rank}: {error[0]}: {error[1]}")
+        return phase_state, validated_hybrid_names_hash
 
     def _save(self, checkpoint_type: str, latest_train_loss: Optional[float]) -> None:
-        phase_state = self._guard_save_nan(latest_train_loss)
+        phase_state, validated_hybrid_names_hash = self._guard_save_nan(latest_train_loss)
         runtime = self._optim_runtime
         optimizer, scheduler = self.optimizer, self.scheduler
-        extra = {}
+        extra: dict[str, Any] = {}
         if isinstance(runtime, OptimPhaseController):
             optimizer, scheduler = runtime.optimizer, None
             extra["optim_phase_state"] = phase_state
+            extra["_validated_phase_save"] = True
         elif runtime is not None:
             optimizer, scheduler = runtime.optimizer, runtime.scheduler
+            if validated_hybrid_names_hash is not None:
+                extra["_validated_hybrid_names_hash"] = validated_hybrid_names_hash
+        elif validated_hybrid_names_hash is not None:
+            extra["_validated_hybrid_names_hash"] = validated_hybrid_names_hash
         checkpoint_path = self.checkpoint_manager.save(
             self.state,
             self.model,

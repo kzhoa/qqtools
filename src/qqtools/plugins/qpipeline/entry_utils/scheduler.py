@@ -1,8 +1,9 @@
 import math
 import warnings
 import weakref
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 import torch
 from torch.optim import Optimizer
@@ -51,6 +52,17 @@ def _validate_nested_scheduler_state(state: object, path: str, scheduler: object
         raise ValueError(f"{path} must be a dict")
     if "optimizer" in state:
         raise ValueError(f"{path} must not contain 'optimizer'")
+    if isinstance(scheduler, LambdaLR):
+        lr_lambdas = state.get("lr_lambdas")
+        if not isinstance(lr_lambdas, list) or len(lr_lambdas) != len(scheduler.optimizer.param_groups):
+            raise ValueError(f"{path}.lr_lambdas must be a list of length {len(scheduler.optimizer.param_groups)}")
+        for idx, item in enumerate(lr_lambdas):
+            if item is None:
+                continue
+            if not isinstance(item, dict):
+                raise ValueError(f"{path}.lr_lambdas[{idx}] must be None or a dict, got {type(item).__name__}")
+            if not hasattr(scheduler.lr_lambdas[idx], "__dict__"):
+                raise ValueError(f"{path}.lr_lambdas[{idx}] cannot update callable without __dict__")
     live_children = getattr(scheduler, "_schedulers", None) if scheduler is not None else None
     if isinstance(live_children, (list, tuple)):
         if "_schedulers" not in state:
@@ -702,6 +714,88 @@ class NullOptimizer(Optimizer, DoNothing):
         pass
 
 
+def _check_finite_non_negative_lrs(
+    values: Any,
+    *,
+    num_groups: int,
+    label: str,
+    require_equal_to: Sequence[float] | None = None,
+    require_uniform: bool = False,
+) -> list[float]:
+    if not isinstance(values, list) or len(values) != num_groups:
+        raise ValueError(f"Checkpoint {label} must be a list of length {num_groups}.")
+    parsed: list[float] = []
+    for idx, val in enumerate(values):
+        if (
+            isinstance(val, bool)
+            or not isinstance(val, (int, float))
+            or not math.isfinite(float(val))
+            or float(val) < 0
+        ):
+            raise ValueError(f"Checkpoint {label}[{idx}] must be a finite non-negative number, got {val!r}.")
+        parsed.append(float(val))
+    if require_equal_to is not None:
+        for idx, (saved, expected) in enumerate(zip(parsed, require_equal_to, strict=True)):
+            if not math.isclose(saved, expected, rel_tol=1e-12, abs_tol=1e-15):
+                raise ValueError(f"Checkpoint {label}[{idx}] mismatch: saved={saved!r}, expected={expected!r}.")
+    if require_uniform and parsed:
+        first = parsed[0]
+        for idx, val in enumerate(parsed[1:], start=1):
+            if not math.isclose(val, first, rel_tol=1e-12, abs_tol=1e-15):
+                raise ValueError(f"Checkpoint {label}[{idx}] ({val!r}) disagrees with master lr ({first!r}).")
+    return parsed
+
+
+def _validate_strict_scheduler_children(
+    sched: Any,
+    state: Mapping[str, Any],
+    *,
+    num_groups: int,
+    expected_initial_lrs: Sequence[float],
+    path: str,
+) -> None:
+    """Validate base_lrs and integer step metadata across composite or leaf scheduler states."""
+    children = getattr(sched, "_schedulers", None)
+    if isinstance(children, (list, tuple)):
+        if hasattr(sched, "_milestones") and state.get("_milestones") != list(sched._milestones):
+            raise ValueError(f"{path}._milestones mismatch.")
+        child_states = state.get("_schedulers")
+        if not isinstance(child_states, (list, tuple)) or len(child_states) != len(children):
+            raise ValueError(f"{path}._schedulers length mismatch.")
+        for idx, (child_sched, child_state) in enumerate(zip(children, child_states, strict=True)):
+            if not isinstance(child_state, Mapping):
+                raise ValueError(f"{path}._schedulers[{idx}] must be a mapping.")
+            _validate_strict_scheduler_children(
+                child_sched,
+                child_state,
+                num_groups=num_groups,
+                expected_initial_lrs=expected_initial_lrs,
+                path=f"{path}._schedulers[{idx}]",
+            )
+        return
+
+    if isinstance(sched, ReduceLROnPlateau):
+        return
+
+    if "last_epoch" in state:
+        last_epoch = state["last_epoch"]
+        if type(last_epoch) is not int or last_epoch < -1:
+            raise ValueError(f"{path}.last_epoch must be an integer >= -1, got {last_epoch!r}.")
+    if "_step_count" in state:
+        step_count = state["_step_count"]
+        if type(step_count) is not int or step_count < 1:
+            raise ValueError(f"{path}._step_count must be a positive integer, got {step_count!r}.")
+    _check_finite_non_negative_lrs(
+        state.get("base_lrs"),
+        num_groups=num_groups,
+        label=f"{path}.base_lrs",
+        require_equal_to=expected_initial_lrs,
+    )
+    if isinstance(sched, qSafeExprLR):
+        if state.get("curve_expr") != sched.curve_expr or state.get("T_max") != sched.T_max:
+            raise ValueError(f"{path} qSafeExprLR defining parameters mismatch.")
+
+
 class qWarmupScheduler(LRScheduler):
     """
     A learning rate scheduler combining linear warmup and main scheduler phases.
@@ -1023,6 +1117,219 @@ class qWarmupScheduler(LRScheduler):
             _validate_nested_scheduler_state(main_state, "scheduler_state.main", self.main_scheduler)
 
         return current_step, resolved_step_on
+
+    def validate_strict_state_dict(
+        self,
+        state_dict: Any,
+        *,
+        num_groups: int,
+        expected_initial_lrs: Sequence[float],
+        saved_master_lr: float,
+        global_step: int | None = None,
+    ) -> None:
+        """Validate scheduler clock, single-master-LR, and structural recovery invariants for built-in optimizers."""
+        self._validate_state_dict(state_dict)
+        if not isinstance(state_dict, Mapping):
+            raise ValueError("Checkpoint 'scheduler_state_dict' must be a mapping.")
+        expected_keys = {"warmup", "main", "current_step", "_is_plateau", "step_on"}
+        if set(state_dict) != expected_keys:
+            raise ValueError(
+                f"Checkpoint 'scheduler_state_dict' keys mismatch: expected {sorted(expected_keys)}, "
+                f"got {sorted(state_dict)}."
+            )
+        current_step = state_dict["current_step"]
+        if state_dict["step_on"] != self.step_on:
+            raise ValueError(
+                f"Checkpoint scheduler step_on mismatch: saved={state_dict['step_on']!r}, configured={self.step_on!r}."
+            )
+
+        warmup_state = state_dict["warmup"]
+        main_state = state_dict["main"]
+        main_sched = self.main_scheduler
+        is_composite_main = isinstance(getattr(main_sched, "_schedulers", None), (list, tuple))
+        warmup_incomplete = False
+        warmup_last_lr: float | None = None
+
+        if self.warmup_scheduler is None:
+            if warmup_state is not None or current_step != 0:
+                raise ValueError("Checkpoint warmup state/current_step must be disabled when warmup is inactive.")
+        else:
+            if not isinstance(warmup_state, Mapping):
+                raise ValueError("Checkpoint is missing warmup scheduler state.")
+            if warmup_state.get("total_iters") != self.warmup_steps:
+                raise ValueError("Checkpoint warmup_steps mismatch.")
+            warmup_last_epoch = warmup_state.get("last_epoch")
+            if type(warmup_last_epoch) is not int or not (0 <= warmup_last_epoch <= self.warmup_steps):
+                raise ValueError(f"Checkpoint warmup last_epoch out of range: {warmup_last_epoch!r}.")
+            if current_step != warmup_last_epoch:
+                raise ValueError(
+                    f"Checkpoint scheduler current_step ({current_step}) != warmup last_epoch ({warmup_last_epoch})."
+                )
+            if global_step is not None and current_step != min(global_step, self.warmup_steps):
+                raise ValueError(
+                    f"Checkpoint scheduler current_step ({current_step}) disagrees with "
+                    f"completed global_step ({global_step}) and warmup_steps ({self.warmup_steps})."
+                )
+            if "_step_count" in warmup_state:
+                w_step_count = warmup_state["_step_count"]
+                if type(w_step_count) is not int or w_step_count < 1:
+                    raise ValueError(f"Checkpoint warmup._step_count must be a positive integer, got {w_step_count!r}.")
+            start_factor = warmup_state.get("start_factor")
+            if (
+                isinstance(start_factor, bool)
+                or not isinstance(start_factor, (int, float))
+                or not math.isfinite(float(start_factor))
+                or not math.isclose(float(start_factor), float(self.warmup_factor), rel_tol=1e-12, abs_tol=1e-15)
+            ):
+                raise ValueError("Checkpoint warmup start_factor mismatch.")
+            end_factor = warmup_state.get("end_factor")
+            if (
+                isinstance(end_factor, bool)
+                or not isinstance(end_factor, (int, float))
+                or not math.isclose(float(end_factor), 1.0, rel_tol=1e-12, abs_tol=1e-15)
+            ):
+                raise ValueError("Checkpoint warmup end_factor must be 1.0.")
+            _check_finite_non_negative_lrs(
+                warmup_state.get("base_lrs"),
+                num_groups=num_groups,
+                label="warmup.base_lrs",
+                require_equal_to=expected_initial_lrs,
+            )
+            if "_last_lr" not in warmup_state:
+                raise ValueError("Checkpoint warmup state is missing '_last_lr'.")
+            warmup_last_lrs = _check_finite_non_negative_lrs(
+                warmup_state["_last_lr"],
+                num_groups=num_groups,
+                label="warmup._last_lr",
+                require_uniform=True,
+            )
+            warmup_last_lr = warmup_last_lrs[0]
+            warmup_incomplete = current_step < self.warmup_steps
+            if warmup_incomplete and not math.isclose(warmup_last_lr, saved_master_lr, rel_tol=1e-12, abs_tol=1e-15):
+                raise ValueError("Checkpoint warmup._last_lr disagrees with saved master lr.")
+
+        if main_sched is None:
+            if main_state is not None:
+                raise ValueError("Checkpoint contains main scheduler state, but main scheduler is disabled.")
+            if not warmup_incomplete and not math.isclose(
+                saved_master_lr, expected_initial_lrs[0], rel_tol=1e-12, abs_tol=1e-15
+            ):
+                raise ValueError(
+                    f"Checkpoint saved master lr ({saved_master_lr!r}) disagrees with initial lr "
+                    f"({expected_initial_lrs[0]!r}) while main scheduler is disabled."
+                )
+            return
+        if not isinstance(main_state, Mapping):
+            raise ValueError("Checkpoint is missing main scheduler state.")
+
+        if isinstance(main_sched, ReduceLROnPlateau):
+            for attr in ("mode", "factor", "patience", "threshold", "threshold_mode", "cooldown", "eps"):
+                if attr not in main_state or main_state[attr] != getattr(main_sched, attr):
+                    raise ValueError(f"Checkpoint ReduceLROnPlateau.{attr} mismatch.")
+            if main_state["threshold_mode"] not in ("rel", "abs"):
+                raise ValueError(
+                    f"Checkpoint ReduceLROnPlateau.threshold_mode is invalid: {main_state['threshold_mode']!r}."
+                )
+            cooldown = main_state["cooldown"]
+            if type(cooldown) is not int or cooldown < 0:
+                raise ValueError("Checkpoint ReduceLROnPlateau.cooldown must be a non-negative integer.")
+            for int_attr in ("last_epoch", "num_bad_epochs", "cooldown_counter"):
+                val = main_state.get(int_attr)
+                if type(val) is not int or val < 0:
+                    raise ValueError(f"Checkpoint ReduceLROnPlateau.{int_attr} must be a non-negative integer.")
+            if main_state["cooldown_counter"] > cooldown:
+                raise ValueError(
+                    f"Checkpoint ReduceLROnPlateau.cooldown_counter ({main_state['cooldown_counter']}) "
+                    f"exceeds cooldown ({cooldown})."
+                )
+            best = main_state.get("best")
+            if isinstance(best, bool) or not isinstance(best, (int, float)) or math.isnan(float(best)):
+                raise ValueError("Checkpoint ReduceLROnPlateau.best must be numeric and non-NaN.")
+            min_lrs = main_state.get("min_lrs")
+            if not isinstance(min_lrs, list) or len(min_lrs) != num_groups or min_lrs != list(main_sched.min_lrs):
+                raise ValueError("Checkpoint ReduceLROnPlateau.min_lrs mismatch.")
+            main_last_epoch = main_state["last_epoch"]
+            if warmup_incomplete:
+                if main_last_epoch != 0:
+                    raise ValueError("Checkpoint ReduceLROnPlateau.last_epoch must be 0 while warmup is incomplete.")
+                if "_last_lr" in main_state:
+                    _check_finite_non_negative_lrs(
+                        main_state["_last_lr"], num_groups=num_groups, label="main._last_lr", require_uniform=True
+                    )
+                return
+            if main_last_epoch == 0:
+                if not math.isclose(saved_master_lr, expected_initial_lrs[0], rel_tol=1e-12, abs_tol=1e-15):
+                    raise ValueError(
+                        "Checkpoint saved master lr disagrees with initial lr before first ReduceLROnPlateau step."
+                    )
+                if "_last_lr" in main_state:
+                    main_last_lrs = _check_finite_non_negative_lrs(
+                        main_state["_last_lr"], num_groups=num_groups, label="main._last_lr", require_uniform=True
+                    )
+                    if not math.isclose(main_last_lrs[0], saved_master_lr, rel_tol=1e-12, abs_tol=1e-15):
+                        raise ValueError("Checkpoint ReduceLROnPlateau._last_lr disagrees with saved master lr.")
+            else:
+                if "_last_lr" not in main_state:
+                    raise ValueError("Checkpoint ReduceLROnPlateau state is missing '_last_lr'.")
+                main_last_lrs = _check_finite_non_negative_lrs(
+                    main_state["_last_lr"], num_groups=num_groups, label="main._last_lr", require_uniform=True
+                )
+                if not math.isclose(main_last_lrs[0], saved_master_lr, rel_tol=1e-12, abs_tol=1e-15):
+                    raise ValueError("Checkpoint ReduceLROnPlateau._last_lr disagrees with saved master lr.")
+            return
+
+        _validate_strict_scheduler_children(
+            main_sched,
+            main_state,
+            num_groups=num_groups,
+            expected_initial_lrs=expected_initial_lrs,
+            path="Checkpoint main",
+        )
+        if "_last_lr" not in main_state:
+            raise ValueError("Checkpoint main scheduler state is missing '_last_lr'.")
+        main_last_lrs = _check_finite_non_negative_lrs(
+            main_state["_last_lr"],
+            num_groups=num_groups,
+            label="main._last_lr",
+            require_uniform=True,
+        )
+
+        # ChainedScheduler stores last_epoch on its child schedulers rather than at top level.
+        main_last_epoch: int | None = None
+        if "last_epoch" in main_state:
+            main_last_epoch = main_state["last_epoch"]
+            if type(main_last_epoch) is not int or main_last_epoch < 0:
+                raise ValueError(
+                    f"Checkpoint main scheduler last_epoch must be a non-negative integer, got {main_last_epoch!r}."
+                )
+        elif is_composite_main:
+            first_child = main_state["_schedulers"][0] if main_state["_schedulers"] else {}
+            if isinstance(first_child, Mapping) and type(first_child.get("last_epoch")) is int:
+                main_last_epoch = first_child["last_epoch"]
+        else:
+            raise ValueError("Checkpoint main scheduler state is missing 'last_epoch'.")
+
+        if main_last_epoch is not None:
+            if warmup_incomplete and main_last_epoch != 0:
+                raise ValueError("Checkpoint main scheduler last_epoch must be 0 while warmup is incomplete.")
+            if global_step is not None and self.step_on == SCHEDULER_STEP_ON_OPTIMIZER_STEP:
+                expected_main_epoch = max(0, global_step - max(0, self.warmup_steps))
+                if main_last_epoch != expected_main_epoch:
+                    raise ValueError(
+                        f"Checkpoint main scheduler last_epoch ({main_last_epoch}) disagrees with "
+                        f"completed global_step ({global_step}) and warmup_steps ({self.warmup_steps})."
+                    )
+
+        if self.warmup_scheduler is None:
+            if not math.isclose(main_last_lrs[0], saved_master_lr, rel_tol=1e-12, abs_tol=1e-15):
+                raise ValueError("Checkpoint main._last_lr disagrees with saved master lr.")
+        elif not warmup_incomplete:
+            if main_last_epoch == 0:
+                assert warmup_last_lr is not None
+                if not math.isclose(saved_master_lr, warmup_last_lr, rel_tol=1e-12, abs_tol=1e-15):
+                    raise ValueError("Checkpoint saved master lr disagrees with completed warmup lr.")
+            elif not math.isclose(main_last_lrs[0], saved_master_lr, rel_tol=1e-12, abs_tol=1e-15):
+                raise ValueError("Checkpoint main._last_lr disagrees with saved master lr.")
 
     def load_state_dict(self, state_dict: Dict) -> None:
         """
