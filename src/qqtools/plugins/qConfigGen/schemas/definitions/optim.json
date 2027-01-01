@@ -399,7 +399,10 @@
                             "centered": false,
                             "ns_steps": false,
                             "ns_dtype": false,
-                            "adamw_lr_scale": false
+                            "adamw_lr_scale": false,
+                            "warmup_steps": false,
+                            "r": false,
+                            "weight_lr_power": false
                         }
                     }
                 }
@@ -427,7 +430,10 @@
                             "centered": false,
                             "ns_steps": false,
                             "ns_dtype": false,
-                            "adamw_lr_scale": false
+                            "adamw_lr_scale": false,
+                            "warmup_steps": false,
+                            "r": false,
+                            "weight_lr_power": false
                         },
                         "if": {
                             "type": "object",
@@ -478,7 +484,10 @@
                             "nesterov": false,
                             "ns_steps": false,
                             "ns_dtype": false,
-                            "adamw_lr_scale": false
+                            "adamw_lr_scale": false,
+                            "warmup_steps": false,
+                            "r": false,
+                            "weight_lr_power": false
                         }
                     }
                 }
@@ -502,6 +511,9 @@
                             "dampening": false,
                             "alpha": false,
                             "centered": false,
+                            "warmup_steps": false,
+                            "r": false,
+                            "weight_lr_power": false,
                             "momentum": {
                                 "minimum": 0,
                                 "exclusiveMaximum": 1
@@ -525,6 +537,102 @@
                                 "momentum": {
                                     "exclusiveMinimum": 0
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        {
+            "if": {
+                "required": [
+                    "optimizer"
+                ],
+                "properties": {
+                    "optimizer": {
+                        "const": "schedule_free_adamw"
+                    }
+                }
+            },
+            "then": {
+                "properties": {
+                    "optimizer_params": {
+                        "properties": {
+                            "momentum": false,
+                            "dampening": false,
+                            "nesterov": false,
+                            "alpha": false,
+                            "centered": false,
+                            "amsgrad": false,
+                            "ns_steps": false,
+                            "ns_dtype": false,
+                            "adamw_lr_scale": false,
+                            "betas": {
+                                "type": "array",
+                                "items": [
+                                    {
+                                        "type": "number",
+                                        "exclusiveMinimum": 0,
+                                        "exclusiveMaximum": 1
+                                    },
+                                    {
+                                        "type": "number",
+                                        "minimum": 0,
+                                        "exclusiveMaximum": 1
+                                    }
+                                ],
+                                "minItems": 2,
+                                "maxItems": 2
+                            }
+                        }
+                    },
+                    "phases": {
+                        "type": "null"
+                    },
+                    "scheduler": {
+                        "enum": [
+                            null,
+                            ""
+                        ]
+                    },
+                    "scheduler_params": {
+                        "type": [
+                            "object",
+                            "null"
+                        ],
+                        "maxProperties": 0,
+                        "additionalProperties": false
+                    },
+                    "warmup_params": {
+                        "type": [
+                            "object",
+                            "null"
+                        ],
+                        "additionalProperties": false,
+                        "properties": {
+                            "warmup_steps": {
+                                "type": "integer",
+                                "const": 0
+                            },
+                            "warmup_epochs": {
+                                "type": "integer",
+                                "const": 0
+                            },
+                            "warmup_factor": {
+                                "type": "number",
+                                "minimum": 0,
+                                "maximum": 1
+                            }
+                        }
+                    },
+                    "ema_params": {
+                        "type": [
+                            "object",
+                            "null"
+                        ],
+                        "properties": {
+                            "ema": {
+                                "const": false
                             }
                         }
                     }
@@ -923,7 +1031,8 @@
                 "sgd",
                 "adam",
                 "rmsprop",
-                "hybrid_muon"
+                "hybrid_muon",
+                "schedule_free_adamw"
             ],
             "description": "Optimizer type"
         },
@@ -1008,6 +1117,21 @@
                     "type": "number",
                     "exclusiveMinimum": 0,
                     "description": "HybridMuon auxiliary AdamW LR multiplier (desired_aux_lr / master_lr)"
+                },
+                "warmup_steps": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "ScheduleFreeAdamW internal linear warmup steps"
+                },
+                "r": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "ScheduleFreeAdamW polynomial weighting exponent"
+                },
+                "weight_lr_power": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "ScheduleFreeAdamW learning-rate weighting exponent"
                 }
             },
             "required": [

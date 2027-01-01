@@ -11,7 +11,7 @@ from torch import nn
 import qqtools as qt
 from qqtools.plugins.qpipeline.entry_utils.optim_plan import compile_optim_plan
 from qqtools.plugins.qpipeline.entry_utils.qema import qEMA
-from qqtools.plugins.qpipeline.entry_utils.type_qconfig import EarlyStopConfig, RunnerConfig
+from qqtools.plugins.qpipeline.qconfig import EarlyStopConfig, RunnerConfig
 from qqtools.plugins.qpipeline.qpipeline import qPipeline
 from qqtools.plugins.qpipeline.runner.contracts import BoundaryDispatchError
 from qqtools.plugins.qpipeline.runner.runner import train_runner

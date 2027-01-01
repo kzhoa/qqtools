@@ -36,6 +36,19 @@ class HybridMuonParamsConfig:
 
 
 @dataclass
+class ScheduleFreeAdamWParamsConfig:
+    """ScheduleFreeAdamW optimizer parameters."""
+
+    lr: float
+    weight_decay: float = 0.0
+    betas: List[float] = field(default_factory=lambda: [0.9, 0.999])
+    eps: float = 1e-8
+    warmup_steps: int = 0
+    r: float = 0.0
+    weight_lr_power: float = 2.0
+
+
+@dataclass
 class SchedulerParamsConfig:
     """Learning rate scheduler parameters. Union of all possible fields for supported schedulers."""
 
@@ -110,7 +123,7 @@ class OptimConfig:
 
     loss: Union[str, Dict[str, Any]]
     optimizer: str
-    optimizer_params: Union[OptimizerParamsConfig, HybridMuonParamsConfig]
+    optimizer_params: Union[OptimizerParamsConfig, HybridMuonParamsConfig, ScheduleFreeAdamWParamsConfig]
     loss_params: Optional[Dict[str, Any]] = None
     scheduler: Optional[str] = None
     scheduler_params: Optional[SchedulerParamsConfig] = None

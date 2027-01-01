@@ -24,7 +24,7 @@ from qqtools.plugins.qpipeline.entry_utils.optim_plan import (
     format_plan_summary,
     parse_step_literal,
 )
-from qqtools.plugins.qpipeline.entry_utils.type_qconfig import OptimConfig, OptimizerParamsConfig, OptimPhaseConfig
+from qqtools.plugins.qpipeline.qconfig import OptimConfig, OptimizerParamsConfig, OptimPhaseConfig
 
 
 def config(**overrides):
@@ -580,9 +580,12 @@ def test_real_config_schema():
         "ns_steps",
         "ns_dtype",
         "adamw_lr_scale",
+        "warmup_steps",
+        "r",
+        "weight_lr_power",
     }
     assert root["properties"]["lr"]["minimum"] == 1e-8
-    assert set(patch["properties"]) == set(root["properties"]) | {"centered"}
+    assert set(patch["properties"]) == set(root["properties"]) - {"warmup_steps", "r", "weight_lr_power"}
     assert props["scheduler_params"] == {"type": ["object", "null"]}
     assert "allOf" in phase and len(phase["allOf"]) == 11
     assert props["ema_decay"] == {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}

@@ -26,11 +26,7 @@ from qqtools.plugins.qpipeline.entry_utils.optim_plan import (
 )
 from qqtools.plugins.qpipeline.entry_utils.optimizer import prepare_optimizer
 from qqtools.plugins.qpipeline.entry_utils.scheduler import prepare_scheduler
-from qqtools.plugins.qpipeline.entry_utils.type_qconfig import (
-    HybridMuonParamsConfig,
-    OptimConfig,
-    OptimizerParamsConfig,
-)
+from qqtools.plugins.qpipeline.qconfig import HybridMuonParamsConfig, OptimConfig, OptimizerParamsConfig
 from qqtools.torch.optim import HybridMuon
 
 

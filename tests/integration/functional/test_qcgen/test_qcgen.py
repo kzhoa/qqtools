@@ -2597,3 +2597,84 @@ def test_qcgen_schema_wizard_runtime_parity():
         },
     }
     assert validator.is_valid(good_warmup_doc), list(validator.iter_errors(good_warmup_doc))
+
+
+def test_qcgen_schedule_free_adamw_wizard_skips_scheduler_warmup_ema_and_stays_torch_free(tmp_path: Path):
+    import subprocess
+    import sys
+
+    from qqtools.plugins.qConfigGen import main as qcgen_main
+
+    out_yaml = tmp_path / "sf_config.yaml"
+    responses = iter(
+        [
+            "42",  # seed
+            str(tmp_path / "logs"),  # log_dir
+            "",  # print_freq
+            "",  # ckp_file
+            "",  # init_file
+            "",  # render_type
+            "toy_ds",  # dataset
+            "",  # target
+            "32",  # batch_size
+            "",  # eval_batch_size
+            "",  # num_workers
+            "",  # pin_memory
+            "mse",  # loss
+            "schedule_free_adamw",  # optimizer
+            "0.0025",  # lr
+            "0.0",  # weight_decay
+            "0.9, 0.999",  # betas
+            "1e-8",  # eps
+            "100",  # warmup_steps
+            "0.0",  # r
+            "2.0",  # weight_lr_power
+            # Scheduler, warmup, and EMA prompts MUST be skipped!
+            "no",  # model params?
+            "step",  # run_mode
+            "1000",  # max_steps
+            "",  # secondary max_epochs
+            "100",  # eval_interval
+            "100",  # save_interval
+            "",  # accum_grad
+            "",  # clip_grad
+            "no",  # early stop?
+            "no",  # completion eval
+            "no",  # completion save
+            "yes",  # regular_latest_only
+            "no",  # customize best-checkpoint metric?
+        ]
+    )
+
+    def _fake_prompt(*_args, **_kwargs):
+        return next(responses)
+
+    with (
+        mock.patch("qqtools.plugins.qConfigGen.main.prompt", side_effect=_fake_prompt),
+        mock.patch("qqtools.plugins.qConfigGen.pts.globalPt.prompt", side_effect=_fake_prompt),
+        mock.patch("qqtools.plugins.qConfigGen.pts.taskPt.prompt", side_effect=_fake_prompt),
+        mock.patch("qqtools.plugins.qConfigGen.pts.optimizerPt.prompt", side_effect=_fake_prompt),
+        mock.patch("qqtools.plugins.qConfigGen.pts.lrSchedulerPt.prompt", side_effect=_fake_prompt),
+        mock.patch("qqtools.plugins.qConfigGen.pts.modelPt.prompt", side_effect=_fake_prompt),
+        mock.patch("qqtools.plugins.qConfigGen.pts.runnerPt.prompt", side_effect=_fake_prompt),
+        mock.patch("qqtools.plugins.qConfigGen.pts.earlystopPt.prompt", side_effect=_fake_prompt),
+    ):
+        rc = qcgen_main.main(["-o", str(out_yaml)])
+    assert rc == 0
+    dumped = yaml.safe_load(out_yaml.read_text(encoding="utf-8"))
+    assert dumped["optim"]["optimizer"] == "schedule_free_adamw"
+    assert dumped["optim"]["scheduler"] is None
+    assert dumped["optim"]["ema_params"] == {"ema": False}
+    assert dumped["optim"]["optimizer_params"]["warmup_steps"] == 100
+
+    validator = _build_full_qconfig_validator()
+    if validator is not None:
+        validator.validate(dumped)
+
+    proc = subprocess.run(
+        [sys.executable, "-c", "import sys, qqtools.plugins.qConfigGen.main; assert 'torch' not in sys.modules"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr

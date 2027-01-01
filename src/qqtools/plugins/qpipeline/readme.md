@@ -520,7 +520,11 @@ Without exclusions, a native optimizer retains a single group. By contrast,
 `hybrid_muon` always runs both `no_muon` and `no_decay` discovery and preserves
 distinct non-empty `(use_muon, decay_exempt)` parameter-group slots (up to four)
 even when `weight_decay` is `0.0`, keeping checkpoint layouts stable across decay
-changes.
+changes. `schedule_free_adamw` uses standard `no_decay` discovery, trains at
+live weights `y_t`, automatically projects symmetrically across ranks to
+evaluation weights `x_t` for validation, checkpoints, and successful post-fit
+exit, and is root-only (disallowing `optim.phases`, external schedulers/warmup,
+and qEMA).
 
 ## Configuration and phased optimization
 

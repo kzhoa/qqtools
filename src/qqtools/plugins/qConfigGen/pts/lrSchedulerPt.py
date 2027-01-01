@@ -180,6 +180,13 @@ def prompt_lr_scheduler_params(
     print_formatted_text("[ Learning Rate Scheduler Configuration ]")
     print_formatted_text("=" * 60)
 
+    if optimizer is not None and optimizer.lower() == "schedule_free_adamw":
+        print_formatted_text(
+            "⏭️  Skipping external scheduler and warmup configuration for schedule_free_adamw "
+            "(emitting scheduler: null; use optimizer_params.warmup_steps for internal warmup)."
+        )
+        return {"scheduler": None}
+
     schedule_mode = _prompt_schedule_mode(optimizer=optimizer, can_use_phased=templates_out is not None)
     if schedule_mode == "none":
         print_formatted_text("⏭️  Skipping scheduler configuration.")

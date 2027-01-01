@@ -22,7 +22,7 @@ import qqtools as qt
 
 from ..entry_utils.optim_plan import format_plan_summary
 from ..entry_utils.qema import qEMA
-from ..entry_utils.type_qconfig import CheckpointConfig, EarlyStopConfig, qConfig
+from ..qconfig import CheckpointConfig, EarlyStopConfig, qConfig
 from ..qlogger import ConsoleLogger, qLogger
 from ..task.qtask import TASK_LIFECYCLE_HOOKS, qTaskBase
 from ..types import Stage
@@ -282,16 +282,18 @@ def _prepare_training_session(
 
         if is_restoring:
             assert checkpoint is not None
-            checkpoint_manager.preflight_training_state(
-                checkpoint,
-                model=model,
-                ema_model=ema_model,
-                expected_runtime_kind=optim_session.runtime_kind,
-                checkpoint_path=path,
-                best_model_tracker=best_model_tracker,
-                early_stopper=early_stopper,
-                resume_mode=resume_mode,
-            )
+            preflight_kwargs: dict[str, Any] = {
+                "model": model,
+                "ema_model": ema_model,
+                "expected_runtime_kind": optim_session.runtime_kind,
+                "checkpoint_path": path,
+                "best_model_tracker": best_model_tracker,
+                "early_stopper": early_stopper,
+                "resume_mode": resume_mode,
+            }
+            if optim_session.uses_schedule_free:
+                preflight_kwargs["require_finite_model_state"] = True
+            checkpoint_manager.preflight_training_state(checkpoint, **preflight_kwargs)
             step = validate_restore_cursor(
                 checkpoint,
                 total_batches=total_batches,

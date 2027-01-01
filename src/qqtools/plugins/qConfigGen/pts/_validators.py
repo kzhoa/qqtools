@@ -118,6 +118,22 @@ def parse_betas(raw: str) -> list[float]:
     return [parse_finite_float(part, min_value=0.0, exclusive_max=1.0) for part in parts]
 
 
+def parse_schedule_free_betas(raw: str) -> list[float]:
+    """Parse ScheduleFreeAdamW betas with 0 < beta1 < 1 (finite reciprocal) and 0 <= beta2 < 1."""
+    parts = [part.strip() for part in raw.split(",")]
+    if len(parts) != 2 or any(not part for part in parts):
+        raise ValueError("betas must contain exactly two comma-separated numbers (e.g. 0.9, 0.999).")
+    b1 = parse_finite_float(parts[0], exclusive_min=0.0, exclusive_max=1.0)
+    try:
+        inv_b1 = 1.0 / b1
+    except OverflowError as exc:
+        raise ValueError("betas[0] reciprocal must be finite.") from exc
+    if not (math.isfinite(inv_b1) and math.isfinite(1.0 - inv_b1)):
+        raise ValueError("betas[0] reciprocal must be finite.")
+    b2 = parse_finite_float(parts[1], min_value=0.0, exclusive_max=1.0)
+    return [b1, b2]
+
+
 def parse_safe_yaml_str(raw: str, *, should_reject_bare_number: bool = False) -> str:
     """Validate a non-empty string that survives qt.load_yaml() without type coercion."""
     text = raw.strip()

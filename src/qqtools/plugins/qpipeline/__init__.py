@@ -32,6 +32,24 @@ _lazy_export(
     "OptimController",
 )
 _lazy_export(".qpipeline", "qPipeline")
+_lazy_export(
+    ".qconfig",
+    "CheckpointConfig",
+    "CompletionConfig",
+    "DataLoaderConfig",
+    "EarlyStopConfig",
+    "EmaParamsConfig",
+    "HybridMuonParamsConfig",
+    "OptimConfig",
+    "OptimPhaseConfig",
+    "OptimizerParamsConfig",
+    "RunnerConfig",
+    "ScheduleFreeAdamWParamsConfig",
+    "SchedulerParamsConfig",
+    "TaskConfig",
+    "WarmupParamsConfig",
+    "qConfig",
+)
 _lazy_export(".task.qtask", "PotentialTaskBase", "qTaskBase")
 _lazy_export(".types", "Stage", "OptimPhaseInfo", "BatchContext")
 

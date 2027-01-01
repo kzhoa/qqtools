@@ -11,6 +11,7 @@ import yaml
 import qqtools as qt
 
 from . import entry_utils
+from .entry_utils.optimizer import validate_schedule_free_optim_config
 from .entry_utils.qema import qEMA, resolve_ema_params
 from .qlogger import ConsoleLogger, qLogger
 from .runner.contracts import dispatch_protected_boundary
@@ -169,7 +170,9 @@ class qPipeline:
         )
 
         def init_ema() -> None:
-            ema_params = resolve_ema_params((args.get("optim") or {}).get("ema_params"))
+            optim_cfg = args.get("optim") or {}
+            validate_schedule_free_optim_config(optim_cfg)
+            ema_params = resolve_ema_params(optim_cfg.get("ema_params"))
             ema_device = torch.device("cpu") if ema_params.device == "cpu" else None
             self.ema_model = (
                 qEMA(

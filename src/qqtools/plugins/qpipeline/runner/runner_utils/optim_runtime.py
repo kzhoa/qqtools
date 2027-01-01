@@ -4,7 +4,8 @@ import copy
 import hashlib
 import json
 import math
-from collections.abc import Callable, Mapping, MutableMapping
+from collections.abc import Callable, Iterator, Mapping, MutableMapping
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -13,8 +14,9 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
-from qqtools.torch.optim import HybridMuon
+from qqtools.torch.optim import HybridMuon, ScheduleFreeAdamW
 from qqtools.torch.optim.hybrid_muon import HYBRID_MUON_KIND, _resolve_ns_dtype, validate_hybrid_checkpoint_state
+from qqtools.torch.optim.schedule_free_adamw import SCHEDULE_FREE_ADAMW_KIND, validate_schedule_free_checkpoint_state
 
 from ...entry_utils.no_decay import HybridPartition, compute_optimizer_param_group_names_hash, unwrap_logical_model
 from ...entry_utils.optim_plan import (
@@ -29,7 +31,13 @@ from ...entry_utils.optim_plan import (
     resolve_effective_budget,
     validate_plan_checkpoint_state,
 )
-from ...entry_utils.optimizer import log_hybrid_partition_summary, normalize_hybrid_muon_params, prepare_optimizer
+from ...entry_utils.optimizer import (
+    _to_plain_mapping,
+    log_hybrid_partition_summary,
+    normalize_hybrid_muon_params,
+    prepare_optimizer,
+    validate_schedule_free_optim_config,
+)
 from ...entry_utils.qema import accum_dtype_to_name, qEMA, resolve_ema_params, validate_and_classify_ema_placement
 from ...entry_utils.scheduler import (
     SCHEDULER_STEP_ON_OPTIMIZER_STEP,
@@ -45,7 +53,7 @@ from ...entry_utils.scheduler import (
 from ...qlogger import qLogger
 from ...task.qtask import qTaskBase
 from ...types import OptimPhaseInfo
-from ..contracts import TaskValidationContext, normalize_comparable
+from ..contracts import TaskValidationContext, dispatch_protected_boundary, normalize_comparable
 from .epoch_suffix import compute_steps_per_epoch, standardize_epoch_suffixes
 from .types import RunConfig, RunMode, RunningState
 
@@ -60,12 +68,9 @@ def _field(obj: Any, key: str) -> Any:
 def _to_optim_mapping(obj: Any) -> dict[str, Any]:
     if obj is None:
         return {}
-    if callable(getattr(obj, "to_dict", None)):
-        return dict(obj.to_dict())
-    if isinstance(obj, Mapping):
-        return dict(obj)
-    if hasattr(obj, "__dict__"):
-        return {k: v for k, v in vars(obj).items() if not k.startswith("_")}
+    normalized = _to_plain_mapping(obj)
+    if normalized is not None:
+        return normalized
     raise ValueError(f"Expected optim configuration mapping, got {type(obj).__name__}.")
 
 
@@ -217,6 +222,101 @@ def validate_optimizer_state_envelope(
             )
 
 
+class _ScheduleFreeLifecycle:
+    """Shared DDP-symmetric train/eval mode controller for ScheduleFreeAdamW."""
+
+    def __init__(self, optimizer: ScheduleFreeAdamW, *, distributed: bool = False) -> None:
+        self.optimizer = optimizer
+        self.distributed = bool(distributed)
+
+    def _is_distributed_active(self) -> bool:
+        return self.distributed and dist.is_available() and dist.is_initialized()
+
+    def _settle(self, operation: Callable[[], Any], *, boundary_name: str) -> Any:
+        active = self._is_distributed_active()
+        return dispatch_protected_boundary(
+            operation,
+            distributed=active,
+            requires_settlement=active,
+            boundary_name=boundary_name,
+        )
+
+    def _transition(
+        self,
+        target_train_mode: bool,
+        *,
+        boundary_name: str,
+        extra_descriptor_fn: Callable[[], Any] | None = None,
+    ) -> bool:
+        """Settle and apply one mode transition; return prior ``was_training`` flag."""
+        did_local_transition = False
+        was_training = False
+
+        def _op() -> tuple[Any, ...]:
+            nonlocal did_local_transition, was_training
+            self.optimizer._require_valid()
+            extra = extra_descriptor_fn() if extra_descriptor_fn is not None else None
+            was_training = self.optimizer.is_training
+            if was_training is not target_train_mode:
+                if target_train_mode:
+                    self.optimizer.train()
+                else:
+                    self.optimizer.eval()
+                did_local_transition = True
+            if extra_descriptor_fn is not None:
+                return (SCHEDULE_FREE_ADAMW_KIND, was_training, extra)
+            return (SCHEDULE_FREE_ADAMW_KIND, was_training)
+
+        try:
+            self._settle(_op, boundary_name=boundary_name)
+        except BaseException:
+            if did_local_transition and not self.optimizer.is_invalidated:
+                try:
+                    if target_train_mode:
+                        self.optimizer.eval()
+                    else:
+                        self.optimizer.train()
+                except BaseException:
+                    pass
+            self.optimizer._mark_invalidated()
+            raise
+        return was_training
+
+    def enter_train_mode(self, extra_descriptor_fn: Callable[[], Any] | None = None) -> None:
+        self._transition(
+            True, boundary_name="ScheduleFreeAdamW train-mode entry", extra_descriptor_fn=extra_descriptor_fn
+        )
+
+    def enter_eval_mode(self) -> None:
+        self._transition(False, boundary_name="ScheduleFreeAdamW eval-mode entry")
+
+    @contextmanager
+    def eval_mode(self, *, restore_predicate: Callable[[], bool] | None = None) -> Iterator[None]:
+        was_training = self._transition(False, boundary_name="ScheduleFreeAdamW eval-mode scope entry")
+        if not was_training:
+            yield
+            return
+
+        body_exc: BaseException | None = None
+        try:
+            yield
+        except BaseException as exc:
+            body_exc = exc
+            raise
+        finally:
+            if body_exc is not None:
+                if not self.optimizer.is_invalidated:
+                    try:
+                        self.optimizer.train()
+                    except BaseException as restore_exc:
+                        self.optimizer._mark_invalidated()
+                        body_exc.add_note(f"ScheduleFreeAdamW local train-mode restoration failed: {restore_exc!r}")
+            else:
+                should_restore = True if restore_predicate is None else bool(restore_predicate())
+                if should_restore:
+                    self._transition(True, boundary_name="ScheduleFreeAdamW train-mode restoration")
+
+
 class OptimRuntime(Protocol):
     """Unified execution & persistence contract implemented by ``PlanRuntime`` and ``BoundRuntime``."""
 
@@ -227,15 +327,20 @@ class OptimRuntime(Protocol):
     def optimizer(self) -> torch.optim.Optimizer: ...
     @property
     def scheduler(self) -> Any | None: ...
+    @property
+    def uses_schedule_free(self) -> bool: ...
 
     def zero_grad(self) -> None: ...
     def step(self) -> Any: ...
     def current_lr(self) -> float: ...
+    def enter_train_mode(self, model: nn.Module | None = None) -> None: ...
+    def enter_eval_mode(self) -> None: ...
+    def eval_mode(self, *, restore_predicate: Callable[[], bool] | None = None) -> AbstractContextManager[None]: ...
     def after_update(self, global_step: int) -> None: ...
     def on_validation_end(self, context: TaskValidationContext) -> tuple[Any, ...] | None: ...
     def phase_info(self) -> OptimPhaseInfo | None: ...
-    def validate_initial_step(self, state: RunningState) -> None: ...
-    def validate_before_save(self, model: nn.Module) -> Any: ...
+    def validate_initial_step(self, state: RunningState, *, model: nn.Module | None = None) -> None: ...
+    def validate_before_save(self, model: nn.Module, *, expected_step: int | None = None) -> Any: ...
     def checkpoint_payload(self, model: nn.Module, *, prevalidated: Any = None) -> dict[str, Any]: ...
     def agreement_descriptor(self, model: nn.Module) -> tuple[Any, ...]: ...
 
@@ -250,9 +355,16 @@ class PlanRuntime:
         controller: OptimController,
         *,
         warmup_reset_step: int | None = None,
+        distributed: bool = False,
     ) -> None:
         self.controller = controller
         self.warmup_reset_step = warmup_reset_step
+        self.distributed = bool(distributed)
+        self._sf_lifecycle = (
+            _ScheduleFreeLifecycle(controller.optimizer, distributed=self.distributed)
+            if isinstance(controller.optimizer, ScheduleFreeAdamW)
+            else None
+        )
 
     @property
     def optimizer(self) -> torch.optim.Optimizer:
@@ -262,6 +374,10 @@ class PlanRuntime:
     def scheduler(self) -> Any | None:
         return None
 
+    @property
+    def uses_schedule_free(self) -> bool:
+        return self._sf_lifecycle is not None
+
     def zero_grad(self) -> None:
         self.controller.zero_grad()
 
@@ -270,6 +386,20 @@ class PlanRuntime:
 
     def current_lr(self) -> float:
         return self.controller.current_lr()
+
+    def enter_train_mode(self, model: nn.Module | None = None) -> None:
+        if self._sf_lifecycle is not None:
+            desc_fn = (lambda: self.agreement_descriptor(model)) if model is not None else None
+            self._sf_lifecycle.enter_train_mode(extra_descriptor_fn=desc_fn)
+
+    def enter_eval_mode(self) -> None:
+        if self._sf_lifecycle is not None:
+            self._sf_lifecycle.enter_eval_mode()
+
+    def eval_mode(self, *, restore_predicate: Callable[[], bool] | None = None) -> AbstractContextManager[None]:
+        if self._sf_lifecycle is not None:
+            return self._sf_lifecycle.eval_mode(restore_predicate=restore_predicate)
+        return nullcontext()
 
     def after_update(self, global_step: int) -> None:
         self.controller.after_update(global_step)
@@ -281,14 +411,28 @@ class PlanRuntime:
     def phase_info(self) -> OptimPhaseInfo | None:
         return OptimPhaseInfo(index=self.controller.phase_index, name=self.controller.phase_name)
 
-    def validate_initial_step(self, state: RunningState) -> None:
+    def validate_initial_step(self, state: RunningState, *, model: nn.Module | None = None) -> None:
+        if model is not None:
+            self.controller.validate_model_binding(model)
         if self.controller.completed_steps != state.global_step:
             raise ValueError(
                 "OptimController.completed_steps must match RunningState.global_step at initialization "
                 f"(completed_steps={self.controller.completed_steps}, global_step={state.global_step})."
             )
+        if isinstance(self.optimizer, ScheduleFreeAdamW):
+            self.optimizer.validate_live_integrity(
+                fresh_expected=(state.global_step == 0),
+                require_eval_mode=False,
+                expected_step=state.global_step,
+                require_uniform_lr=True,
+            )
 
-    def validate_before_save(self, model: nn.Module) -> dict[str, Any]:
+    def validate_before_save(self, model: nn.Module, *, expected_step: int | None = None) -> dict[str, Any]:
+        if expected_step is not None and self.controller.completed_steps != expected_step:
+            raise ValueError(
+                "OptimController.completed_steps must match RunningState.global_step before save "
+                f"(completed_steps={self.controller.completed_steps}, global_step={expected_step})."
+            )
         self.controller.validate_model_binding(model)
         return self.controller.plan_state_dict()
 
@@ -317,6 +461,8 @@ class PlanRuntime:
         )
         if plan.has_hybrid_muon:
             desc = (*desc, groups.hybrid_layout_hash)
+        if isinstance(self.optimizer, ScheduleFreeAdamW):
+            desc = (*desc, _normalize_param_groups_for_agreement(self.optimizer))
         return desc
 
 
@@ -346,6 +492,8 @@ class BoundRuntime:
             raise ValueError("Bound scheduler must be bound to the provided optimizer.")
         if isinstance(scheduler, PlanScheduler):
             raise ValueError("PlanScheduler must be bound into PlanRuntime, not BoundRuntime.")
+        if isinstance(optimizer, ScheduleFreeAdamW) and scheduler is not None:
+            raise ValueError("ScheduleFreeAdamW does not support an external scheduler; pass scheduler=None.")
 
         resolved_step_on: str | None = None
         resolved_target: str | None = target
@@ -400,6 +548,11 @@ class BoundRuntime:
             if active_plateau_spec is not None and active_plateau_spec.warmup_steps > 0
             else None
         )
+        self._sf_lifecycle = (
+            _ScheduleFreeLifecycle(optimizer, distributed=self.distributed)
+            if isinstance(optimizer, ScheduleFreeAdamW)
+            else None
+        )
 
     @property
     def optimizer(self) -> torch.optim.Optimizer:
@@ -408,6 +561,10 @@ class BoundRuntime:
     @property
     def scheduler(self) -> Any | None:
         return self._scheduler
+
+    @property
+    def uses_schedule_free(self) -> bool:
+        return self._sf_lifecycle is not None
 
     def zero_grad(self) -> None:
         self._optimizer.zero_grad()
@@ -418,7 +575,29 @@ class BoundRuntime:
     def current_lr(self) -> float:
         return float(self._optimizer.param_groups[0]["lr"])
 
+    def enter_train_mode(self, model: nn.Module | None = None) -> None:
+        if self._sf_lifecycle is not None:
+            desc_fn = (lambda: self.agreement_descriptor(model)) if model is not None else None
+            self._sf_lifecycle.enter_train_mode(extra_descriptor_fn=desc_fn)
+
+    def enter_eval_mode(self) -> None:
+        if self._sf_lifecycle is not None:
+            self._sf_lifecycle.enter_eval_mode()
+
+    def eval_mode(self, *, restore_predicate: Callable[[], bool] | None = None) -> AbstractContextManager[None]:
+        if self._sf_lifecycle is not None:
+            return self._sf_lifecycle.eval_mode(restore_predicate=restore_predicate)
+        return nullcontext()
+
     def after_update(self, global_step: int) -> None:
+        if isinstance(self._optimizer, ScheduleFreeAdamW):
+            self._optimizer._require_valid()
+            if self._optimizer.step_count != global_step:
+                raise RuntimeError(
+                    f"ScheduleFreeAdamW step counter k={self._optimizer.step_count} does not match "
+                    f"global_step={global_step}."
+                )
+            return
         sched = self._scheduler
         if isinstance(sched, PlateauPolicy):
             if sched.spec.warmup_steps > 0:
@@ -470,16 +649,35 @@ class BoundRuntime:
     def phase_info(self) -> OptimPhaseInfo | None:
         return None
 
-    def validate_initial_step(self, state: RunningState) -> None:
-        del state
+    def validate_initial_step(self, state: RunningState, *, model: nn.Module | None = None) -> None:
+        if isinstance(self._optimizer, ScheduleFreeAdamW):
+            self._optimizer.validate_live_integrity(
+                fresh_expected=(state.global_step == 0),
+                require_eval_mode=False,
+                expected_step=state.global_step,
+                require_uniform_lr=False,
+            )
+            if model is not None and compute_optimizer_param_group_names_hash(model, self._optimizer) is None:
+                raise ValueError("ScheduleFreeAdamW optimizer contains parameters not belonging to model.")
 
-    def validate_before_save(self, model: nn.Module) -> dict[str, Any]:
+    def validate_before_save(self, model: nn.Module, *, expected_step: int | None = None) -> dict[str, Any]:
         names_hash = compute_optimizer_param_group_names_hash(model, self._optimizer)
         if isinstance(self._optimizer, HybridMuon):
             self._optimizer.validate_live_integrity(fresh_expected=False, require_uniform_lr=False)
             if names_hash is None:
                 raise ValueError(
                     "Cannot save HybridMuon checkpoint: optimizer contains parameters not belonging to model."
+                )
+        elif isinstance(self._optimizer, ScheduleFreeAdamW):
+            self._optimizer.validate_live_integrity(
+                fresh_expected=(expected_step == 0) if expected_step is not None else False,
+                require_eval_mode=True,
+                expected_step=expected_step,
+                require_uniform_lr=False,
+            )
+            if names_hash is None:
+                raise ValueError(
+                    "Cannot save ScheduleFreeAdamW checkpoint: optimizer contains parameters not belonging to model."
                 )
         return {"names_hash": names_hash}
 
@@ -517,6 +715,10 @@ class BoundRuntime:
 
         saved_opt_kind = checkpoint.get("optimizer_kind")
         live_opt_kind = type(self._optimizer).__name__
+        if isinstance(self._optimizer, ScheduleFreeAdamW) and saved_opt_kind != live_opt_kind:
+            raise ValueError(
+                f"Checkpoint optimizer_kind={saved_opt_kind!r} does not match live optimizer {live_opt_kind!r}."
+            )
         if saved_opt_kind is not None and saved_opt_kind != live_opt_kind:
             raise ValueError(
                 f"Checkpoint optimizer_kind={saved_opt_kind!r} does not match live optimizer {live_opt_kind!r}."
@@ -547,20 +749,34 @@ class BoundRuntime:
 
         validate_optimizer_state_envelope(self._optimizer, optimizer_state)
         saved_groups = optimizer_state["param_groups"]
-        validated_hybrid = None
+        validated_builtin = None
         if isinstance(self._optimizer, HybridMuon):
             if "optimizer_param_group_names_hash" not in checkpoint:
                 raise ValueError("HybridMuon checkpoint is missing required 'optimizer_param_group_names_hash'.")
-            validated_hybrid = validate_hybrid_checkpoint_state(
+            validated_builtin = validate_hybrid_checkpoint_state(
                 self._optimizer,
                 optimizer_state,
                 fresh_expected=(saved_step == 0),
                 require_uniform_lr=False,
             )
+        elif isinstance(self._optimizer, ScheduleFreeAdamW):
+            if scheduler_state is not None:
+                raise ValueError("ScheduleFreeAdamW checkpoint requires scheduler_state_dict=None.")
+            if "optimizer_param_group_names_hash" not in checkpoint:
+                raise ValueError("ScheduleFreeAdamW checkpoint is missing required 'optimizer_param_group_names_hash'.")
+            validated_builtin = validate_schedule_free_checkpoint_state(
+                self._optimizer,
+                optimizer_state,
+                require_eval_mode=True,
+                expected_step=saved_step,
+                check_options_match=True,
+                check_lr_match=True,
+                require_uniform_lr=False,
+            )
         elif any(isinstance(g, Mapping) and "qqtools_kind" in g for g in saved_groups):
             raise ValueError(
-                "Cannot restore a HybridMuon optimizer checkpoint (with 'qqtools_kind') "
-                "into a non-HybridMuon optimizer."
+                "Cannot restore a built-in optimizer checkpoint (with 'qqtools_kind') "
+                "into an incompatible native optimizer."
             )
 
         if "optimizer_param_group_names_hash" in checkpoint:
@@ -579,7 +795,7 @@ class BoundRuntime:
                     "parameter names, grouping, or order differ from the checkpoint."
                 )
 
-        return validated_hybrid
+        return validated_builtin
 
     def apply_restored_state(
         self,
@@ -592,6 +808,8 @@ class BoundRuntime:
         optimizer_state = checkpoint["optimizer_state_dict"]
         if validated_hybrid is not None and isinstance(self._optimizer, HybridMuon):
             self._optimizer._apply_validated_state_dict(optimizer_state, validated_hybrid)
+        elif validated_hybrid is not None and isinstance(self._optimizer, ScheduleFreeAdamW):
+            self._optimizer._apply_validated_state_dict(validated_hybrid)
         else:
             self._optimizer.load_state_dict(optimizer_state)
 
@@ -624,10 +842,13 @@ class BoundRuntime:
             )
         else:
             sched_desc = None if sched is None else type(sched).__name__
+        names_hash = compute_optimizer_param_group_names_hash(model, self._optimizer)
+        if isinstance(self._optimizer, ScheduleFreeAdamW) and names_hash is None:
+            raise ValueError("ScheduleFreeAdamW optimizer contains parameters not belonging to model.")
         return (
             "bound",
             type(self._optimizer).__name__,
-            compute_optimizer_param_group_names_hash(model, self._optimizer),
+            names_hash,
             _normalize_param_groups_for_agreement(self._optimizer),
             sched_desc,
             self.scheduler_step_on,
@@ -725,6 +946,9 @@ class OptimSession:
             raise ValueError("Cannot inject a custom scheduler without also injecting optimizer.")
 
         raw_optim = _field(self.args, "optim")
+        validate_schedule_free_optim_config(raw_optim, optimizer=self.optimizer)
+        if isinstance(self.scheduler, PlanScheduler):
+            validate_schedule_free_optim_config(self.scheduler.optim_config, optimizer=self.optimizer)
         raw_sched = _field(raw_optim, "scheduler")
         raw_phases = _field(raw_optim, "phases")
 
@@ -894,6 +1118,8 @@ class OptimSession:
             uses_epoch_suffix = uses_epoch_suffix or self._uses_phase_epoch_suffix
             if config.use_ema != (self.plan.phases[0].ema_decay is not None):
                 raise ValueError("EMA model presence must match optim.ema_params.ema")
+            if self.plan.has_schedule_free and ema_model is not None:
+                raise ValueError("ScheduleFreeAdamW does not support EMA; disable ema_model.")
             if self.optimizer is not None:
                 self.groups = _resolve_layout_for_optimizer(model, self.optimizer, self.plan)
             else:
@@ -971,6 +1197,8 @@ class OptimSession:
             )
         else:
             # Caller-injected bound run.
+            if isinstance(self.optimizer, ScheduleFreeAdamW) and ema_model is not None:
+                raise ValueError("ScheduleFreeAdamW does not support EMA; disable ema_model.")
             if isinstance(self._resolved_scheduler, PlateauPolicy):
                 self._resolved_plateau_spec = self._resolved_scheduler.resolve_spec(
                     steps_per_epoch=steps_per_epoch,
@@ -1019,6 +1247,12 @@ class OptimSession:
             early_stop_enabled,
         )
 
+    @property
+    def uses_schedule_free(self) -> bool:
+        return bool(
+            (self.plan is not None and self.plan.has_schedule_free) or isinstance(self.optimizer, ScheduleFreeAdamW)
+        )
+
     def build_runtime(
         self,
         *,
@@ -1049,6 +1283,15 @@ class OptimSession:
                 else:
                     controller = OptimController.from_fresh(self.plan, self.groups, set_ema_decay=set_ema_decay)
             else:
+                if isinstance(self._resolved_scheduler, PlanScheduler):
+                    assert self._resolved_budget is not None
+                    self._resolved_scheduler.validate_runner_binding(
+                        total_steps=self._resolved_budget,
+                        steps_per_epoch=self._resolved_steps_per_epoch,
+                        plan=self.plan,
+                        model=model,
+                        groups=self.groups,
+                    )
                 plan_state = checkpoint["optim_plan_state"]
                 restore_groups = self.groups
                 saved_plan_preview = (
@@ -1090,6 +1333,7 @@ class OptimSession:
                 PlanRuntime(
                     controller,
                     warmup_reset_step=self.warmup_reset_step,
+                    distributed=config.distributed,
                 ),
                 saved_digest,
             )

@@ -14,8 +14,9 @@ from typing import Any, Literal, Self
 
 from torch import nn, optim
 
-from qqtools.torch.optim import HybridMuon
+from qqtools.torch.optim import HybridMuon, ScheduleFreeAdamW
 from qqtools.torch.optim.hybrid_muon import HYBRID_MUON_KIND, _resolve_ns_dtype, validate_hybrid_checkpoint_state
+from qqtools.torch.optim.schedule_free_adamw import SCHEDULE_FREE_ADAMW_KIND, validate_schedule_free_checkpoint_state
 
 from ._curve_expr import EXPR_CANONICAL_MAX, compile_cached_expr, parse_and_canonicalize_expr
 from ._curve_expr import check_non_negative_finite as _float
@@ -38,10 +39,16 @@ from .no_decay import (
     partition_hybrid_params,
     unwrap_logical_model,
 )
-from .optimizer import HYBRID_MUON_DEFAULTS, normalize_hybrid_muon_params
+from .optimizer import (
+    HYBRID_MUON_DEFAULTS,
+    SCHEDULE_FREE_ADAMW_DEFAULTS,
+    normalize_hybrid_muon_params,
+    normalize_schedule_free_adamw_params,
+    validate_schedule_free_optim_config,
+)
 from .qema import resolve_ema_params
 
-OptimizerName = Literal["adamw", "adam", "sgd", "rmsprop", "hybrid_muon"]
+OptimizerName = Literal["adamw", "adam", "sgd", "rmsprop", "hybrid_muon", "schedule_free_adamw"]
 
 _ADAM = {"weight_decay": 0.0, "betas": (0.9, 0.999), "eps": 1e-8, "amsgrad": False}
 _SGD = {"weight_decay": 0.0, "momentum": 0.0, "dampening": 0.0, "nesterov": False}
@@ -52,6 +59,7 @@ _DEFAULTS: dict[str, dict[str, Any]] = {
     "sgd": _SGD,
     "rmsprop": _RMSPROP,
     "hybrid_muon": dict(HYBRID_MUON_DEFAULTS),
+    "schedule_free_adamw": dict(SCHEDULE_FREE_ADAMW_DEFAULTS),
 }
 _CURVES: dict[str, set[str]] = {
     "constant": set(),
@@ -93,6 +101,7 @@ _OPTIMIZERS: dict[str, type[optim.Optimizer]] = {
     "sgd": optim.SGD,
     "rmsprop": optim.RMSprop,
     "hybrid_muon": HybridMuon,
+    "schedule_free_adamw": ScheduleFreeAdamW,
 }
 _FACTORY = object()
 
@@ -225,7 +234,7 @@ def _decay(value: Any, path: str) -> float:
 
 def _optimizer(value: Any, path: str) -> OptimizerName:
     if not isinstance(value, str) or value.lower() not in _DEFAULTS:
-        raise ValueError(f"{path} must be adamw, adam, sgd, rmsprop or hybrid_muon")
+        raise ValueError(f"{path} must be adamw, adam, sgd, rmsprop, hybrid_muon or schedule_free_adamw")
     return value.lower()  # type: ignore[return-value]
 
 
@@ -233,6 +242,8 @@ def _params(optimizer: OptimizerName, data: Mapping[str, Any], path: str) -> dic
     _keys(data, set(_DEFAULTS[optimizer]) | {"lr"}, path, exact=True)
     if optimizer == "hybrid_muon":
         return normalize_hybrid_muon_params(data, path=path, require_min_root_lr=False)
+    if optimizer == "schedule_free_adamw":
+        return normalize_schedule_free_adamw_params(data, path=path, require_min_root_lr=False)
     params: dict[str, Any] = {}
     for key, value in data.items():
         field = f"{path}.{key}"
@@ -429,6 +440,14 @@ class OptimPlan:
                     )
             _transition(previous, phase)
             previous = phase
+        if any(phase.optimizer == SCHEDULE_FREE_ADAMW_KIND for phase in self.phases):
+            if len(self.phases) != 1:
+                raise ValueError("ScheduleFreeAdamW is only supported in a single-phase constant OptimPlan")
+            only_phase = self.phases[0]
+            if only_phase.curve != "constant":
+                raise ValueError(f"ScheduleFreeAdamW requires curve='constant' in OptimPlan, got {only_phase.curve!r}")
+            if only_phase.ema_decay is not None:
+                raise ValueError("ScheduleFreeAdamW does not support EMA in OptimPlan")
 
     @property
     def budget(self) -> int:
@@ -437,6 +456,10 @@ class OptimPlan:
     @property
     def has_hybrid_muon(self) -> bool:
         return any(phase.optimizer == "hybrid_muon" for phase in self.phases)
+
+    @property
+    def has_schedule_free(self) -> bool:
+        return any(phase.optimizer == SCHEDULE_FREE_ADAMW_KIND for phase in self.phases)
 
     @property
     def plan_digest(self) -> str:
@@ -1119,6 +1142,7 @@ def _compile_optim_plan(
 ) -> _Compilation:
     """Compile any declarative config into an immutable :class:`OptimPlan`."""
     _mapping(optim_config, "optim")
+    validate_schedule_free_optim_config(optim_config)
     if steps_per_epoch is not None:
         _positive(steps_per_epoch, "steps_per_epoch")
 
@@ -1152,6 +1176,8 @@ def _compile_optim_plan(
     root = _mapping(optim_config.get("optimizer_params"), "optim.optimizer_params")
     if optimizer == "hybrid_muon":
         params = normalize_hybrid_muon_params(root, path="optim.optimizer_params", require_min_root_lr=True)
+    elif optimizer == SCHEDULE_FREE_ADAMW_KIND:
+        params = normalize_schedule_free_adamw_params(root, path="optim.optimizer_params", require_min_root_lr=True)
     else:
         params = _params(optimizer, {**_DEFAULTS[optimizer], **root}, "optim.optimizer_params")
         if optimizer == "rmsprop" and params["lr"] <= 0.0:
@@ -1160,6 +1186,8 @@ def _compile_optim_plan(
     raw_ema = ema_config if ema_config is not None else optim_config.get("ema_params")
     resolved_ema = resolve_ema_params(raw_ema)
     decay = resolved_ema.ema_decay if resolved_ema.ema else None
+    if optimizer == SCHEDULE_FREE_ADAMW_KIND and decay is not None:
+        raise ValueError("ScheduleFreeAdamW does not support EMA; set optim.ema_params.ema=false.")
 
     phases: list[OptimPhase] = []
     prev_end = 0
@@ -1372,10 +1400,20 @@ def validate_live_optimizer_state(
     optimizer: optim.Optimizer,
     *,
     fresh_expected: bool = False,
+    require_eval_mode: bool = False,
+    expected_step: int | None = None,
 ) -> None:
     """Validate lean live optimizer boundary integrity without mirroring PyTorch internals."""
     if isinstance(optimizer, HybridMuon):
         optimizer.validate_live_integrity(fresh_expected=fresh_expected)
+        return
+    if isinstance(optimizer, ScheduleFreeAdamW):
+        optimizer.validate_live_integrity(
+            fresh_expected=fresh_expected,
+            require_eval_mode=require_eval_mode,
+            expected_step=expected_step,
+            require_uniform_lr=True,
+        )
         return
     live_params = {p for group in optimizer.param_groups for p in group["params"]}
     for param, entry in optimizer.state.items():
@@ -1409,6 +1447,9 @@ def _validate_groups(
                 raise ValueError(f"{path}.use_muon mismatch")
             if group.get("decay_exempt") is not groups.hybrid.group_decay_exempt[i]:
                 raise ValueError(f"{path}.decay_exempt mismatch")
+        elif phase.optimizer == SCHEDULE_FREE_ADAMW_KIND:
+            if group.get("qqtools_kind") != SCHEDULE_FREE_ADAMW_KIND:
+                raise ValueError(f"{path}.qqtools_kind mismatch")
         elif "qqtools_kind" in group:
             raise ValueError(f"{path} unexpected qqtools_kind tag for native optimizer {phase.optimizer}")
         actual = _params(phase.optimizer, {k: group.get(k) for k in phase.optimizer_params}, path)
@@ -1417,7 +1458,10 @@ def _validate_groups(
                 expected = _weight_decay(phase, groups, i)
             if key != "lr" and actual[key] != expected:
                 raise ValueError(f"{path}.{key} mismatch")
-        if not any(math.isclose(actual["lr"], target_lr, rel_tol=1e-12, abs_tol=1e-15) for target_lr in allowed_lrs):
+        if phase.optimizer == SCHEDULE_FREE_ADAMW_KIND:
+            if not any(float(actual["lr"]) == float(target_lr) for target_lr in allowed_lrs):
+                raise ValueError(f"{path}.lr mismatch")
+        elif not any(math.isclose(actual["lr"], target_lr, rel_tol=1e-12, abs_tol=1e-15) for target_lr in allowed_lrs):
             raise ValueError(f"{path}.lr mismatch")
 
 
@@ -1435,9 +1479,9 @@ def _validate_optimizer_state(
     ids = [pid for group in payload["param_groups"] for pid in group["params"]]
     if any(type(pid) is not int or pid != i for i, pid in enumerate(ids)):
         raise ValueError("Expected sequential integer parameter IDs starting at zero")
-    if phase.optimizer == "hybrid_muon":
-        # Full HybridMuon state tensor validation runs once against the live optimizer via
-        # validate_hybrid_checkpoint_state in OptimController.__init__.
+    if phase.optimizer in ("hybrid_muon", SCHEDULE_FREE_ADAMW_KIND):
+        # Full built-in optimizer state tensor validation runs once against the live optimizer
+        # via validate_hybrid_checkpoint_state / validate_schedule_free_checkpoint_state.
         for pid in state:
             if type(pid) is not int or not 0 <= pid < len(ids):
                 raise ValueError("Unknown optimizer state parameter ID")
@@ -1492,6 +1536,17 @@ class OptimController:
                     require_uniform_lr=True,
                 )
                 self.optimizer._apply_validated_state_dict(state, validated)
+            elif isinstance(self.optimizer, ScheduleFreeAdamW):
+                validated_sf = validate_schedule_free_checkpoint_state(
+                    self.optimizer,
+                    state,
+                    require_eval_mode=True,
+                    expected_step=step,
+                    check_options_match=True,
+                    check_lr_match=True,
+                    require_uniform_lr=True,
+                )
+                self.optimizer._apply_validated_state_dict(validated_sf)
             else:
                 self.optimizer.load_state_dict(copy.deepcopy(dict(state)))
             self._apply_phase(phase, lr)
@@ -1522,16 +1577,13 @@ class OptimController:
         return cls(_FACTORY, plan=plan, groups=groups, set_ema_decay=set_ema_decay)
 
     @classmethod
-    def adopt(
+    def _validate_adoptable_optimizer(
         cls,
         plan: OptimPlan,
         groups: ParamGroupLayout,
         optimizer: optim.Optimizer,
-        *,
-        set_ema_decay: Callable[[float], None] | None = None,
-    ) -> Self:
-        """Adopt a fresh pre-built optimizer matching phase 0 into an :class:`OptimController`."""
-        cls._validate_inputs(plan, groups, set_ema_decay)
+    ) -> None:
+        """Non-mutating check that a pre-built optimizer matches phase-0 layout, recipe, and fresh state."""
         phase = plan.phases[0]
         expected_cls = _OPTIMIZERS[phase.optimizer]
         if type(optimizer) is not expected_cls:
@@ -1552,7 +1604,25 @@ class OptimController:
                     f"Cannot adopt optimizer: param_groups[{idx}] parameters do not match model layout; "
                     "use prepare_optimizer() or pass an explicit PyTorch scheduler."
                 )
-        validate_live_optimizer_state(optimizer, fresh_expected=True)
+        validate_live_optimizer_state(
+            optimizer,
+            fresh_expected=True,
+            require_eval_mode=isinstance(optimizer, ScheduleFreeAdamW),
+            expected_step=0 if isinstance(optimizer, ScheduleFreeAdamW) else None,
+        )
+
+    @classmethod
+    def adopt(
+        cls,
+        plan: OptimPlan,
+        groups: ParamGroupLayout,
+        optimizer: optim.Optimizer,
+        *,
+        set_ema_decay: Callable[[float], None] | None = None,
+    ) -> Self:
+        """Adopt a fresh pre-built optimizer matching phase 0 into an :class:`OptimController`."""
+        cls._validate_inputs(plan, groups, set_ema_decay)
+        cls._validate_adoptable_optimizer(plan, groups, optimizer)
         return cls(
             _FACTORY,
             plan=plan,
@@ -1600,6 +1670,30 @@ class OptimController:
         )
         child = plan.phases[plan.phase_index_at(global_step)]
         if allow_future_edit and global_step == 0:
+            if parent.optimizer == SCHEDULE_FREE_ADAMW_KIND or child.optimizer == SCHEDULE_FREE_ADAMW_KIND:
+                if parent.optimizer == SCHEDULE_FREE_ADAMW_KIND:
+                    temp_opt = cls(_FACTORY, plan=saved, groups=groups, step=0).optimizer
+                    assert isinstance(temp_opt, ScheduleFreeAdamW)
+                    validate_schedule_free_checkpoint_state(
+                        temp_opt,
+                        optimizer_state,
+                        require_eval_mode=True,
+                        expected_step=0,
+                        check_options_match=True,
+                        check_lr_match=True,
+                        require_uniform_lr=True,
+                    )
+                if parent.optimizer != child.optimizer or parent.optimizer_params != child.optimizer_params:
+                    if parent.optimizer == "hybrid_muon":
+                        temp_opt = cls(_FACTORY, plan=saved, groups=groups, step=0).optimizer
+                        validate_hybrid_checkpoint_state(
+                            temp_opt,
+                            optimizer_state,
+                            fresh_expected=True,
+                            check_live_roles=True,
+                            require_uniform_lr=True,
+                        )
+                    return cls.from_fresh(plan, groups, set_ema_decay=set_ema_decay)
             keys = _DEFAULTS[parent.optimizer].keys() - {"weight_decay"}
             if parent.optimizer != child.optimizer or any(
                 parent.optimizer_params[k] != child.optimizer_params[k] for k in keys
@@ -1707,6 +1801,8 @@ class OptimController:
             keys: tuple[str, ...] = ("momentum", "dampening", "nesterov")
         elif phase.optimizer == "rmsprop":
             keys = ("alpha", "eps", "momentum")
+        elif phase.optimizer == SCHEDULE_FREE_ADAMW_KIND:
+            keys = ()
         else:
             keys = ("eps",)
         options = {key: phase.optimizer_params[key] for key in keys}
@@ -1754,6 +1850,13 @@ class OptimController:
             raise RuntimeError("Optimization budget exhausted")
         self._completed_steps = completed_steps
         try:
+            if isinstance(self.optimizer, ScheduleFreeAdamW):
+                self.optimizer._require_valid()
+                if self.optimizer.step_count != completed_steps:
+                    raise RuntimeError(
+                        f"ScheduleFreeAdamW step counter k={self.optimizer.step_count} does not match "
+                        f"completed_steps={completed_steps}."
+                    )
             index = self._plan.phase_index_at(completed_steps)
             lr = self._plan._lr_at_index(index, completed_steps)
             if index == self._phase_index:
@@ -1793,7 +1896,7 @@ class OptimController:
                         f"OptimController parameter {expected_name!r} no longer matches current model parameter."
                     )
 
-    def plan_state_dict(self) -> dict[str, Any]:
+    def plan_state_dict(self, *, require_eval_mode: bool = True) -> dict[str, Any]:
         """Serialize ``optim_plan_state`` (no internal version or duplicate clock fields)."""
         phase = self._plan.phases[self._phase_index]
         if type(self.optimizer) is not _OPTIMIZERS[phase.optimizer]:
@@ -1803,7 +1906,12 @@ class OptimController:
         active = _active_param_groups(phase, self._groups)
         try:
             _validate_groups(live, self._groups, phase, self._plan.lr_at(self._completed_steps))
-            validate_live_optimizer_state(self.optimizer, fresh_expected=fresh_expected)
+            validate_live_optimizer_state(
+                self.optimizer,
+                fresh_expected=fresh_expected,
+                require_eval_mode=require_eval_mode,
+                expected_step=self._completed_steps if isinstance(self.optimizer, ScheduleFreeAdamW) else None,
+            )
         except ValueError as exc:
             raise RuntimeError(str(exc)) from exc
         for group, expected in zip(live, active, strict=True):

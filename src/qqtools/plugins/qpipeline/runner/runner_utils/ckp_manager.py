@@ -2,6 +2,7 @@ import copy
 import math
 import re
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Literal, Optional, Self
@@ -10,6 +11,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
+from qqtools.torch.optim.schedule_free_adamw import SCHEDULE_FREE_ADAMW_KIND, _any_non_finite
 from qqtools.utils.atomic_file import atomic_output_file
 from qqtools.version import __version__
 
@@ -92,6 +94,66 @@ def _extract_fork_cursor(checkpoint: Mapping[str, Any]) -> dict[str, int]:
     return cursor
 
 
+def _checkpoint_is_schedule_free(checkpoint: Mapping[str, Any]) -> bool:
+    opt_state = checkpoint.get("optimizer_state_dict")
+    if isinstance(opt_state, Mapping):
+        groups = opt_state.get("param_groups")
+        if isinstance(groups, list) and any(
+            isinstance(g, Mapping) and g.get("qqtools_kind") == SCHEDULE_FREE_ADAMW_KIND for g in groups
+        ):
+            return True
+    plan_state = checkpoint.get("optim_plan_state")
+    if isinstance(plan_state, Mapping):
+        plan = plan_state.get("plan")
+        if isinstance(plan, Mapping):
+            phases = plan.get("phases")
+            if isinstance(phases, list) and any(
+                isinstance(p, Mapping) and p.get("optimizer") == SCHEDULE_FREE_ADAMW_KIND for p in phases
+            ):
+                return True
+    return False
+
+
+def _validate_schedule_free_model_state(
+    state_dict: Mapping[str, Any],
+    *,
+    target_model: nn.Module | None = None,
+    location: str = "Checkpoint",
+) -> None:
+    """Validate finiteness and destination dtype representability of all model tensors."""
+    tensors: list[torch.Tensor] = []
+    cast_pairs: list[tuple[str, torch.Tensor, torch.Tensor]] = []
+    target_state = target_model.state_dict() if target_model is not None else None
+    for key, value in state_dict.items():
+        if not isinstance(value, torch.Tensor):
+            continue
+        if value.is_floating_point() or value.is_complex():
+            tensors.append(value.resolve_conj() if value.is_complex() else value)
+        if target_state is not None and key in target_state:
+            dst = target_state[key]
+            if (
+                isinstance(dst, torch.Tensor)
+                and (dst.is_floating_point() or dst.is_complex())
+                and dst.dtype != value.dtype
+                and value.numel() > 0
+            ):
+                cast_pairs.append((key, value, dst))
+    if tensors and _any_non_finite(tensors):
+        raise ValueError(f"{location} model_state_dict contains non-finite values for ScheduleFreeAdamW.")
+    for key, value, dst in cast_pairs:
+        dst_real_dtype = dst.real.dtype if dst.is_complex() else dst.dtype
+        if value.is_complex():
+            src_real = torch.view_as_real(value.resolve_conj())
+        elif value.is_floating_point():
+            src_real = value
+        else:
+            src_real = value.to(torch.float64)
+        if float(src_real.abs().amax().item()) > float(torch.finfo(dst_real_dtype).max):
+            raise ValueError(
+                f"{location} model_state_dict[{key!r}] overflows destination dtype {dst.dtype} for ScheduleFreeAdamW."
+            )
+
+
 def _validate_runtime_kind(checkpoint: Mapping[str, Any], *, expected_runtime_kind: str | None) -> RuntimeKind:
     if "optim_runtime_kind" not in checkpoint:
         saved_ver = checkpoint.get("qqtools_version") or "<1.6.0 (unversioned)"
@@ -118,6 +180,7 @@ def _coerce_bound_runtime(
     scheduler: Optional[Any],
     *,
     step_on: Optional[str] = None,
+    distributed: bool = False,
 ) -> Optional[BoundRuntime]:
     if optimizer is None:
         if scheduler is not None:
@@ -128,7 +191,7 @@ def _coerce_bound_runtime(
             step_on = "valid_end"
         else:
             step_on = getattr(scheduler, "step_on", None) or "optimizer_step"
-    return BoundRuntime(optimizer, scheduler, step_on=step_on)
+    return BoundRuntime(optimizer, scheduler, step_on=step_on, distributed=distributed)
 
 
 @dataclass(frozen=True)
@@ -325,6 +388,7 @@ class CheckpointManager:
             best_model_tracker=best_model_tracker,
             early_stopper=early_stopper,
             resume_mode=resume_mode,
+            require_finite_model_state=bool(runtime is not None and runtime.uses_schedule_free),
         )
         self.restore_training_state(
             checkpoint,
@@ -359,6 +423,7 @@ class CheckpointManager:
         best_model_tracker: Optional[Any] = None,
         early_stopper: Optional[Any] = None,
         resume_mode: Literal["resume", "fork"] = "resume",
+        require_finite_model_state: bool = False,
     ) -> RuntimeKind:
         _validate_resume_mode(resume_mode)
         if not isinstance(checkpoint, Mapping):
@@ -388,6 +453,17 @@ class CheckpointManager:
                 if required_key not in checkpoint:
                     raise ValueError(f"{location} is missing required key: {required_key!r}")
             _preflight_state_dict(model, checkpoint["model_state_dict"], "model_state_dict")
+
+        if _checkpoint_is_schedule_free(checkpoint):
+            if ema_model is not None:
+                raise ValueError(f"{location} uses ScheduleFreeAdamW and cannot be restored with EMA enabled.")
+            if checkpoint.get("ema_state_dict") is not None:
+                raise ValueError(f"{location} uses ScheduleFreeAdamW and must not contain 'ema_state_dict'.")
+            if checkpoint.get("scheduler_state_dict") is not None:
+                raise ValueError(f"{location} uses ScheduleFreeAdamW and requires scheduler_state_dict=None.")
+            _validate_schedule_free_model_state(checkpoint["model_state_dict"], target_model=model, location=location)
+        elif require_finite_model_state:
+            _validate_schedule_free_model_state(checkpoint["model_state_dict"], target_model=model, location=location)
 
         if ema_model is not None and checkpoint.get("ema_state_dict") is None:
             raise ValueError(
@@ -572,8 +648,16 @@ class CheckpointManager:
             "state": state.to_dict(),
         }
         if optim_runtime is not None:
+            if optim_runtime.uses_schedule_free:
+                if type(state.global_step) is not int or state.global_step < 0:
+                    raise ValueError(
+                        f"ScheduleFreeAdamW save requires non-negative int state.global_step, got {state.global_step!r}."
+                    )
+                if ema_model is not None:
+                    raise ValueError("Cannot save ScheduleFreeAdamW checkpoint with ema_model.")
+                _validate_schedule_free_model_state(checkpoint["model_state_dict"], location="Live")
             if prevalidated_optim is _UNSET:
-                prevalidated_optim = optim_runtime.validate_before_save(model)
+                prevalidated_optim = optim_runtime.validate_before_save(model, expected_step=state.global_step)
             checkpoint.update(optim_runtime.checkpoint_payload(model, prevalidated=prevalidated_optim))
         else:
             checkpoint["optim_runtime_kind"] = "bound"
@@ -629,7 +713,9 @@ class CheckpointPlugin:
         self.logger = logger
         self.event_logger = event_logger
         self._optim_runtime: Optional[OptimRuntime] = (
-            optim_runtime if optim_runtime is not None else _coerce_bound_runtime(optimizer, scheduler)
+            optim_runtime
+            if optim_runtime is not None
+            else _coerce_bound_runtime(optimizer, scheduler, distributed=checkpoint_manager.distributed)
         )
 
     @classmethod
@@ -667,7 +753,9 @@ class CheckpointPlugin:
         prevalidated = error = None
         if self._optim_runtime is not None:
             try:
-                prevalidated = self._optim_runtime.validate_before_save(self.model)
+                prevalidated = self._optim_runtime.validate_before_save(
+                    self.model, expected_step=self.state.global_step
+                )
             except Exception as exc:
                 error = (type(exc).__name__, str(exc))
         reports = _gather_reports((local_nan, error), distributed=self.checkpoint_manager.distributed)
@@ -675,24 +763,57 @@ class CheckpointPlugin:
         if source_ranks:
             raise RuntimeError(f"NaN detected before checkpoint persistence on ranks={source_ranks}.")
         label = "plan" if isinstance(self._optim_runtime, PlanRuntime) else "optimizer"
-        for rank, (_, error) in enumerate(reports):
-            if error is not None:
-                raise RuntimeError(f"Checkpoint {label} validation failed on rank {rank}: {error[0]}: {error[1]}")
+        for rank, (_, err) in enumerate(reports):
+            if err is not None:
+                raise RuntimeError(f"Checkpoint {label} validation failed on rank {rank}: {err[0]}: {err[1]}")
+        return prevalidated
+
+    def _guard_save_nan_loss(self, latest_train_loss: Optional[float]) -> None:
+        local_nan = latest_train_loss is not None and math.isnan(latest_train_loss)
+        reports = _gather_reports(local_nan, distributed=self.checkpoint_manager.distributed)
+        source_ranks = [rank for rank, nan in enumerate(reports) if nan]
+        if source_ranks:
+            raise RuntimeError(f"NaN detected before checkpoint persistence on ranks={source_ranks}.")
+
+    def _guard_save_optim(self):
+        prevalidated = error = None
+        if self._optim_runtime is not None:
+            try:
+                prevalidated = self._optim_runtime.validate_before_save(
+                    self.model, expected_step=self.state.global_step
+                )
+            except Exception as exc:
+                error = (type(exc).__name__, str(exc))
+        reports = _gather_reports(error, distributed=self.checkpoint_manager.distributed)
+        label = "plan" if isinstance(self._optim_runtime, PlanRuntime) else "optimizer"
+        for rank, err in enumerate(reports):
+            if err is not None:
+                raise RuntimeError(f"Checkpoint {label} validation failed on rank {rank}: {err[0]}: {err[1]}")
         return prevalidated
 
     def _save(self, checkpoint_type: str, latest_train_loss: Optional[float]) -> None:
-        prevalidated = self._guard_save_nan(latest_train_loss)
-        checkpoint_path = self.checkpoint_manager.save(
-            self.state,
-            self.model,
-            self.task,
-            ema_model=self.ema_model,
-            early_stopper=self.early_stopper,
-            best_model_tracker=self.best_model_tracker,
-            is_best=(checkpoint_type == "best"),
-            optim_runtime=self._optim_runtime,
-            _prevalidated_optim=prevalidated,
-        )
+        uses_sf = bool(self._optim_runtime is not None and self._optim_runtime.uses_schedule_free)
+        if not uses_sf:
+            prevalidated = self._guard_save_nan(latest_train_loss)
+            save_ctx = nullcontext()
+        else:
+            assert self._optim_runtime is not None
+            self._guard_save_nan_loss(latest_train_loss)
+            save_ctx = self._optim_runtime.eval_mode()
+        with save_ctx:
+            if uses_sf:
+                prevalidated = self._guard_save_optim()
+            checkpoint_path = self.checkpoint_manager.save(
+                self.state,
+                self.model,
+                self.task,
+                ema_model=self.ema_model,
+                early_stopper=self.early_stopper,
+                best_model_tracker=self.best_model_tracker,
+                is_best=(checkpoint_type == "best"),
+                optim_runtime=self._optim_runtime,
+                _prevalidated_optim=prevalidated,
+            )
         if checkpoint_type == "best":
             self.state.best_ckp_file = Path(checkpoint_path).name
         self._write_checkpoint_record(checkpoint_type, checkpoint_path)

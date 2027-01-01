@@ -11,7 +11,7 @@ import itertools
 import math
 import time
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from typing import Any, Callable, Dict, Literal, Mapping, Optional, Tuple
 
 import torch
@@ -23,6 +23,7 @@ from torch.utils.data import DataLoader, IterableDataset, Sampler
 import qqtools as qt
 
 from ..entry_utils.loss import bind_training_loss
+from ..entry_utils.no_decay import unwrap_logical_model
 from ..entry_utils.qema import qEMA
 from ..entry_utils.scheduler import SCHEDULER_STEP_ON_OPTIMIZER_STEP, SCHEDULER_STEP_ON_VALID_END
 from ..qlogger import ConsoleLogger, qLogger
@@ -225,11 +226,13 @@ class RunningAgent:
 
         self.device = device or self.config.device
         self.ema_model = ema_model
+        if self._optim_runtime is not None and self._optim_runtime.uses_schedule_free and self.ema_model is not None:
+            raise ValueError("ScheduleFreeAdamW does not support EMA; pass ema_model=None.")
         self.logger = logger or ConsoleLogger()
 
         self.state = state or RunningState()
         if self._optim_runtime is not None:
-            self._optim_runtime.validate_initial_step(self.state)
+            self._optim_runtime.validate_initial_step(self.state, model=self.model)
         self.best_model_tracker = best_model_tracker or BestModelTracker()
         self.hooks = hooks or RunnerHooks()
         if hooks is None:
@@ -495,33 +498,56 @@ class RunningAgent:
 
     @contextmanager
     def _evaluation_model(self, model: nn.Module, use_ema: bool) -> Iterator[nn.Module]:
-        ctx = self._ema_offload_ctx
-        if not self.config.distributed or not ctx.uses_swap(model, use_ema):
-            with ctx(model, use_ema) as active:
-                yield active
-            return
+        uses_sf = bool(self._optim_runtime is not None and self._optim_runtime.uses_schedule_free)
+        is_logical_model = unwrap_logical_model(model) is unwrap_logical_model(self.model) if uses_sf else False
+        if uses_sf:
 
-        # Keep the model local. Only report success or failure to the other ranks.
-        with ExitStack() as stack:
-            active = model
+            def _validate_sf_eval() -> tuple[str, bool]:
+                if use_ema:
+                    raise ValueError("EMA evaluation (use_ema=True) is unsupported for ScheduleFreeAdamW.")
+                return ("schedule_free_adamw", is_logical_model)
 
-            def install() -> None:
-                nonlocal active
-                active = stack.enter_context(ctx(model, use_ema))
-
+            active_dist = self.config.distributed and dist.is_available() and dist.is_initialized()
             dispatch_protected_boundary(
-                install, distributed=True, requires_settlement=True, boundary_name="EMA installation"
+                _validate_sf_eval,
+                distributed=active_dist,
+                requires_settlement=active_dist,
+                boundary_name="evaluation model selection",
             )
-            yield active
-            # On entry or loader failure the stack unwinds locally. Only a normal
-            # return can safely coordinate restoration with the other ranks.
-            try:
+
+        sf_cm = (
+            self._optim_runtime.eval_mode()
+            if (uses_sf and is_logical_model and self._optim_runtime is not None)
+            else nullcontext()
+        )
+        ctx = self._ema_offload_ctx
+        with sf_cm:
+            if not self.config.distributed or not ctx.uses_swap(model, use_ema):
+                with ctx(model, use_ema) as active:
+                    yield active
+                return
+
+            # Keep the model local. Only report success or failure to the other ranks.
+            with ExitStack() as stack:
+                active = model
+
+                def install() -> None:
+                    nonlocal active
+                    active = stack.enter_context(ctx(model, use_ema))
+
                 dispatch_protected_boundary(
-                    stack.close, distributed=True, requires_settlement=True, boundary_name="EMA restoration"
+                    install, distributed=True, requires_settlement=True, boundary_name="EMA installation"
                 )
-            except BaseException:
-                ctx.invalidate()
-                raise
+                yield active
+                # On entry or loader failure the stack unwinds locally. Only a normal
+                # return can safely coordinate restoration with the other ranks.
+                try:
+                    dispatch_protected_boundary(
+                        stack.close, distributed=True, requires_settlement=True, boundary_name="EMA restoration"
+                    )
+                except BaseException:
+                    ctx.invalidate()
+                    raise
 
     def evaluate(self, model: nn.Module = None, use_ema: bool = False) -> EvaluationResult:
         self._ema_offload_ctx.check_ready()
@@ -851,44 +877,58 @@ class RunningAgent:
         if is_epoch_end:
             self.state.mark_epoch_end_eval_trigger(eval_triggered=should_eval)
 
-        if should_eval:
-            if periodic_eval:
-                self.logger.debug(
-                    f"eval trigger: run_mode={self.config.run_mode}, global_step={self.state.global_step}, epoch={self.state.epoch}, is_epoch_end={is_epoch_end}"
-                    f"\n eval_interval={self.config.eval_interval}"
-                )
-            eval_decision = self._run_evaluation_and_update()
-        else:
-            eval_decision = EarlyStopDecision()
-
-        periodic_early_stop = eval_decision.should_stop
-        terminal_candidate = hard_limit_reached or periodic_early_stop
-
-        boundary_context = RunnerBoundaryContext(
-            epoch=self.state.epoch,
-            global_step=self.state.global_step,
-            run_mode=self.config.run_mode,
-            did_optimizer_step=did_optimizer_step,
-            is_epoch_end=is_epoch_end,
-            terminal_candidate=terminal_candidate,
-            latest_train_loss=self.state.current_train_loss,
+        keep_eval = False
+        use_boundary_eval = bool(
+            (should_eval or hard_limit_reached)
+            and self._optim_runtime is not None
+            and self._optim_runtime.uses_schedule_free
         )
-        epoch_metrics = None
-        if is_epoch_end:
+        boundary_eval_cm = (
+            self._optim_runtime.eval_mode(restore_predicate=lambda: not keep_eval)
+            if use_boundary_eval and self._optim_runtime is not None
+            else nullcontext()
+        )
 
-            def finalize_epoch() -> None:
-                nonlocal epoch_metrics
-                epoch_metrics = self._finalize_epoch()
+        with boundary_eval_cm:
+            if should_eval:
+                if periodic_eval:
+                    self.logger.debug(
+                        f"eval trigger: run_mode={self.config.run_mode}, global_step={self.state.global_step}, epoch={self.state.epoch}, is_epoch_end={is_epoch_end}"
+                        f"\n eval_interval={self.config.eval_interval}"
+                    )
+                eval_decision = self._run_evaluation_and_update()
+            else:
+                eval_decision = EarlyStopDecision()
 
-            # Settle rank-local task failures before checkpoint collectives.
-            dispatch_protected_boundary(
-                finalize_epoch,
-                distributed=self.config.distributed,
-                requires_settlement=self.config.distributed,
-                boundary_name="epoch finalization",
+            periodic_early_stop = eval_decision.should_stop
+            terminal_candidate = hard_limit_reached or periodic_early_stop
+            keep_eval = terminal_candidate
+
+            boundary_context = RunnerBoundaryContext(
+                epoch=self.state.epoch,
+                global_step=self.state.global_step,
+                run_mode=self.config.run_mode,
+                did_optimizer_step=did_optimizer_step,
+                is_epoch_end=is_epoch_end,
+                terminal_candidate=terminal_candidate,
+                latest_train_loss=self.state.current_train_loss,
             )
+            epoch_metrics = None
+            if is_epoch_end:
 
-        self.hooks.dispatch_at_boundary_cursor(boundary_context)
+                def finalize_epoch() -> None:
+                    nonlocal epoch_metrics
+                    epoch_metrics = self._finalize_epoch()
+
+                # Settle rank-local task failures before checkpoint collectives.
+                dispatch_protected_boundary(
+                    finalize_epoch,
+                    distributed=self.config.distributed,
+                    requires_settlement=self.config.distributed,
+                    boundary_name="epoch finalization",
+                )
+
+            self.hooks.dispatch_at_boundary_cursor(boundary_context)
 
         if is_epoch_end:
             self.state.epoch += 1
@@ -1162,6 +1202,10 @@ class RunningAgent:
 
     def _training_loop(self) -> Optional[BoundaryStop]:
         _validate_training_cursor(self.state.batch_idx_in_epoch, len(self.train_loader))
+        if self._reached_run_limits():
+            return None
+        if self._optim_runtime is not None:
+            self._optim_runtime.enter_train_mode(self.model)
         while True:
             if self._reached_run_limits():
                 return None
@@ -1225,6 +1269,7 @@ class RunningAgent:
         )
 
         boundary_stop = self._training_loop()
+        self._optim_runtime.enter_eval_mode()
 
         if boundary_stop != "early_stop":
             if self.state.global_step >= max_steps_limit:

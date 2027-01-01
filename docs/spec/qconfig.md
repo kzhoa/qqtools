@@ -219,6 +219,7 @@ optim:
 - **Supported Optimizers**:
   - `adamw`: AdamW (Recommended general default)
   - `hybrid_muon`: Built-in HybridMuon (Muon + AdamW automatic routing wrapper for 2D matrix-dominated networks)
+  - `schedule_free_adamw`: Built-in Schedule-Free AdamW (schedule-free averaging without an external LR schedule, phases, or EMA)
   - `adam`: Adam
   - `sgd`: Stochastic Gradient Descent
   - `rmsprop`: RMSprop
@@ -226,6 +227,7 @@ optim:
 - **Recommendation**:
   - Most scenarios: `adamw`
   - Dense 2D-matrix-dominated models: `hybrid_muon`
+  - Horizon-agnostic runs without WSD cooldown selection: `schedule_free_adamw`
   - Computation constrained: `sgd`
   - Sparse gradients: `adam`
 
@@ -314,6 +316,40 @@ optim:
 - **Newton–Schulz precision (`ns_dtype`)**: `auto` is non-narrowing for FP64 (FP64) and FP32 (**FP32 on every device**, protecting precision-sensitive regression); BF16/FP16 parameters use BF16 scratch on native-BF16 CUDA devices and FP32 otherwise. Explicit `ns_dtype: bfloat16` opts into BF16 polynomial scratch on FP32 weights and fails fast on CPU or CUDA devices lacking native BF16 support (`torch.cuda.is_bf16_supported(including_emulation=False)`).
 - **Pipeline routing and decay**: After `unwrap_logical_model`, a trainable parameter enters Muon iff `p.ndim == 2 and min(p.shape) >= 8`, its identity is not owned directly by `nn.Embedding`, `nn.EmbeddingBag`, `nn.LayerNorm`, or `nn.RMSNorm` (preserving weight-tied embeddings), and it is not excluded by `no_muon() -> Iterable[str]` / `no_muon_deep() -> Iterable[str]` hooks (resolved via `named_parameters(remove_duplicate=False)`; bare `str`/`bytes`/mappings are rejected). `no_decay()` / `no_decay_deep()` remain strictly orthogonal (decay is never inferred from dimensionality or Muon eligibility). Non-empty canonical slots `(use_muon, decay_exempt)` are emitted in slot order `[(True, False), (True, True), (False, False), (False, True)]` even at zero `weight_decay`.
 - **Standard checkpoint safety**: Standard checkpoints record `qqtools_kind="hybrid_muon"` in every `param_groups` entry and require `optimizer_param_group_names_hash`, matching roles, options, promoted working-precision state integrity, and bidirectional `qqtools_kind` agreement (rejecting untagged native checkpoints into `HybridMuon` and `HybridMuon` checkpoints into native optimizers).
+
+#### ScheduleFreeAdamW-Specific Parameters
+
+`schedule_free_adamw` implements Defazio et al. (2024) Schedule-Free AdamW (`qqtools.torch.optim.ScheduleFreeAdamW`): training updates run at live weights $y_t = \beta_1 x_t + (1 - \beta_1) z_t$, while evaluation and checkpointing automatically project live weights in place to the averaged iterate $x_t$ across all ranks.
+
+```yaml
+optim:
+  loss: mse
+  optimizer: schedule_free_adamw
+  optimizer_params:
+    lr: 0.0025
+    weight_decay: 0.0
+    betas: [0.9, 0.999]
+    eps: 1.0e-8
+    warmup_steps: 1000
+    r: 0.0
+    weight_lr_power: 2.0
+  scheduler: null
+  ema_params:
+    ema: false
+```
+
+| Parameter         | Type    | Range                                           | Default        | Description                                                                                          |
+| ----------------- | ------- | ----------------------------------------------- | -------------- | ---------------------------------------------------------------------------------------------------- |
+| `lr`              | Float   | ≥ 1e-8 (qConfig); > 0 (Python API)              | Required       | Base learning rate                                                                                   |
+| `weight_decay`    | Float   | ≥ 0                                             | `0.0`          | Decoupled weight decay per [ADR-QPIPELINE-0008](../adr/qpipeline/0008-zero-default-weight-decay-semantics.md) |
+| `betas`           | Array   | `(0, 1)` (finite reciprocal) × `[0, 1)`         | `[0.9, 0.999]` | Interpolation factor `beta1` and second-moment decay `beta2`                                         |
+| `eps`             | Float   | ≥ 1e-10                                         | `1e-8`         | Numerical stability floor                                                                            |
+| `warmup_steps`    | Integer | ≥ 0                                             | `0`            | Internal linear warmup updates counted on the optimizer's own step counter `k`                       |
+| `r`               | Float   | ≥ 0                                             | `0.0`          | Polynomial weighting exponent                                                                        |
+| `weight_lr_power` | Float   | ≥ 0                                             | `2.0`          | Learning-rate weighting exponent                                                                     |
+
+- **Root-only, no external schedule, no EMA**: `schedule_free_adamw` lowers into a single-constant-leaf `OptimPlan` (`PlanRuntime`) for YAML and 3-line (`prepare_optimizer` + `prepare_scheduler` + `train_runner`) entrypoints, and uses `BoundRuntime` (`scheduler=None`) for direct optimizer injection. It rejects `optim.phases`, arrow DSL, active or explicit `"constant"` external `scheduler` (only `null` or `""` are allowed), non-empty `scheduler_params`, active/epoch-suffixed `warmup_params`, any injected scheduler, `ema_params.ema: true`, injected `ema_model`, and `evaluate(use_ema=True)`. Live parameters must be dense `float32` or `float64` on CPU or CUDA.
+- **Checkpointing and horizon-extension forks**: Checkpoints are always serialized at evaluation weights $x_t$ with `train_mode=False`, uniform `k == state.global_step`, `qqtools_kind="schedule_free_adamw"`, paired finite `z`/`exp_avg_sq` tensors, and no `ema_state_dict` or `scheduler_state_dict`. Forking a completed or mid-run checkpoint into a longer budget (`runner.resume_mode: fork`, e.g., `60k -> 120k`) keeps averaging history (`k`, `weight_sum`, `lr_max`, `z`, `exp_avg_sq`) while resetting tracker and rotation state; modifying `lr`, `weight_decay`, or averaging options on a positive-step fork is rejected. Successful terminal runs (`status == "finished"`) exit with live evaluation weights $x_t$; failed or interrupted runs (`nan_detected`, `exception`, `user_interrupt`) require recovery from a valid checkpoint.
 
 ### Phased optimization
 

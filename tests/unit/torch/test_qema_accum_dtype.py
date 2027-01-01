@@ -12,7 +12,7 @@ from qqtools.plugins.qpipeline.entry_utils.qema import (
     resolve_ema_params,
     validate_ema_state_dict,
 )
-from qqtools.plugins.qpipeline.entry_utils.type_qconfig import EmaParamsConfig
+from qqtools.plugins.qpipeline.qconfig import EmaParamsConfig
 from qqtools.qdict import qDict
 
 

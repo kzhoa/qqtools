@@ -9,9 +9,10 @@ from typing import Any
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "HybridMuon": (".hybrid_muon", "HybridMuon"),
     "NonFiniteGradientError": ("._exceptions", "NonFiniteGradientError"),
+    "ScheduleFreeAdamW": (".schedule_free_adamw", "ScheduleFreeAdamW"),
 }
 
-__all__ = ["HybridMuon", "NonFiniteGradientError"]
+__all__ = ["HybridMuon", "NonFiniteGradientError", "ScheduleFreeAdamW"]
 
 
 def __getattr__(name: str) -> Any:

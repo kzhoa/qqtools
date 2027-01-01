@@ -8,7 +8,7 @@ from torch.utils.data import DataLoader
 
 import qqtools as qt
 
-from ..entry_utils.type_qconfig import qConfig
+from ..qconfig import qConfig
 from ..qlogger import ConsoleLogger
 from ..task.qtask import qTaskBase
 from ..types import BatchContext, Stage

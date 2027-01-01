@@ -203,6 +203,27 @@ optimizer = HybridMuon(
 
 `hybrid_muon` and `rmsprop` are also supported in `optim.phases` and arrow-DSL schedules, including in-place `hybrid_muon` `ns_dtype` / `adamw_lr_scale` changes and clean switches to or from `adamw`, `adam`, `sgd`, or `rmsprop` (for `rmsprop`, toggling `momentum` between `0` and `> 0` or toggling `centered` requires `reset_optimizer: true`).
 
+## Schedule-Free AdamW (Built-in `ScheduleFreeAdamW`)
+
+For horizon-agnostic runs where you want to evaluate or fork into a longer budget (e.g., 60K → 120K steps) without choosing a WSD cooldown schedule up front, set `optim.optimizer: schedule_free_adamw` with `scheduler: null` and `ema_params: {ema: false}`:
+
+```yaml
+optim:
+  loss: mse
+  optimizer: schedule_free_adamw
+  optimizer_params:
+    lr: 0.0025
+    warmup_steps: 1000
+    weight_decay: 0.0
+  scheduler: null
+  ema_params:
+    ema: false
+```
+
+- **Automatic train/eval/checkpoint projection**: `qpipeline` enters training weights $y_t$ once at loop start, projects symmetrically across all DDP ranks to evaluation weights $x_t$ for validation, best/regular/completion saves (holding one shared projection across coincident best and regular saves), and exits normal successful runs (`max_steps`, `max_epochs`, or `early_stop`) at $x_t$ for direct post-fit evaluation or inference.
+- **Standalone Python API**: `from qqtools.torch.optim import ScheduleFreeAdamW` exposes explicit `.train()` and `.eval()` mode transitions (starting in eval mode; `step()` requires `.train()` and grants the same pre-write zero-mutation `NonFiniteGradientError` guarantee). Live weights must be dense FP32/FP64 on CPU or CUDA.
+- **Restrictions**: `schedule_free_adamw` is root-only (no `optim.phases`, no arrow DSL, no external scheduler/warmup, no qEMA). On failed or interrupted runs (`NaNDetectedError`, `KeyboardInterrupt`), recover from a saved checkpoint rather than assuming live weights are at $x_t$.
+
 ## Phased Optimization & Checkpoint Forking
 
 For a 10,000-update run, warm up for 1,000 updates, hold the learning rate for 7,000, then decay to zero over 2,000. Add these settings to your training config.

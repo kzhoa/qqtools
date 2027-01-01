@@ -16,7 +16,7 @@ from qqtools.plugins.qpipeline.entry_utils.loss import (
     parse_loss_name,
     prepare_loss,
 )
-from qqtools.plugins.qpipeline.entry_utils.type_qconfig import (
+from qqtools.plugins.qpipeline.qconfig import (
     DataLoaderConfig,
     EarlyStopConfig,
     OptimConfig,

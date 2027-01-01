@@ -18,7 +18,8 @@ qcgen -o ./configs/train.yaml
 
 - **Torch-free**: Importing and running `qcgen` does not import `torch`.
 - **Interactive presets vs. omitted runtime defaults**:
-  - `optim.optimizer_params.weight_decay` uses `1.0e-4` as an interactive preset for native optimizers and `0.0` for `hybrid_muon` (omitting `weight_decay` at runtime always resolves to `0.0` per ADR-QPIPELINE-0008).
+  - `optim.optimizer_params.weight_decay` uses `1.0e-4` as an interactive preset for native optimizers and `0.0` for `hybrid_muon` and `schedule_free_adamw` (omitting `weight_decay` at runtime always resolves to `0.0` per ADR-QPIPELINE-0008).
+  - Selecting `schedule_free_adamw` automatically skips external scheduler, warmup, and EMA prompts and emits `scheduler: null` and `ema_params: {ema: false}`.
   - `optim.scheduler_params.min_lr` for `plateau` uses `1.0e-6` as an interactive preset (omitting `min_lr` at runtime resolves to `0`).
 - **Standardized guidance templates**:
   - **Phased optimization (`phased` schedule mode)**: Emits commented standard examples for the compact top-level WSD arrow DSL, a multi-stage `optim.phases` mapping with stage-local arrow DSL (including optimizer switching), and a flat WSD `optim.phases` mapping under `optim:` (with no conflicting root scheduler/warmup keys). Declarative `OptimPlan` schedules support `adamw`, `adam`, `sgd`, `rmsprop`, and `hybrid_muon` and step strictly on `optimizer_step`.

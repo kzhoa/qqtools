@@ -9,7 +9,7 @@ import qqtools as qt
 from qqtools.plugins.qpipeline._loss_catalog import LEAF_LOSS_NAMES, get_loss_param_specs, validate_loss_param_value
 
 from ..templates import TEMPLATE_OPTIM_MULTI_HEAD_LOSS
-from ._validators import parse_betas, parse_bool, parse_enum, parse_finite_float, parse_int
+from ._validators import parse_betas, parse_bool, parse_enum, parse_finite_float, parse_int, parse_schedule_free_betas
 
 # Supported built-in leaf losses (derived from shared torch-free catalog)
 LOSS_FUNCTIONS = list(LEAF_LOSS_NAMES)
@@ -32,6 +32,15 @@ OPTIMIZER_PARAMS = {
         "eps",
         "amsgrad",
         "adamw_lr_scale",
+    ],
+    "schedule_free_adamw": [
+        "lr",
+        "weight_decay",
+        "betas",
+        "eps",
+        "warmup_steps",
+        "r",
+        "weight_lr_power",
     ],
 }
 
@@ -73,6 +82,15 @@ OPTIMIZER_DEFAULTS = {
         "amsgrad": False,
         "adamw_lr_scale": 1.0,
     },
+    "schedule_free_adamw": {
+        "lr": 0.0025,
+        "weight_decay": 0.0,
+        "betas": [0.9, 0.999],
+        "eps": 1.0e-8,
+        "warmup_steps": 0,
+        "r": 0.0,
+        "weight_lr_power": 2.0,
+    },
 }
 
 EMA_DEFAULTS = {
@@ -109,7 +127,13 @@ def parse_optimizer_input(
         return parse_enum(value, HYBRID_MUON_NS_DTYPE_CHOICES)
     if param_name == "adamw_lr_scale":
         return parse_finite_float(value, exclusive_min=0.0)
+    if param_name == "warmup_steps":
+        return parse_int(value, min_value=0)
+    if param_name in ("r", "weight_lr_power"):
+        return parse_finite_float(value, min_value=0.0)
     if param_name == "betas":
+        if optimizer_name == "schedule_free_adamw":
+            return parse_schedule_free_betas(value)
         return parse_betas(value)
     if param_name in ("amsgrad", "nesterov", "centered"):
         return parse_bool(value)
@@ -224,6 +248,11 @@ def prompt_optimizer_params() -> dict:
         print_formatted_text(
             "  📖 adamw_lr_scale = desired_aux_lr / master_lr (e.g., master lr 0.001 -> 0.005 with "
             "adamw_lr_scale=0.2 keeps auxiliary AdamW LR at 0.001; note this also scales auxiliary weight decay)."
+        )
+    elif optimizer == "schedule_free_adamw":
+        print_formatted_text(
+            "  📖 ScheduleFreeAdamW trains at y_t and evaluates/checkpoints at averaged weights x_t without an "
+            "external LR scheduler, phases, or EMA; configure internal warmup via warmup_steps."
         )
 
     params: dict = {}

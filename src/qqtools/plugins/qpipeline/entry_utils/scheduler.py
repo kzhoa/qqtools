@@ -10,6 +10,8 @@ from typing import Any, Literal, Optional, Self
 from torch import nn
 from torch.optim import Optimizer
 
+from qqtools.torch.optim import ScheduleFreeAdamW
+
 from .no_decay import unwrap_logical_model
 from .optim_plan import (
     _DEFAULTS,
@@ -21,7 +23,9 @@ from .optim_plan import (
     _resolve_warmup_params,
     is_declarative_scheduler_config,
     resolve_effective_budget,
+    resolve_initial_optimizer_spec,
 )
+from .optimizer import _to_plain_mapping, validate_schedule_free_optim_config
 
 SCHEDULER_STEP_ON_OPTIMIZER_STEP = "optimizer_step"
 SCHEDULER_STEP_ON_VALID_END = "valid_end"
@@ -55,12 +59,9 @@ def _get_field(obj: Any, key: str, default: Any = None) -> Any:
 def _to_mapping(value: Any, path: str) -> dict[str, Any]:
     if value is None:
         return {}
-    if callable(getattr(value, "to_dict", None)):
-        value = value.to_dict()
-    if isinstance(value, Mapping):
-        return dict(value)
-    if hasattr(value, "__dict__"):
-        return {k: v for k, v in vars(value).items() if not k.startswith("_")}
+    normalized = _to_plain_mapping(value)
+    if normalized is not None:
+        return normalized
     raise ValueError(f"{path} must be a mapping, got {type(value).__name__}.")
 
 
@@ -253,6 +254,8 @@ class PlateauPolicy:
         _explicit_total_steps: int | None = None,
         _used_epoch_warmup: bool = False,
     ) -> None:
+        if isinstance(optimizer, ScheduleFreeAdamW):
+            raise ValueError("ScheduleFreeAdamW does not support PlateauPolicy.")
         if not optimizer.param_groups:
             raise ValueError("PlateauPolicy requires an optimizer with at least one param_group.")
         initial_lrs = [
@@ -507,7 +510,20 @@ class PlanScheduler:
     ) -> None:
         if not optimizer.param_groups:
             raise ValueError("PlanScheduler requires an optimizer with at least one param_group.")
-        self.optim_config: dict[str, Any] = dict(optim_config)
+        self.optim_config: dict[str, Any] = _to_mapping(optim_config, "optim")
+        validate_schedule_free_optim_config(self.optim_config, optimizer=optimizer)
+        declared_opt, _ = resolve_initial_optimizer_spec(self.optim_config)
+        actual_opt = _OPTIMIZER_CLASS_NAMES.get(type(optimizer))
+        if (
+            isinstance(declared_opt, str)
+            and declared_opt.lower() in _OPTIMIZERS
+            and (isinstance(optimizer, ScheduleFreeAdamW) or declared_opt.lower() == "schedule_free_adamw")
+            and declared_opt.lower() != actual_opt
+        ):
+            raise ValueError(
+                f"Cannot adopt {type(optimizer).__name__} into PlanScheduler: config declares "
+                f"{declared_opt.lower()!r}, which is incompatible with {type(optimizer).__name__}."
+            )
         raw_sched = self.optim_config.get("scheduler")
         if self.optim_config.get("phases") is not None and isinstance(raw_sched, str) and "->" in raw_sched:
             raise ValueError("Combining optim.scheduler with -> and optim.phases is unsupported")
@@ -575,19 +591,17 @@ class PlanScheduler:
         for group in self.optimizer.param_groups:
             group["lr"] = lr
 
-    def bind(
+    def validate_runner_binding(
         self,
         *,
-        model: nn.Module,
         total_steps: int,
         steps_per_epoch: int | None,
-        ema_config: Mapping[str, Any] | None = None,
-        set_ema_decay: Callable[[float], None] | None = None,
-        groups: ParamGroupLayout | None = None,
         plan: OptimPlan | None = None,
-    ) -> OptimController:
-        """Bind this scheduler to concrete runner budget and adopt its optimizer into an ``OptimController``."""
-        if self._completed_steps > 0:
+        model: nn.Module | None = None,
+        groups: ParamGroupLayout | None = None,
+    ) -> None:
+        """Validate runner binding constraints on both fresh adoption and checkpoint recovery."""
+        if self.completed_steps > 0:
             raise ValueError("Cannot pass an already-stepped PlanScheduler into train_runner().")
         if self._explicit_total_steps is not None and self._explicit_total_steps != total_steps:
             raise ValueError(
@@ -603,8 +617,6 @@ class PlanScheduler:
                 f"PlanScheduler explicit batches_per_epoch ({self._explicit_steps_per_epoch}) does not match "
                 f"runner steps_per_epoch ({steps_per_epoch})."
             )
-        if plan is not None and plan.budget != total_steps:
-            raise ValueError(f"Supplied OptimPlan budget ({plan.budget}) does not match runner budget ({total_steps}).")
         if self._bound_controller is not None:
             if self._bound_controller._plan.budget != total_steps:
                 raise ValueError(
@@ -612,6 +624,50 @@ class PlanScheduler:
                 )
             if plan is not None and self._bound_controller._plan.plan_digest != plan.plan_digest:
                 raise ValueError("PlanScheduler is already bound to a different OptimPlan.")
+            if model is not None:
+                try:
+                    self._bound_controller.validate_model_binding(model)
+                except RuntimeError as exc:
+                    raise ValueError(f"PlanScheduler is already bound to a different model: {exc}") from exc
+        target_plan = plan if plan is not None else (self._bound_controller._plan if self._bound_controller else None)
+        target_groups = (
+            groups if groups is not None else (self._bound_controller._groups if self._bound_controller else None)
+        )
+        if target_plan is not None:
+            if target_plan.budget != total_steps:
+                raise ValueError(
+                    f"Supplied OptimPlan budget ({target_plan.budget}) does not match runner budget ({total_steps})."
+                )
+            if target_groups is not None:
+                OptimController._validate_adoptable_optimizer(target_plan, target_groups, self.optimizer)
+            else:
+                expected_cls = _OPTIMIZERS[target_plan.phases[0].optimizer]
+                if type(self.optimizer) is not expected_cls:
+                    raise ValueError(
+                        f"Cannot adopt {type(self.optimizer).__name__} into declarative OptimPlan expecting "
+                        f"{expected_cls.__name__}; use prepare_optimizer() or pass an explicit PyTorch scheduler."
+                    )
+
+    def bind(
+        self,
+        *,
+        model: nn.Module,
+        total_steps: int,
+        steps_per_epoch: int | None,
+        ema_config: Mapping[str, Any] | None = None,
+        set_ema_decay: Callable[[float], None] | None = None,
+        groups: ParamGroupLayout | None = None,
+        plan: OptimPlan | None = None,
+    ) -> OptimController:
+        """Bind this scheduler to concrete runner budget and adopt its optimizer into an ``OptimController``."""
+        self.validate_runner_binding(
+            total_steps=total_steps,
+            steps_per_epoch=steps_per_epoch,
+            plan=plan,
+            model=model,
+            groups=groups,
+        )
+        if self._bound_controller is not None:
             return self._bound_controller
         resolved_plan = (
             plan
@@ -704,6 +760,7 @@ def prepare_scheduler(
 ) -> PlateauPolicy | PlanScheduler:
     """Build a first-party scheduler (``PlateauPolicy`` or ``PlanScheduler``) from ``args.optim`` and ``optimizer``."""
     optim_cfg = _to_mapping(_get_field(args, "optim"), "optim")
+    validate_schedule_free_optim_config(optim_cfg, optimizer=optimizer)
     steps_per_epoch = batches_per_epoch if batches_per_epoch and batches_per_epoch > 0 else None
     fallback_lr = (
         next(

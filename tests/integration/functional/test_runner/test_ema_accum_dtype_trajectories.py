@@ -878,7 +878,7 @@ def test_direct_runner_rejects_model_device_with_effective_auto_offload_on_cpu(t
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_direct_runner_cuda_ema_placement_guards(tmp_path):
-    from qqtools.plugins.qpipeline.entry_utils.type_qconfig import EmaParamsConfig
+    from qqtools.plugins.qpipeline.qconfig import EmaParamsConfig
 
     cuda_model = _make_model().cuda()
     cuda_ema = qEMA(cuda_model, decay=0.99, device=None)

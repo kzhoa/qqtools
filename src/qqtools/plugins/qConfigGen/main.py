@@ -187,11 +187,18 @@ def _run_interactive(*, output_path: str | None = None) -> int:
 
     loss_config = prompt_loss_params(templates_out=requested_templates)
     optim_config = prompt_optimizer_params()
+    selected_optimizer = optim_config.get("optimizer")
     scheduler_config = prompt_lr_scheduler_params(
-        optimizer=optim_config.get("optimizer"),
+        optimizer=selected_optimizer,
         templates_out=requested_templates,
     )
-    ema_config = prompt_ema_params()
+    if isinstance(selected_optimizer, str) and selected_optimizer.lower() == "schedule_free_adamw":
+        print_formatted_text(
+            "\n⏭️  Skipping EMA configuration for schedule_free_adamw (emitting ema_params: {ema: false})."
+        )
+        ema_config = {"ema": False}
+    else:
+        ema_config = prompt_ema_params()
 
     optim_dict = qt.qDict(loss_config).recursive_update(optim_config).recursive_update(scheduler_config)
     if ema_config:

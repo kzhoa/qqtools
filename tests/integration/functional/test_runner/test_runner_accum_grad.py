@@ -7,7 +7,7 @@ import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader, TensorDataset
 
-from qqtools.plugins.qpipeline.entry_utils.type_qconfig import EarlyStopConfig, RunnerConfig
+from qqtools.plugins.qpipeline.qconfig import EarlyStopConfig, RunnerConfig
 from qqtools.plugins.qpipeline.runner.agent import RunningAgent
 from qqtools.plugins.qpipeline.runner.contracts import EarlyStopDecision, EventListenerBindings, ObserverBindings
 from qqtools.plugins.qpipeline.runner.hooks import RunnerHooks
