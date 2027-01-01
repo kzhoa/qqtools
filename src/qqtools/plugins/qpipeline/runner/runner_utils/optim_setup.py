@@ -26,9 +26,7 @@ from ...entry_utils.phased_optim import OptimPhaseController, OptimPhasePlan, Pa
 from ...entry_utils.qema import accum_dtype_to_name, normalize_concrete_device, qEMA, resolve_ema_params
 from ...entry_utils.scheduler import (
     SCHEDULER_STEP_ON_VALID_END,
-    NullOptimizer,
     _normalize_warmup_count,
-    get_lambda_lr_expr,
     is_disabled_scheduler_name,
     prepare_scheduler,
     qWarmupScheduler,
@@ -164,16 +162,6 @@ def _field(obj: Any, key: str) -> Any:
     return obj.get(key) if isinstance(obj, Mapping) else getattr(obj, key, None)
 
 
-def _is_legacy_null_scheduler(scheduler: Any) -> bool:
-    return (
-        isinstance(scheduler, qWarmupScheduler)
-        and isinstance(scheduler.optimizer, NullOptimizer)
-        and scheduler.main_scheduler is None
-        and scheduler.warmup_scheduler is None
-        and scheduler.warmup_steps <= 0
-    )
-
-
 def _validate_scheduler_optimizer_binding(scheduler: Any, optimizer: torch.optim.Optimizer, label: str) -> None:
     if getattr(scheduler, "optimizer", None) is not optimizer:
         raise ValueError(f"{label} must be bound to the provided optimizer.")
@@ -255,7 +243,6 @@ def build_standard_restore_scheduler_descriptor(scheduler: qWarmupScheduler | No
         None
         if scheduler is None or scheduler.main_scheduler is None
         else _freeze_primitive_state(scheduler.main_scheduler.state_dict()),
-        None if scheduler is None or scheduler.main_scheduler is None else get_lambda_lr_expr(scheduler.main_scheduler),
         None if scheduler is None else tuple(normalize_comparable(float(lr)) for lr in scheduler.get_lr()),
     )
 
@@ -415,8 +402,7 @@ class OptimSetup:
                     raise ValueError(
                         "Cannot pass scheduler without optimizer. A scheduler must be bound to the optimizer it was created with."
                     )
-                if not _is_legacy_null_scheduler(self.scheduler):
-                    _validate_scheduler_optimizer_binding(self.scheduler, self.optimizer, "Injected scheduler")
+                _validate_scheduler_optimizer_binding(self.scheduler, self.optimizer, "Injected scheduler")
             if self.scheduler is None and not is_disabled_scheduler_name(scheduler) and not isinstance(scheduler, str):
                 raise ValueError(f"Unsupported scheduler: {scheduler!r}.")
             self.resolved_args = copy.deepcopy(self.args)
@@ -654,9 +640,7 @@ class OptimSetup:
             )
             self._standard_hybrid_partition = None
         scheduler = self.scheduler
-        if _is_legacy_null_scheduler(scheduler):
-            scheduler = None
-        elif isinstance(scheduler, qWarmupScheduler):
+        if isinstance(scheduler, qWarmupScheduler):
             return optimizer, scheduler
         elif scheduler is None:
             scheduler_name = _field(_field(effective_args, "optim"), "scheduler")

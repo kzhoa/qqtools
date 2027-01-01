@@ -1,29 +1,18 @@
 """Unit tests for built-in qpipeline loss catalog, hyperparameters, and FocalLoss safety."""
 
-import warnings
-
 import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 import qqtools as qt
-from qqtools.plugins.qpipeline._loss_catalog import (
-    ALIAS_TO_CANONICAL,
-    CANONICAL_LOSS_PARAMS,
-    COMPOSITE_ALIASES,
-    LEAF_LOSS_NAMES,
-    is_composite_loss_name,
-    resolve_leaf_loss_name,
-)
+from qqtools.plugins.qpipeline._loss_catalog import ALIAS_TO_CANONICAL, CANONICAL_LOSS_PARAMS, LEAF_LOSS_NAMES
 from qqtools.plugins.qpipeline.entry_utils.loss import (
     _REDUCTION_FACTORIES,
     _SUPPORTED_REDUCTION_TYPES,
-    ComboLoss,
     DDPMeanReducedLoss,
     FocalLoss,
     bind_training_loss,
-    parse_comboloss_params,
     parse_loss_name,
     prepare_loss,
 )
@@ -42,10 +31,6 @@ def test_catalog_and_runtime_factories_stay_in_sync():
     assert set(CANONICAL_LOSS_PARAMS) == set(_REDUCTION_FACTORIES) | {"rmse"}
     assert _SUPPORTED_REDUCTION_TYPES == frozenset(_REDUCTION_FACTORIES.values())
     assert set(LEAF_LOSS_NAMES) == set(ALIAS_TO_CANONICAL)
-    assert not (set(LEAF_LOSS_NAMES) & set(COMPOSITE_ALIASES))
-    for alias in COMPOSITE_ALIASES:
-        assert is_composite_loss_name(alias)
-        assert is_composite_loss_name(alias.upper())
 
 
 def test_single_loss_hyperparameters_and_distinguishing_huber_vs_smooth_l1():
@@ -151,146 +136,6 @@ def test_focal_gamma_zero_includes_ignored_positions_in_mean_denominator():
     assert not torch.isclose(focal(logits, targets), ce_native)
 
 
-def test_comboloss_is_frozen_and_emits_single_future_warning():
-    # 1. prepare_loss with comboloss emits exactly 1 FutureWarning (QQTOOLS-COMPAT-0049)
-    args = qt.qDict(
-        {
-            "distributed": False,
-            "optim": {
-                "loss": "ComboLoss",
-                "loss_params": {
-                    "dipole": "mae",
-                    "energy": ["mse", 1.0],
-                    "penalty": ["l1", -0.5],
-                    "reduction": ["mse", 0.1],
-                },
-            },
-        }
-    )
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        combo = prepare_loss(args)
-    future_warnings = [w for w in caught if issubclass(w.category, FutureWarning)]
-    assert len(future_warnings) == 1
-    assert "1.6.0" in str(future_warnings[0].message)
-    assert isinstance(combo, ComboLoss)
-    assert isinstance(combo.loss_fns["dipole"], nn.L1Loss)
-    assert isinstance(combo.loss_fns["energy"], nn.MSELoss)
-    assert combo.loss_weights == {"dipole": 1.0, "energy": 1.0, "penalty": -0.5, "reduction": 0.1}
-
-    # Rebinding an existing ComboLoss via bind_training_loss does not re-emit the deprecation warning.
-    with warnings.catch_warnings(record=True) as bind_caught:
-        warnings.simplefilter("always")
-        bind_training_loss(combo, distributed=False)
-    assert not [w for w in bind_caught if issubclass(w.category, FutureWarning)]
-
-    # 2. parse_comboloss_params emits exactly 1 FutureWarning
-    with warnings.catch_warnings(record=True) as caught_parse:
-        warnings.simplefilter("always")
-        parsed = parse_comboloss_params({"a": ["mse", 1.0]})
-    assert len([w for w in caught_parse if issubclass(w.category, FutureWarning)]) == 1
-    assert isinstance(parsed, ComboLoss)
-
-    # 3. Direct ComboLoss() emits exactly 1 FutureWarning
-    with warnings.catch_warnings(record=True) as caught_direct:
-        warnings.simplefilter("always")
-        ComboLoss({"a": nn.MSELoss()}, {"a": 1.0})
-    assert len([w for w in caught_direct if issubclass(w.category, FutureWarning)]) == 1
-
-    # 4. Frozen comboloss does NOT accept structured dict entries
-    with pytest.warns(FutureWarning, match="1.6.0"), pytest.raises(TypeError, match="string loss name"):
-        parse_comboloss_params({"force": {"name": "huber", "weight": 0.5, "params": {"delta": 0.2}}})
-
-    # 5. Public lazy exports attribute warnings to distinct caller lines under Python's default filter
-    import qqtools.plugins.qpipeline as qpipeline
-
-    with warnings.catch_warnings(record=True) as public_caught:
-        warnings.simplefilter("default")
-        qpipeline.prepare_loss(args)
-        qpipeline.prepare_loss(args)
-        qpipeline.parse_comboloss_params({"a": ["mse", 1.0]})
-        qpipeline.parse_comboloss_params({"a": ["mse", 1.0]})
-    public_future = [w for w in public_caught if issubclass(w.category, FutureWarning)]
-    assert len(public_future) == 4
-    assert all(w.filename == __file__ for w in public_future)
-    assert len({w.lineno for w in public_future}) == 4
-
-
-def test_comboloss_warning_attribution_through_pipeline_and_create_pipeline(monkeypatch):
-    import qqtools.plugins.qpipeline as qpipeline
-    import qqtools.plugins.qpipeline.entry as pipeline_entry
-    import qqtools.plugins.qpipeline.qpipeline as qpipeline_mod
-    from qqtools.plugins.qpipeline.task.qtask import qTaskBase
-
-    class _NoopLogger:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def info(self, *args, **kwargs):
-            pass
-
-        def warning(self, *args, **kwargs):
-            pass
-
-    monkeypatch.setattr(qpipeline_mod.qPipeline, "prepare_env", staticmethod(lambda _args: None))
-    monkeypatch.setattr(qpipeline_mod, "ConsoleLogger", _NoopLogger)
-
-    class _DummyTask(qTaskBase):
-        def batch_forward(self, model, batch_data):
-            return model(batch_data)
-
-        def batch_loss(self, out, batch_data, loss_fn):
-            return {}
-
-        def batch_metric(self, out, batch_data):
-            return {}
-
-        def post_metrics_to_value(self, result):
-            return 0.0
-
-    def _make_args() -> qt.qDict:
-        return qt.qDict(
-            {
-                "seed": 42,
-                "log_dir": None,
-                "device": "cpu",
-                "distributed": False,
-                "ddp_detect": False,
-                "rank": 0,
-                "test": False,
-                "optim": {"loss": "comboloss", "loss_params": {"energy": ["mse", 1.0]}},
-            }
-        )
-
-    class _DummyPipeline(qpipeline.qPipeline):
-        @staticmethod
-        def prepare_task(args):
-            return _DummyTask()
-
-        @staticmethod
-        def prepare_model(args):
-            return nn.Identity()
-
-    with warnings.catch_warnings(record=True) as pipe_caught:
-        warnings.simplefilter("default")
-        _DummyPipeline(_make_args(), mode="train")
-        _DummyPipeline(_make_args(), mode="train")
-    pipe_future = [w for w in pipe_caught if issubclass(w.category, FutureWarning)]
-    assert len(pipe_future) == 2
-    assert all(w.filename == __file__ for w in pipe_future)
-    assert len({w.lineno for w in pipe_future}) == 2
-
-    monkeypatch.setattr(pipeline_entry, "prepare_cmd_args", _make_args)
-    with warnings.catch_warnings(record=True) as entry_caught:
-        warnings.simplefilter("default")
-        qpipeline.create_pipeline(lambda _a: nn.Identity(), lambda _a: _DummyTask())
-        qpipeline.create_pipeline(lambda _a: nn.Identity(), lambda _a: _DummyTask())
-    entry_future = [w for w in entry_caught if issubclass(w.category, FutureWarning)]
-    assert len(entry_future) == 2
-    assert all(w.filename == __file__ for w in entry_future)
-    assert len({w.lineno for w in entry_future}) == 2
-
-
 def test_prepare_loss_multihead_dict_and_dataclass_and_strict_qdict():
     strict_args = qt.qDict(
         {
@@ -372,15 +217,7 @@ def test_rmse_invalid_params_vs_ddp_not_implemented():
         parse_loss_name("rmse", dpp=True)
 
 
-def test_nested_comboloss_and_malformed_containers_rejected():
-    for alias in COMPOSITE_ALIASES:
-        with pytest.raises(ValueError, match="cannot nest composite loss"):
-            resolve_leaf_loss_name(alias)
-        with pytest.warns(FutureWarning, match="1.6.0"), pytest.raises(ValueError, match="cannot nest composite loss"):
-            parse_comboloss_params({"a": [alias, 1.0]})
-        with pytest.raises(ValueError, match="cannot nest composite loss"):
-            prepare_loss(qt.qDict({"distributed": False, "optim": {"loss": {"a": alias}}}))
-
+def test_malformed_multihead_containers_rejected():
     # Malformed multi-head dict entries & top-level loss_params conflicts
     for bad_optim in [
         {"loss": {}},

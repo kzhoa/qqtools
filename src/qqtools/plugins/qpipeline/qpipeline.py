@@ -71,7 +71,6 @@ class qPipeline:
         self.model = model
         self.loss_fn = None
         self.ema_model = None
-        self.extra_ckp_caches = {}  # QQTOOLS-COMPAT-0046
         self._runtime_ready = False
         self.logger: Optional[qLogger] = None
 
@@ -208,15 +207,6 @@ class qPipeline:
         loss_fn = entry_utils.prepare_loss(args)
         return loss_fn
 
-    def regist_extra_ckp_caches(self, caches: dict):  # QQTOOLS-COMPAT-0046
-        """Retired checkpoint cache API; fails fast until removal in 1.6.0."""
-        raise RuntimeError(
-            "qPipeline.regist_extra_ckp_caches() / extra_ckp_caches is no longer supported and will be removed "
-            "in 1.6.0; checkpoint persistence for extra_ckp_caches has been retired. Implement state_dict() "
-            "(and optionally load_state_dict()) on your qTaskBase subclass to persist metadata in "
-            "checkpoint['task_state_dict'], or store model-coupled metadata in the model's state_dict()."
-        )
-
     def regist_middleware(self, middleware):
         if not isinstance(middleware, (list, tuple)):
             middleware = [middleware]
@@ -256,13 +246,6 @@ class qPipeline:
     def fit(self, use_profiler=False):
         if self.mode != "train":
             raise RuntimeError("qPipeline.fit() is only available in train mode")
-        if getattr(self, "extra_ckp_caches", None):  # QQTOOLS-COMPAT-0046
-            raise RuntimeError(
-                "qPipeline.extra_ckp_caches is no longer supported and will be removed in 1.6.0; "
-                "checkpoint persistence for extra_ckp_caches has been retired. Implement state_dict() "
-                "(and optionally load_state_dict()) on your qTaskBase subclass to persist metadata in "
-                "checkpoint['task_state_dict'], or store model-coupled metadata in the model's state_dict()."
-            )
 
         args = self.args
         max_epochs = args.runner.max_epochs

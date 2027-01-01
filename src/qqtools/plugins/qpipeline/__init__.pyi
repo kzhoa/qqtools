@@ -5,7 +5,6 @@ from .entry_utils.loader import build_loader as build_loader
 from .entry_utils.loader import build_loader_ddp as build_loader_ddp
 from .entry_utils.loader import build_loader_trival as build_loader_trival
 from .entry_utils.loader import prepare_dataloder as prepare_dataloder
-from .entry_utils.loss import parse_comboloss_params as parse_comboloss_params
 from .entry_utils.loss import parse_loss_name as parse_loss_name
 from .entry_utils.loss import prepare_loss as prepare_loss
 from .entry_utils.optimizer import prepare_optimizer as prepare_optimizer

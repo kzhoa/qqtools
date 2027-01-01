@@ -18,7 +18,7 @@ from ._validators import (
     parse_step_value,
 )
 
-# Supported standard schedulers in qConfig specification (deprecated 'lambda' is no longer generated)
+# Supported standard schedulers in qConfig specification
 LR_SCHEDULER_PARAMS = {
     "cosine": ["T_max", "eta_min"],
     "step": ["step_size", "gamma"],

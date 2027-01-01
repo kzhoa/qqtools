@@ -61,7 +61,7 @@ For example, if the model predicts three numbers per row, native MSE averages al
 | Built-in focal loss | All unreduced positions, including ignored entries with zero loss |
 | Weighted observations | Sum of their effective weights |
 
-**Several terms with the same unit** can share one count. For two means over the same examples, return `{"loss": (0.2 * a + 0.8 * b, len(batch.y))}`. This supports accumulation. Calling `ComboLoss` already applies its configured coefficients.
+**Several terms with the same unit** can share one count. For two means over the same examples, return `{"loss": (0.2 * a + 0.8 * b, len(batch.y))}`. This supports accumulation.
 
 **Different units** need one pair per term. With `optim.loss: {energy: mse, force: l1}` and accumulation disabled, a task can average energy per graph and force per valid atom with fixed-width components.
 
@@ -79,7 +79,7 @@ Keep the same names on every rank and step. For an empty selection return a grap
 
 Training reports `loss.energy` and `loss.force` with their coefficients included. Each uses its own counts across the reporting window. Their sum is `loss`. To show a raw value or use another weighting, return a separate key from `batch_metric`. Other top-level entries in `batch_loss` are auxiliary.
 
-**Upgrading from 1.5.5**. Keep tasks that already return a local mean and matching count. Remove manual world-size factors, count collectives and flattening workarounds. Check unequal batches against one concatenated batch. Pass recognized wrappers to the runner for local binding. If a custom wrapper cannot be adapted, pass its local criterion directly and supply the count in the task. Move application-specific arguments out of `ComboLoss` and legacy DDP wrappers before 1.6.0. See the [full contract](../spec/qconfig.md#training-loss-contract).
+**Upgrading from 1.5.5**. Keep tasks that already return a local mean and matching count. Remove manual world-size factors, count collectives and flattening workarounds. Check unequal batches against one concatenated batch. Pass recognized wrappers to the runner for local binding. If a custom wrapper cannot be adapted, pass its local criterion directly and supply the count in the task. See the [full contract](../spec/qconfig.md#training-loss-contract).
 
 ## Live Progress with qexp
 
@@ -318,7 +318,7 @@ In the runner, read `RunningAgent.optimizer` when needed. This read-only propert
 
 **Operational compatibility (L0, `v1.5.6` → next release)**: upgrade is package-only (`pip install --upgrade qqtools`), with zero migration command and no required interruption for existing runs. Native-optimizer (`adamw`/`adam`/`sgd`) stage-local arrow DSL writes the unchanged `optim_phase_state.version == 1` schema (9-key built-in / 10-key `expr` serialization and name-agnostic `plan_digest`). Rolling back a native-optimizer stage-local arrow DSL checkpoint to `v1.5.6` requires only rewriting the config to equivalent flat `optim.phases` (no checkpoint migration). Checkpoints produced by `hybrid_muon` (standard or phased) require a release supporting `hybrid_muon` — training-state rollback to earlier releases such as `v1.5.6` is unsupported (earlier readers reject phased `hybrid_muon` checkpoints, and may silently accept incompatible standard checkpoints into native optimizers). Use weight-only `init_file` to initialize weights on an older release. Native-optimizer plans compiled to `constant`, `linear`, or `cosine` also remain bidirectionally checkpoint-compatible with `v1.5.4` (rolling back arrow-DSL `linear(...)` to `v1.5.4` requires structured `optim.phases` with explicit `eta_min`, and `v1.5.4` rejects checkpoints containing `one_minus_sqrt` or `expr` fail-fast). Homogeneous package versions are required within each DDP process group. Invalid non-arrow root `optim.scheduler` strings alongside `optim.phases` and duplicate explicit keys within the same qConfig YAML mapping now fail fast.
 
-The WSD arrow DSL supports five flat verbs (`warmup`, `stable`, `linear`, `cosine`, `one_minus_sqrt`). For custom fixed-budget curves, use structured `optim.phases` with `scheduler: expr` (e.g. `expr: "1 / sqrt(1 + 9 * u)"`, zero `eval()`), and inspect the `entry` column in the startup `format_plan_summary()` table for boundary jumps. Standalone standard-mode `scheduler: expr` (`expr` + `T_max`) shares the same safe AST `u in [0, 1]` curve syntax as `optim.phases` `expr`. Legacy `scheduler: lambda` is deprecated (scheduled for removal in `1.6.0`); see the [phase rules](../spec/qconfig.md#phased-optimization), [fork constraints](../spec/qconfig.md#resume_mode-checkpoint-restore), and [Lambda LR migration paths](../spec/qconfig.md#lambda-lr-deprecated).
+The WSD arrow DSL supports five flat verbs (`warmup`, `stable`, `linear`, `cosine`, `one_minus_sqrt`). For custom fixed-budget curves, use structured `optim.phases` with `scheduler: expr` (e.g. `expr: "1 / sqrt(1 + 9 * u)"`, zero `eval()`), and inspect the `entry` column in the startup `format_plan_summary()` table for boundary jumps. Standalone standard-mode `scheduler: expr` (`expr` + `T_max`) shares the same safe AST `u in [0, 1]` curve syntax as `optim.phases` `expr`. See the [phase rules](../spec/qconfig.md#phased-optimization) and [fork constraints](../spec/qconfig.md#resume_mode-checkpoint-restore).
 
 ## How qEMA copies a model
 
@@ -348,12 +348,8 @@ registered name). Keep this order stable. Test both models in evaluation mode
 on the same input before the first update. Matching names and shapes alone
 cannot establish equivalent behavior.
 
-qEMA prefers `clone_structure()` over `get_init_args()`. Until 1.6.0, selecting
-the legacy hook emits a `FutureWarning` and reconstructs via
-`type(model)(**model.get_init_args())`. This can lose context-only settings.
-Migrate to `clone_structure()` or remove the legacy method if deepcopy is safe
-and no other caller needs it. Starting in 1.6.0 qEMA will ignore `get_init_args()`.
-Errors on the selected path stop initialization.
+qEMA uses `clone_structure()` when defined and falls back to `copy.deepcopy`
+otherwise. Errors on the selected path stop initialization.
 
 ## Higher-Precision EMA Accumulation (`accum_dtype`)
 

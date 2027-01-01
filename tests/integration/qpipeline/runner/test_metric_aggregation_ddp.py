@@ -297,8 +297,6 @@ def _check_uneven_training_means(rank):
     legacy = parse_loss_name("mse", dpp=True)
     x = torch.ones(2, 3)
     assert legacy(x, torch.zeros_like(x)).item() == 3
-    with pytest.warns(FutureWarning, match="batch_size"):
-        assert legacy(x, torch.zeros_like(x), batch_size=3).item() == 2
 
     class Cubic(nn.Module):
         def forward(self, x, y):

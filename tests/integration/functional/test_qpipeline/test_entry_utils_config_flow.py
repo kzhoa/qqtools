@@ -6,7 +6,6 @@ import torch
 import qqtools as qt
 from qqtools.plugins.qpipeline.cmd_args import apply_dotted_overrides, merge_basic_args, prepare_cmd_args
 from qqtools.plugins.qpipeline.entry_utils.loss import (
-    ComboLoss,
     DDPMeanReducedLoss,
     FocalLoss,
     RMSELoss,
@@ -476,41 +475,6 @@ def test_parse_loss_name_focal_returns_mean_focal_loss():
     assert loss_fn.reduction == "mean"
 
 
-def test_prepare_loss_comboloss_success():
-    args = qt.qDict(
-        {
-            "distributed": False,
-            "optim": {
-                "loss": "comboloss",
-                "loss_params": {
-                    "energy": ["mse", 1.0],
-                    "force": ["l1", 0.5],
-                },
-            },
-        }
-    )
-    with pytest.warns(FutureWarning, match="1.6.0"):
-        loss_fn = prepare_loss(args)
-    assert isinstance(loss_fn, torch.nn.Module)
-    assert isinstance(loss_fn.loss_fns, torch.nn.ModuleDict)
-    assert callable(loss_fn)
-
-
-def test_prepare_loss_comboloss_none_loss_params_raises():
-    args = qt.qDict(
-        {
-            "distributed": False,
-            "optim": {
-                "loss": "comboloss",
-                "loss_params": None,
-            },
-        }
-    )
-
-    with pytest.warns(FutureWarning, match="1.6.0"), pytest.raises(ValueError, match="optim.loss_params is required"):
-        prepare_loss(args)
-
-
 def test_prepare_loss_single_rmse_success():
     args = qt.qDict(
         {
@@ -524,31 +488,6 @@ def test_prepare_loss_single_rmse_success():
     loss_fn = prepare_loss(args)
 
     assert isinstance(loss_fn, RMSELoss)
-
-
-def test_comboloss_forwards_kwargs_to_child_losses():
-    class CaptureLoss(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.kwargs = None
-
-        def forward(self, input, target, **kwargs):
-            self.kwargs = kwargs
-            return ((input - target) ** 2).mean()
-
-    child_loss = CaptureLoss()
-    with pytest.warns(FutureWarning, match="1.6.0"):
-        combo = ComboLoss({"energy": child_loss}, {"energy": 1.0})
-
-    with pytest.warns(FutureWarning, match="ComboLoss.*1.6.0"):
-        combo({"energy": torch.tensor([1.0])}, {"energy": torch.tensor([0.0])}, natoms=torch.tensor([3]))
-
-    assert child_loss.kwargs == {"natoms": torch.tensor([3])}
-
-
-def test_comboloss_rejects_empty_loss_fns():
-    with pytest.warns(FutureWarning, match="1.6.0"), pytest.raises(AssertionError, match="loss_fns must not be empty"):
-        ComboLoss({}, {})
 
 
 def test_prepare_scheduler_unknown_scheduler_raises(base_args, tiny_model):
@@ -566,121 +505,72 @@ def test_prepare_scheduler_unknown_scheduler_raises(base_args, tiny_model):
         prepare_scheduler(args, optimizer)
 
 
-def test_prepare_scheduler_lambda_scheduler_success(base_args, tiny_model):
-    optimizer = torch.optim.Adam(tiny_model.parameters(), lr=1.0e-3)
-    args = base_args.copy()
-    args.optim = qt.qDict(
-        {
-            "scheduler": "lambda",
-            "scheduler_params": qt.qDict({"lr_lambda": "lambda epoch: 0.95 ** epoch"}),
-            "warmup_params": qt.qDict({"warmup_steps": 2, "warmup_factor": 0.2}),
-        }
-    )
-
-    with pytest.warns(FutureWarning, match=r"1\.6\.0") as record:
-        scheduler = prepare_scheduler(args, optimizer)
-
-    assert len(record) == 1
-    assert "eval()" in str(record[0].message)
-    assert "trusted inputs" in str(record[0].message)
-
-    for _ in range(2):
-        optimizer.zero_grad()
-        tiny_model(torch.randn(2, 6)).sum().backward()
-        optimizer.step()
-        scheduler.step_after_optimizer_update()
-
-    scheduler.step_main(metrics=1.0)
-    assert scheduler is not None
-    assert hasattr(scheduler, "main_scheduler")
-
-
 @pytest.mark.parametrize("step_on", ["optimizer_step", "valid_end"])
-def test_train_runner_programmatic_lambda_matches_legacy_config_trajectory(base_args, tmp_path, step_on):
+def test_train_runner_programmatic_lambda_scheduler(base_args, tmp_path, step_on):
     from conftest import TinyModel, TinyTask
 
     from qqtools.plugins.qpipeline.entry_utils.scheduler import qWarmupScheduler
     from qqtools.plugins.qpipeline.runner.runner import train_runner
 
-    def _run_case(name: str, *, use_programmatic: bool) -> list[float]:
-        torch.manual_seed(123)
-        model = TinyModel()
-        task = TinyTask(num_samples=32, num_features=6)
-        loss_fn = torch.nn.MSELoss()
-        args = base_args.copy()
-        args.log_dir = str(tmp_path / name)
-        args.runner = qt.qDict(
-            {
-                "run_mode": "epoch",
-                "max_epochs": 4,
-                "eval_interval": 1,
-                "early_stop": {"enabled": False},
-            }
+    torch.manual_seed(123)
+    model = TinyModel()
+    task = TinyTask(num_samples=32, num_features=6)
+    loss_fn = torch.nn.MSELoss()
+    args = base_args.copy()
+    args.log_dir = str(tmp_path / f"prog_{step_on}")
+    args.runner = qt.qDict(
+        {
+            "run_mode": "epoch",
+            "max_epochs": 4,
+            "eval_interval": 1,
+            "early_stop": {"enabled": False},
+        }
+    )
+    args.optim = qt.qDict(
+        {
+            "optimizer": "sgd",
+            "optimizer_params": qt.qDict({"lr": 1.0e-2}),
+            "scheduler": None,
+        }
+    )
+
+    lrs: list[float] = []
+    orig_step = torch.optim.SGD.step
+
+    def _recording_step(self, *s_args, **s_kwargs):
+        result = orig_step(self, *s_args, **s_kwargs)
+        lrs.append(float(self.param_groups[0]["lr"]))
+        return result
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(torch.optim.SGD, "step", _recording_step)
+        optimizer = torch.optim.SGD(model.parameters(), lr=1.0e-2)
+        main_scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lambda step: 0.5**step)
+        scheduler = qWarmupScheduler(
+            optimizer,
+            warmup_steps=2,
+            warmup_factor=0.2,
+            main_scheduler=main_scheduler,
+            step_on=step_on,
         )
-        args.optim = qt.qDict(
-            {
-                "optimizer": "sgd",
-                "optimizer_params": qt.qDict({"lr": 1.0e-2}),
-                "scheduler": "lambda",
-                "scheduler_params": qt.qDict({"lr_lambda": "lambda step: 0.5 ** step", "step_on": step_on}),
-                "warmup_params": qt.qDict({"warmup_steps": 2, "warmup_factor": 0.2}),
-            }
+        train_runner(
+            model=model,
+            task=task,
+            loss_fn=loss_fn,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            args=args,
+            max_epochs=4,
+            run_mode="epoch",
+            eval_interval=1,
+            save_dir=str(tmp_path / f"prog_{step_on}"),
         )
 
-        lrs: list[float] = []
-        orig_step = torch.optim.SGD.step
-
-        def _recording_step(self, *s_args, **s_kwargs):
-            result = orig_step(self, *s_args, **s_kwargs)
-            lrs.append(float(self.param_groups[0]["lr"]))
-            return result
-
-        with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(torch.optim.SGD, "step", _recording_step)
-            if use_programmatic:
-                optimizer = torch.optim.SGD(model.parameters(), lr=1.0e-2)
-                main_scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lambda step: 0.5**step)
-                scheduler = qWarmupScheduler(
-                    optimizer,
-                    warmup_steps=2,
-                    warmup_factor=0.2,
-                    main_scheduler=main_scheduler,
-                    step_on=step_on,
-                )
-                train_runner(
-                    model=model,
-                    task=task,
-                    loss_fn=loss_fn,
-                    optimizer=optimizer,
-                    scheduler=scheduler,
-                    args=args,
-                    max_epochs=4,
-                    run_mode="epoch",
-                    eval_interval=1,
-                    save_dir=str(tmp_path / name),
-                )
-            else:
-                with pytest.warns(FutureWarning, match=r"1\.6\.0"):
-                    train_runner(
-                        model=model,
-                        task=task,
-                        loss_fn=loss_fn,
-                        args=args,
-                        max_epochs=4,
-                        run_mode="epoch",
-                        eval_interval=1,
-                        save_dir=str(tmp_path / name),
-                    )
-        return lrs
-
-    legacy_lrs = _run_case(f"legacy_{step_on}", use_programmatic=False)
-    programmatic_lrs = _run_case(f"prog_{step_on}", use_programmatic=True)
-
-    assert len(legacy_lrs) > 2
-    assert programmatic_lrs == pytest.approx(legacy_lrs, rel=0.0, abs=1e-12)
-    # Confirm warmup started below base lr and schedule actually decayed afterward
-    assert legacy_lrs[0] == pytest.approx(2.0e-3)
-    assert legacy_lrs[-1] < 1.0e-2
+    if step_on == "optimizer_step":
+        expected_lrs = [2.0e-3, 6.0e-3] + [1.0e-2 * (0.5**i) for i in range(10)]
+    else:
+        expected_lrs = [2.0e-3, 6.0e-3, 1.0e-2, *(5.0e-3,) * 3, *(2.5e-3,) * 3, *(1.25e-3,) * 3]
+    assert lrs == pytest.approx(expected_lrs)
 
 
 def test_train_runner_standard_expr_optimizer_step_epoch_suffix_and_resume(base_args, tmp_path):
@@ -1168,7 +1058,7 @@ def test_train_runner_warmup_epochs_matches_epoch_suffix_and_descriptor(base_arg
 def test_train_runner_validates_injected_scheduler_optimizer_identity(base_args, tmp_path):
     from conftest import TinyModel, TinyTask
 
-    from qqtools.plugins.qpipeline.entry_utils.scheduler import NullOptimizer, build_null_scheduler, qWarmupScheduler
+    from qqtools.plugins.qpipeline.entry_utils.scheduler import qWarmupScheduler
     from qqtools.plugins.qpipeline.runner.runner import train_runner
 
     def _base_runner_args(run_dir):
@@ -1231,42 +1121,6 @@ def test_train_runner_validates_injected_scheduler_optimizer_identity(base_args,
             run_mode="step",
             save_dir=str(tmp_path / "mismatch_warmup"),
         )
-
-    # 3. NullOptimizer wrapper holding a real main_scheduler must NOT be silently dropped
-    with pytest.warns(FutureWarning, match=r"1\.6\.0"):
-        null_opt = NullOptimizer()
-    bad_null_wrap = qWarmupScheduler(
-        null_opt, 0, 1.0, main_scheduler=torch.optim.lr_scheduler.StepLR(opt_a, step_size=1)
-    )
-    with pytest.raises(ValueError, match="bound to the provided optimizer"):
-        train_runner(
-            model=model_a,
-            task=task,
-            loss_fn=loss_fn,
-            optimizer=opt_a,
-            scheduler=bad_null_wrap,
-            args=_base_runner_args(tmp_path / "mismatch_null"),
-            max_steps=1,
-            run_mode="step",
-            save_dir=str(tmp_path / "mismatch_null"),
-        )
-
-    # 4. Legacy disabled build_null_scheduler() normalizes cleanly onto opt_a during 1.5.x
-    with pytest.warns(FutureWarning, match=r"1\.6\.0") as rec:
-        legacy_null = build_null_scheduler()
-    assert len(rec) == 1
-    result = train_runner(
-        model=model_a,
-        task=task,
-        loss_fn=loss_fn,
-        optimizer=opt_a,
-        scheduler=legacy_null,
-        args=_base_runner_args(tmp_path / "legacy_null_ok"),
-        max_steps=1,
-        run_mode="step",
-        save_dir=str(tmp_path / "legacy_null_ok"),
-    )
-    assert result["final_step"] == 1
 
 
 def test_validation_scheduler_non_plateau_steps_without_metric_while_plateau_skips(base_args, tmp_path):
@@ -1553,7 +1407,6 @@ def test_cross_version_v154_standard_scheduler_interop(tmp_path):
     from qqtools.plugins.qpipeline.entry_utils.scheduler import (
         get_cosine_annealing_lr,
         get_expr_lr,
-        get_lambda_lr,
         get_multi_step_lr,
         get_reduce_lr_on_plateau,
         get_step_lr,
@@ -1870,33 +1723,34 @@ def test_training_mean_broadcast_precision_and_nonfinite_predictions():
 def test_configured_children_and_all_ignored_targets_are_safe():
     ce = torch.nn.CrossEntropyLoss(ignore_index=9, label_smoothing=0.1, reduction="sum")
     focal = FocalLoss(alpha=0.3, gamma=3, reduction="sum")
-    with pytest.warns(FutureWarning, match="1.6.0"):
-        original = ComboLoss({"ce": DDPMeanReducedLoss(ce), "f": DDPMeanReducedLoss(focal)}, {"ce": 2, "f": 3})
+    original = {"ce": DDPMeanReducedLoss(ce), "f": DDPMeanReducedLoss(focal)}
     bound = bind_training_loss({"nested": original}, distributed=True)["nested"]
     x = torch.tensor([[0.2, 0.8], [0.9, 0.1]], requires_grad=True)
     y = torch.tensor([1, 0])
-    ignored = bound.loss_fns["ce"](x, torch.full_like(y, 9))
+    ignored = bound["ce"](x, torch.full_like(y, 9))
     assert ignored.item() == 0
     torch.testing.assert_close(torch.autograd.grad(ignored, x)[0], torch.zeros_like(x))
-    torch.testing.assert_close(bound({"ce": x, "f": x}, {"ce": y, "f": y}), ce(x, y) + 1.5 * focal(x, y))
+    torch.testing.assert_close(2 * bound["ce"](x, y) + 3 * bound["f"](x, y), ce(x, y) + 1.5 * focal(x, y))
     assert ce.reduction == focal.reduction == "sum"
-    assert original.loss_fns["ce"].loss_fn is ce
+    assert original["ce"].loss_fn is ce
     with pytest.raises(NotImplementedError, match="rmse"):
         bind_training_loss(RMSELoss(), distributed=True)
     rmse = bind_training_loss(RMSELoss(), distributed=False)
     torch.testing.assert_close(torch.autograd.grad(rmse(x[:0], x[:0]), x)[0], torch.zeros_like(x))
 
 
-def test_direct_wrapper_migration_and_denominator_precedence():
+def test_direct_wrapper_binding_and_unknown_ddp_semantics():
     class CustomLoss(torch.nn.Module):
-        def forward(self, input, target, weights):
-            return ((input - target) * weights).sum()
+        def forward(self, input, target):
+            return (input - target).sum()
+
+    class ScaledDDP(DDPMeanReducedLoss):
+        def forward(self, input, target):
+            return 2 * super().forward(input, target)
 
     x = torch.ones(2, 3)
     y = torch.zeros_like(x)
     direct = DDPMeanReducedLoss(CustomLoss(), local_mean=True)
-    with pytest.warns(FutureWarning, match="natoms.*1.6.0"):
-        assert direct(x, y, x * 2, 4).item() == 3
     with pytest.raises(ValueError, match="local mean.*count"):
         bind_training_loss({"x": direct}, distributed=True)
     summed = DDPMeanReducedLoss(torch.nn.MSELoss(reduction="sum"), reduction="sum")
@@ -1904,27 +1758,6 @@ def test_direct_wrapper_migration_and_denominator_precedence():
     legacy = parse_loss_name("mse", dpp=True)
     local = bind_training_loss(legacy, distributed=True)
     assert local(x, y).item() == 1
-    with pytest.warns(FutureWarning, match="batch_size"):
-        assert local(x, y, batch_size=3).item() == 2
-
-
-def test_training_binding_preserves_custom_combo_and_rejects_unknown_ddp_semantics():
-    class ScaledCombo(ComboLoss):
-        def forward(self, input_dict, target_dict):
-            return 2 * super().forward(input_dict, target_dict)
-
-    class ScaledDDP(DDPMeanReducedLoss):
-        def forward(self, input, target):
-            return 2 * super().forward(input, target)
-
-    child = torch.nn.MSELoss()
-    with pytest.warns(FutureWarning, match="1.6.0"):
-        original = ScaledCombo({"a": child}, {"a": 3})
-    bound = bind_training_loss(original, distributed=False)
-    x = torch.ones(2, 3, requires_grad=True)
-    assert bound({"a": x}, {"a": torch.zeros_like(x)}).item() == 6
-    assert bound({"a": x[:0]}, {"a": x[:0]}).item() == 0
-    assert original.loss_fns["a"] is child
     with pytest.raises(ValueError, match="local mean.*count"):
         bind_training_loss(ScaledDDP(torch.nn.MSELoss(reduction="sum")), distributed=True)
 

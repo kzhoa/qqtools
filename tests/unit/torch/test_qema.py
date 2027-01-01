@@ -140,30 +140,6 @@ def test_first_update_and_strict_checkpoint_round_trip():
     assert restored(2).item() == 7
 
 
-# QQTOOLS-COMPAT-0042
-def test_legacy_reconstruction_warns_only_when_selected():
-    model = ContextModel()
-    with torch.no_grad():
-        model.weight.fill_(3)
-        model.bias.fill_(5)
-    model.get_init_args = Mock(return_value={})
-    model.resource = Uncopyable()
-    with pytest.warns(FutureWarning, match="get_init_args") as caught:
-        ema = qEMA(model)
-    assert len(caught) == 1
-    assert "clone_structure" in str(caught[0].message)
-    assert "1.6.0" in str(caught[0].message)
-    assert ema(2).item() == model(2).item()
-    model.get_init_args.side_effect = LookupError("legacy failure")
-    with pytest.warns(FutureWarning), pytest.raises(LookupError, match="legacy failure"):
-        qEMA(model)
-    model.clone_structure = ContextModel
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", FutureWarning)
-        qEMA(model)
-    assert model.get_init_args.call_count == 2
-
-
 def test_set_decay_preserves_shadow_and_update_count():
     model = ContextModel()
     ema = qEMA(model, decay=0.9)

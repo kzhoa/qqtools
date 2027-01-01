@@ -402,10 +402,6 @@ For `qLmdbDataset` behavior with `balance_mode="runtime"` and `balance_mode="rew
 - **Backward compatibility**: All existing `qDictDataset`, `qLmdbDatasetBase`,
   `qLmdbDataset`, and `_BalancedDatasetProvider` callers with `subview=None` retain
   identical behavior.
-- **Planned `qDictDataset.load_data()` migration (target cleanup: `1.6.0`)**:
-  - During the transition period (registered in `docs/spec/compatibility-registry.toml`
-    before integration), `qDictDataset.__init__` emits a one-time `FutureWarning` per
-    class when a custom `data_list`-backed subclass (`type(self) is not qDictDataset`,
-    `data_list is None`, does not override `get()`) has not yet overridden `load_data()`.
-  - In `1.6.0`, the warning is scheduled for removal and `qDictDataset.__init__`
-    converges to a single `load_data()` template-method lifecycle.
+- **`qDictDataset.load_data()` lifecycle**: `qDictDataset.__init__` uses the single
+  `load_data()` template-method lifecycle; materialized `from_subview(..., materialize=True)`
+  requires a subclass that overrides `load_data()` rather than `get()`.

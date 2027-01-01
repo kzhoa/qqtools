@@ -8,13 +8,10 @@ import qqtools as qt
 from qqtools.plugins.qpipeline.entry_utils.scheduler import (
     CANONICAL_SCHEDULER_NAMES,
     SCHEDULER_GETTERS,
-    NullOptimizer,
     SchedulerConfig,
     WarmupConfig,
-    build_null_scheduler,
     get_cosine_annealing_lr,
     get_expr_lr,
-    get_lambda_lr,
     get_multi_step_lr,
     get_reduce_lr_on_plateau,
     get_step_lr,
@@ -33,109 +30,6 @@ def test_warmup_config_rejects_invalid_factor() -> None:
 def test_scheduler_config_rejects_unknown_name() -> None:
     with pytest.raises(ValueError):
         SchedulerConfig(name="invalid", params={})
-
-
-def test_get_lambda_lr_rejects_expression_that_cannot_be_evaluated() -> None:
-    with pytest.warns(FutureWarning, match=r"1\.6\.0") as record:
-        with pytest.raises(ValueError, match="Failed to evaluate lr_lambda string"):
-            get_lambda_lr({"lr_lambda": "lambda epoch: ("}, object())
-
-    assert len(record) == 1
-    message = str(record[0].message)
-    assert "eval()" in message
-    assert "trusted inputs" in message
-
-
-def test_get_lambda_lr_warns_for_string_callable_and_callable_list() -> None:
-    model = torch.nn.Linear(2, 1)
-
-    opt_str = torch.optim.SGD(model.parameters(), lr=1.0e-3)
-    with pytest.warns(FutureWarning, match=r"1\.6\.0") as rec_str:
-        sched_str = get_lambda_lr({"lr_lambda": "lambda epoch: 0.95 ** epoch"}, opt_str)
-    assert isinstance(sched_str, torch.optim.lr_scheduler.LambdaLR)
-    assert len(rec_str) == 1
-    assert "eval()" in str(rec_str[0].message)
-    assert "trusted inputs" in str(rec_str[0].message)
-
-    opt_fn = torch.optim.SGD(model.parameters(), lr=1.0e-3)
-    with pytest.warns(FutureWarning, match=r"1\.6\.0") as rec_fn:
-        sched_fn = get_lambda_lr({"lr_lambda": lambda epoch: 0.95**epoch}, opt_fn)
-    assert isinstance(sched_fn, torch.optim.lr_scheduler.LambdaLR)
-    assert len(rec_fn) == 1
-    assert "eval()" not in str(rec_fn[0].message)
-    assert "trusted inputs" not in str(rec_fn[0].message)
-
-    opt_list = torch.optim.SGD(model.parameters(), lr=1.0e-3)
-    with pytest.warns(FutureWarning, match=r"1\.6\.0") as rec_list:
-        sched_list = get_lambda_lr({"lr_lambda": [lambda epoch: 0.95**epoch]}, opt_list)
-    assert isinstance(sched_list, torch.optim.lr_scheduler.LambdaLR)
-    assert len(rec_list) == 1
-    assert "eval()" not in str(rec_list[0].message)
-    assert "trusted inputs" not in str(rec_list[0].message)
-
-
-def test_get_lambda_lr_does_not_eval_list_of_strings() -> None:
-    model = torch.nn.Linear(2, 1)
-    optimizer = torch.optim.SGD(model.parameters(), lr=1.0e-3)
-
-    with pytest.warns(FutureWarning, match=r"1\.6\.0") as record:
-        with pytest.raises((TypeError, ValueError)):
-            get_lambda_lr({"lr_lambda": ["lambda epoch: 0.95 ** epoch"]}, optimizer)
-
-    assert len(record) == 1
-    message = str(record[0].message)
-    assert "eval()" not in message
-    assert "trusted inputs" not in message
-
-
-def test_get_lambda_lr_warns_before_missing_key_error() -> None:
-    model = torch.nn.Linear(2, 1)
-    optimizer = torch.optim.SGD(model.parameters(), lr=1.0e-3)
-
-    with pytest.warns(FutureWarning, match=r"1\.6\.0") as record:
-        with pytest.raises(KeyError, match="lr_lambda"):
-            get_lambda_lr({}, optimizer)
-
-    assert len(record) == 1
-    message = str(record[0].message)
-    assert "eval()" not in message
-    assert "trusted inputs" not in message
-
-
-def test_get_lambda_lr_warning_mentions_standard_expr() -> None:
-    model = torch.nn.Linear(2, 1)
-    optimizer = torch.optim.SGD(model.parameters(), lr=1.0e-3)
-
-    with pytest.warns(FutureWarning, match=r"1\.6\.0") as record:
-        with pytest.raises(KeyError, match="lr_lambda"):
-            get_lambda_lr({}, optimizer)
-
-    message = str(record[0].message)
-    assert "scheduler 'expr'" in message
-    assert "T_max" in message
-
-
-def test_get_lambda_lr_does_not_persist_expr_and_preserves_live_restore_descriptor() -> None:
-    from qqtools.plugins.qpipeline.runner.runner_utils.optim_setup import build_standard_restore_scheduler_descriptor
-
-    def _make_wrapped(expr: str) -> qWarmupScheduler:
-        opt = _make_sgd((1.0,))
-        with pytest.warns(FutureWarning, match=r"1\.6\.0"):
-            main = get_lambda_lr({"lr_lambda": expr}, opt)
-        return qWarmupScheduler(opt, warmup_steps=0, warmup_factor=1.0, main_scheduler=main)
-
-    saved = _make_wrapped("lambda s: 1.0")
-    assert not hasattr(saved.main_scheduler, "_qqtools_lr_lambda_expr")
-    ckpt_state = saved.state_dict()
-    assert "_qqtools_lr_lambda_expr" not in ckpt_state["main"]
-
-    sched_a = _make_wrapped("lambda s: 0.5 ** s")
-    sched_b = _make_wrapped("lambda s: 0.9 ** s")
-    assert build_standard_restore_scheduler_descriptor(sched_a) != build_standard_restore_scheduler_descriptor(sched_b)
-
-    sched_a.load_state_dict(ckpt_state)
-    sched_b.load_state_dict(ckpt_state)
-    assert build_standard_restore_scheduler_descriptor(sched_a) != build_standard_restore_scheduler_descriptor(sched_b)
 
 
 def _make_sgd(lrs=(1.0,)):
@@ -367,28 +261,6 @@ def test_qwarmup_scheduler_wraps_safe_expr_lr(step_on: str) -> None:
         assert wrapped2.main_scheduler.state_dict() == before_main
         assert wrapped2.main_scheduler.T_max == 4
 
-    # re_init resets base_lr and last_epoch (and emits QQTOOLS-COMPAT-0044 FutureWarning)
-    with pytest.warns(FutureWarning, match=r"1\.6\.0") as re_init_rec:
-        wrapped2.re_init(0.25)
-    assert len(re_init_rec) == 1
-    assert main2.base_lrs == [0.25]
-    assert main2.last_epoch == 0
-    assert opt2.param_groups[0]["lr"] == pytest.approx(0.25)
-
-
-def test_qwarmup_re_init_safe_expr_lr_rejects_scaled_overflow() -> None:
-    optimizer = _make_sgd((0.5,))
-    main = qSafeExprLR(optimizer, expr="1 + u", T_max=4)
-    wrapped = qWarmupScheduler(optimizer, warmup_steps=1, warmup_factor=0.5, main_scheduler=main)
-    before_base_lrs = list(main.base_lrs)
-    before_last_epoch = main.last_epoch
-    with pytest.warns(FutureWarning, match=r"1\.6\.0") as re_init_rec:
-        with pytest.raises(ValueError, match="optim.scheduler_params.expr"):
-            wrapped.re_init(1e308)
-    assert len(re_init_rec) == 1
-    assert main.base_lrs == before_base_lrs
-    assert main.last_epoch == before_last_epoch
-
 
 @pytest.mark.parametrize(("expr", "post_warmup_lr"), [("u", 0.25), ("2 - u", 1.75)])
 def test_qwarmup_safe_expr_lr_preserves_base_lr_and_resumes_mid_warmup(expr: str, post_warmup_lr: float) -> None:
@@ -412,10 +284,6 @@ def test_qwarmup_safe_expr_lr_preserves_base_lr_and_resumes_mid_warmup(expr: str
     wrapped.step_after_optimizer_update()
     assert optimizer.param_groups[0]["lr"] == pytest.approx(post_warmup_lr)
     assert wrapped.get_lr() == pytest.approx([post_warmup_lr])
-
-    with pytest.warns(FutureWarning, match=r"1\.6\.0"):
-        wrapped.re_init(0.25)
-    assert wrapped.get_lr() == pytest.approx([optimizer.param_groups[0]["lr"]])
 
     opt2 = _make_sgd((1.0,))
     main2 = qSafeExprLR(opt2, expr=expr, T_max=4)
@@ -546,12 +414,6 @@ def test_qwarmup_lr_getters_consistent_across_lifecycle(kind: str) -> None:
     else:
         sched.step_after_optimizer_update()
     _assert_getters_match()
-
-    if not kind.startswith("disabled") and kind != "plateau":
-        with pytest.warns(FutureWarning, match=r"1\.6\.0") as rec:
-            sched.re_init(2.0e-3)
-        assert len(rec) == 1
-        _assert_getters_match()
 
 
 def test_warmup_factor_validation_active_vs_inactive() -> None:
@@ -752,8 +614,7 @@ def test_qwarmup_native_state_dict_validation_and_legacy_compat() -> None:
     assert sched3.state_dict()["current_step"] == 1
 
 
-def test_deprecation_warnings_for_re_init_and_null_helpers(recwarn) -> None:
-    # 1. Disabled prepare_scheduler emits 0 warnings and binds to real optimizer
+def test_disabled_prepare_scheduler_binds_to_real_optimizer(recwarn) -> None:
     opt = _make_sgd((1.0e-3,))
     disabled = prepare_scheduler(
         qt.qDict({"optim": qt.qDict({"scheduler": None, "scheduler_params": None, "warmup_params": None})}), opt
@@ -762,32 +623,3 @@ def test_deprecation_warnings_for_re_init_and_null_helpers(recwarn) -> None:
     assert disabled.main_scheduler is None
     assert disabled.get_lr() == pytest.approx([1.0e-3])
     assert len(recwarn) == 0
-
-    # 2. build_null_scheduler emits exactly 1 FutureWarning (QQTOOLS-COMPAT-0045)
-    with pytest.warns(FutureWarning, match=r"1\.6\.0") as null_rec:
-        null_sched = build_null_scheduler()
-    assert len(null_rec) == 1
-    assert isinstance(null_sched.optimizer, NullOptimizer)
-    assert null_sched.warmup_steps == -1
-    assert null_sched.main_scheduler is None
-
-    # 3. Direct NullOptimizer() emits exactly 1 FutureWarning (QQTOOLS-COMPAT-0045)
-    with pytest.warns(FutureWarning, match=r"1\.6\.0") as opt_rec:
-        null_opt = NullOptimizer()
-    assert len(opt_rec) == 1
-    assert null_opt.param_groups == []
-
-    # 4. re_init() emits exactly 1 FutureWarning even on failing calls (plateau and disabled)
-    opt_p = _make_sgd((1.0e-3,))
-    sched_p = qWarmupScheduler(
-        opt_p, warmup_steps=0, warmup_factor=1.0, main_scheduler=get_reduce_lr_on_plateau({}, opt_p)
-    )
-    with pytest.warns(FutureWarning, match=r"1\.6\.0") as p_rec:
-        with pytest.raises(AttributeError):
-            sched_p.re_init(1.0e-4)
-    assert len(p_rec) == 1
-
-    with pytest.warns(FutureWarning, match=r"1\.6\.0") as d_rec:
-        with pytest.raises(AttributeError):
-            disabled.re_init(1.0e-4)
-    assert len(d_rec) == 1

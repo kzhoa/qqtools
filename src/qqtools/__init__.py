@@ -111,12 +111,6 @@ lazy_export(".config.fetch.gdown", "download_from_gdrive_sharelink")
 
 
 def __getattr__(name):
-    if name == "softmax":  # QQTOOLS-COMPAT-0040
-        module = importlib.import_module(".torch.qscatter", __name__)
-        value = module.softmax
-        setattr(sys.modules[__name__], name, value)
-        return value
-
     try:
         module_name, object_name = _lazy_exports[name]
     except KeyError:

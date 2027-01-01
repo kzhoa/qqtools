@@ -55,9 +55,6 @@ class SchedulerParamsConfig:
     min_lr: float = 0.0
     target: Optional[str] = None
 
-    # Lambda LR
-    lr_lambda: Optional[str] = None
-
     # Safe Expr LR
     expr: Optional[str] = None
 

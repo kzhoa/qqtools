@@ -30,8 +30,6 @@ from .qsubview import (
     qSubView,
 )
 
-_LOAD_DATA_WARNED_CLASSES: set[type] = set()
-
 lmdb = LazyImport("lmdb")
 
 __all__ = [
@@ -840,18 +838,6 @@ class qDictDataset(torch.utils.data.Dataset, ABC):
                 loaded = self.load_data()
                 if loaded is not None:
                     self.data_list = loaded
-            elif type(self) is not qDictDataset and not qt.is_override(self, "get", qDictDataset):
-                cls = type(self)
-                if cls not in _LOAD_DATA_WARNED_CLASSES:  # QQTOOLS-COMPAT-0034
-                    _LOAD_DATA_WARNED_CLASSES.add(cls)
-                    warnings.warn(
-                        f"{cls.__name__} initializes data_list without overriding load_data() or get(). "
-                        "Override load_data(self) -> list[dict] | None for qSubView materialization; "
-                        "direct post-super().__init__ loading without load_data() is deprecated and "
-                        "scheduled for removal in 1.6.0.",
-                        FutureWarning,
-                        stacklevel=2,
-                    )
 
     def load_data(self) -> list[dict] | None:
         """Optional lifecycle hook returning full data_list. Skipped on materialized subview hits."""

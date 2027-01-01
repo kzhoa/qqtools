@@ -16,6 +16,7 @@ import torch.nn as nn
 import qqtools as qt
 from qqtools.plugins.qpipeline.entry_utils.optimizer import prepare_optimizer
 from qqtools.plugins.qpipeline.entry_utils.qema import qEMA
+from qqtools.plugins.qpipeline.entry_utils.scheduler import qWarmupScheduler
 from qqtools.plugins.qpipeline.runner.runner import train_runner
 from qqtools.plugins.qpipeline.runner.runner_utils.ckp_manager import CheckpointManager
 from qqtools.plugins.qpipeline.runner.runner_utils.types import RunningState
@@ -714,19 +715,10 @@ def test_closing_review_v2_scheduler_save_restore_and_tuple_guards(tmp_path):
     assert torch.equal(tgt_m3.fc1.weight.detach(), w_before3)
 
     # 3. Scheduler-family mismatch (StepLR checkpoint -> configured LambdaLR) rejects BEFORE mutating model.
-    with pytest.warns(FutureWarning, match="deprecated"):
-        lambda_args = qt.qDict(
-            {
-                "optim": {
-                    "optimizer": "hybrid_muon",
-                    "optimizer_params": {"lr": 1e-2},
-                    "scheduler": "lambda",
-                    "scheduler_params": {"lr_lambda": lambda epoch: 0.5**epoch},
-                }
-            }
-        )
-        tgt_m_lam, tgt_opt_lam = _make_model_and_opt()
-        tgt_lam = prepare_scheduler(lambda_args, tgt_opt_lam)
+    tgt_m_lam, tgt_opt_lam = _make_model_and_opt()
+    tgt_lam = qWarmupScheduler(
+        tgt_opt_lam, 0, 1.0, torch.optim.lr_scheduler.LambdaLR(tgt_opt_lam, lr_lambda=lambda epoch: 0.5**epoch)
+    )
     w_before_lam = tgt_m_lam.fc1.weight.detach().clone()
     with pytest.raises(ValueError, match="lr_lambdas"):
         mgr.load(str(step_ckp), torch.device("cpu"), tgt_m_lam, _VectorTask(), optimizer=tgt_opt_lam, scheduler=tgt_lam)
@@ -741,8 +733,9 @@ def test_closing_review_v2_scheduler_save_restore_and_tuple_guards(tmp_path):
     )
     m_nat_tgt = _HybridModel()
     opt_nat_tgt = torch.optim.AdamW(m_nat_tgt.parameters(), lr=1e-2)
-    with pytest.warns(FutureWarning, match="deprecated"):
-        sched_nat_lam = prepare_scheduler(lambda_args, opt_nat_tgt)
+    sched_nat_lam = qWarmupScheduler(
+        opt_nat_tgt, 0, 1.0, torch.optim.lr_scheduler.LambdaLR(opt_nat_tgt, lr_lambda=lambda epoch: 0.5**epoch)
+    )
     w_nat_before = m_nat_tgt.fc1.weight.detach().clone()
     with pytest.raises(ValueError, match="lr_lambdas"):
         mgr.load(
@@ -845,7 +838,7 @@ def test_closing_review_v3_recovery_clocks_binding_expectations_and_schedulers(t
         ParamGroupLayout,
         compile_optim_phase_plan,
     )
-    from qqtools.plugins.qpipeline.entry_utils.scheduler import prepare_scheduler, qWarmupScheduler
+    from qqtools.plugins.qpipeline.entry_utils.scheduler import qWarmupScheduler
     from qqtools.plugins.qpipeline.runner.runner_utils.ckp_manager import (
         CheckpointManager,
         CheckpointPlugin,

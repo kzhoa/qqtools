@@ -127,7 +127,6 @@ def test_qpipeline_fit_works_when_init_for_train_bypassed(
     pipe.model = Mock()
     pipe.task = Mock()
     pipe.loss_fn = Mock()
-    pipe.extra_ckp_caches = {}
     pipe.ema_model = Mock() if has_ema_model else None
     pipe.logger = Mock()
 

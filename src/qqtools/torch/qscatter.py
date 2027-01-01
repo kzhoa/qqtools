@@ -5,7 +5,6 @@ Atomic scatter operators and thin `scatter` dispatcher.
 # a `torch.compile`-friendly style as PyTorch 2.x is phasing out TorchScript.
 """
 
-import warnings
 from dataclasses import dataclass
 from typing import Literal, Optional
 
@@ -24,7 +23,6 @@ __all__ = [
     "scatter_prod",
     "scatter_softmax",
     "scatter_sum",
-    "softmax",  # QQTOOLS-COMPAT-0040
 ]
 
 
@@ -234,23 +232,6 @@ def scatter_softmax(
     out_sum = out_sum.index_select(dim, index)
     res = out / out_sum
     return res.to(orig_dtype) if work_src is not src else res
-
-
-def softmax(  # QQTOOLS-COMPAT-0040
-    src: Tensor,
-    index: Tensor,
-    dim: int = 0,
-    dim_size: Optional[int] = None,
-) -> Tensor:
-    """Deprecated alias for :func:`scatter_softmax` (removed in 1.6.0)."""
-    if not torch.compiler.is_compiling():
-        warnings.warn(
-            "`qqtools.softmax` / `qqtools.torch.qscatter.softmax` is deprecated and will be removed in 1.6.0; "
-            "use `qqtools.scatter_softmax` instead.",
-            FutureWarning,
-            stacklevel=2,
-        )
-    return scatter_softmax(src, index, dim=dim, dim_size=dim_size)
 
 
 def padded_softmax(

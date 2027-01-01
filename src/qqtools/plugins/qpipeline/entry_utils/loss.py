@@ -1,15 +1,14 @@
-import sys
 import warnings
 from collections.abc import Mapping
 from copy import copy
-from typing import Dict, Optional
+from typing import Dict
 
 import torch
 import torch.nn.functional as F
 
 from qqtools import qdist
 
-from .._loss_catalog import is_composite_loss_name, resolve_leaf_loss_name, validate_loss_params
+from .._loss_catalog import resolve_leaf_loss_name, validate_loss_params
 
 
 class DDPMeanReducedLoss(torch.nn.Module):
@@ -24,32 +23,22 @@ class DDPMeanReducedLoss(torch.nn.Module):
         self,
         input: torch.Tensor,
         target: torch.Tensor,
-        natoms: Optional[torch.Tensor] = None,
-        batch_size: Optional[int] = None,
     ):
         """
         # assume input to be (bz*nAtoms, ...)
         """
-        if natoms is not None or batch_size is not None:
-            _warn_legacy_denominator()
         # zero out nans, if any
         found_nans_or_infs = not torch.all(input.isfinite())
         if found_nans_or_infs is True:
             warnings.warn("Found nans while computing loss")
             input = torch.nan_to_num(input, nan=0.0)
 
-        if natoms is None:
-            loss = self.loss_fn(input, target)
-        else:  # atom-wise loss
-            loss = self.loss_fn(input, target, natoms)
+        loss = self.loss_fn(input, target)
         if self.reduction == "mean":
-            if batch_size is not None:
-                num_samples = batch_size
-            else:
-                # (bz*nAtoms, ...)
-                # qq: if it's (bz,nA), there would be a mistake
-                assert input.dim() <= 2
-                num_samples = input.shape[0]
+            # (bz*nAtoms, ...)
+            # qq: if it's (bz,nA), there would be a mistake
+            assert input.dim() <= 2
+            num_samples = input.shape[0]
             if self.local_mean:
                 if num_samples == 0:
                     return loss * 0.0
@@ -162,65 +151,6 @@ def parse_loss_name(loss_name, dpp=False, *, loss_params=None):
     return _build_loss(loss_name, dpp=dpp, loss_params=loss_params)
 
 
-# === composite (frozen & deprecated; removal in 1.6.0) ===
-
-
-_INTERNAL_WARNING_MODULES = frozenset(
-    {
-        __name__,
-        "qqtools.qimport",
-        "qqtools.plugins.qpipeline.qpipeline",
-        "qqtools.plugins.qpipeline.entry",
-    }
-)
-
-
-def _warn_deprecated_comboloss(source: str) -> None:  # QQTOOLS-COMPAT-0049
-    frame = sys._getframe(1)
-    stacklevel = 2
-    while frame is not None and frame.f_globals.get("__name__") in _INTERNAL_WARNING_MODULES:
-        frame = frame.f_back
-        stacklevel += 1
-    warnings.warn(
-        f"{source} is deprecated and frozen, and will be removed in 1.6.0; "
-        "use multi-head dict optim.loss (with per-head params if needed) and combine/weight heads in task.batch_loss.",
-        FutureWarning,
-        stacklevel=stacklevel,
-    )
-
-
-class ComboLoss(torch.nn.Module):
-    def __init__(self, loss_fns: dict, loss_weights: dict, *, _emit_warning: bool = True):
-        if _emit_warning:
-            _warn_deprecated_comboloss("ComboLoss")  # QQTOOLS-COMPAT-0049
-        super().__init__()
-        assert loss_fns, "loss_fns must not be empty"
-        self.loss_fns = torch.nn.ModuleDict(loss_fns)
-        self.loss_weights = loss_weights
-
-    def forward(
-        self,
-        input_dict: dict,
-        target_dict: dict,
-        **kwargs,
-    ):
-        if kwargs:  # QQTOOLS-COMPAT-0048
-            warnings.warn(
-                "ComboLoss.forward(**kwargs) is deprecated and will be removed in 1.6.0. "
-                "Return a local mean and its effective count from the task.",
-                FutureWarning,
-                stacklevel=2,
-            )
-        total_loss = 0.0
-        for lname, loss_fn in self.loss_fns.items():
-            weight = self.loss_weights.get(lname, 1.0)
-            input_tensor = input_dict[lname]
-            target_tensor = target_dict[lname]
-            loss = loss_fn(input_tensor, target_tensor, **kwargs)
-            total_loss += weight * loss
-        return total_loss
-
-
 def _parse_dict_head_entry(key: str, entry, ddp: bool) -> torch.nn.Module:
     entry_path = f"optim.loss.{key}"
     if isinstance(entry, str):
@@ -246,34 +176,12 @@ def _parse_dict_head_entry(key: str, entry, ddp: bool) -> torch.nn.Module:
     raise TypeError(f"{entry_path} must be a loss name string or mapping, got {type(entry).__name__}.")
 
 
-def parse_comboloss_params(loss_params, ddp=False, *, _emit_warning: bool = True):
-    if _emit_warning:
-        _warn_deprecated_comboloss("parse_comboloss_params()")  # QQTOOLS-COMPAT-0049
-    loss_fns = {}
-    loss_weights = {}
-    for key, v in loss_params.items():
-        if isinstance(v, list) and len(v) == 2:
-            loss_name, weight = v
-        else:
-            loss_name = v
-            weight = 1.0
-        loss_fns[key] = parse_loss_name(loss_name, ddp)
-        loss_weights[key] = weight
-
-    return ComboLoss(loss_fns, loss_weights, _emit_warning=False)
-
-
 def prepare_loss(args):
     ddp = bool(_get_field(args, "distributed", False))
     optim = _get_field(args, "optim", None)
     loss = _get_field(optim, "loss", None)
     loss_params = _get_field(optim, "loss_params", None)
     if isinstance(loss, str):
-        if is_composite_loss_name(loss):
-            _warn_deprecated_comboloss(f"optim.loss={loss!r}")  # QQTOOLS-COMPAT-0049
-            if loss_params is None:
-                raise ValueError("optim.loss_params is required when optim.loss is 'comboloss'.")
-            return parse_comboloss_params(loss_params, ddp, _emit_warning=False)
         return parse_loss_name(loss, ddp, loss_params=loss_params)
     if isinstance(loss, Mapping):
         if not loss:
@@ -292,15 +200,6 @@ def prepare_loss(args):
                 )
         return {k: _parse_dict_head_entry(k, v, ddp) for k, v in loss.items()}
     raise TypeError(f"Unknown loss type: {type(loss)}")
-
-
-def _warn_legacy_denominator() -> None:  # QQTOOLS-COMPAT-0047
-    warnings.warn(
-        "DDPMeanReducedLoss.forward(natoms, batch_size) is deprecated and will be removed in 1.6.0. "
-        "Return a local mean and its effective count from the task.",
-        FutureWarning,
-        stacklevel=3,
-    )
 
 
 def _promote_for_reduction(tensor: torch.Tensor) -> torch.Tensor:
@@ -339,37 +238,12 @@ class _LocalFocalMean(_LocalMean):
         return super().forward(inputs, targets)
 
 
-class _LocalDDPMean(_LocalMean):
-    def forward(
-        self,
-        input: torch.Tensor,
-        target: torch.Tensor,
-        natoms: Optional[torch.Tensor] = None,
-        batch_size: Optional[int] = None,
-    ) -> torch.Tensor:
-        if natoms is None and batch_size is None:
-            return super().forward(input, target)
-        _warn_legacy_denominator()  # QQTOOLS-COMPAT-0047
-        input = _promote_for_reduction(input)
-        target = _promote_for_reduction(target)
-        total = self.total(input, target) if natoms is None else self.total(input, target, natoms)
-        count = input.shape[0] if batch_size is None else batch_size
-        return total * 0.0 if count == 0 else total / count
-
-
 def bind_training_loss(loss_fn, *, distributed: bool):
     """Adapt known losses to rank-local means without changing caller-owned modules."""
-    if isinstance(loss_fn, (ComboLoss, dict)):
-        children = loss_fn.loss_fns if isinstance(loss_fn, ComboLoss) else loss_fn
-        rebound = {key: bind_training_loss(child, distributed=distributed) for key, child in children.items()}
-        if all(rebound[key] is children[key] for key in rebound):
+    if isinstance(loss_fn, dict):
+        rebound = {key: bind_training_loss(child, distributed=distributed) for key, child in loss_fn.items()}
+        if all(rebound[key] is loss_fn[key] for key in rebound):
             return loss_fn
-        if isinstance(loss_fn, ComboLoss):
-            # Preserve subclass forward logic while replacing only the child registry.
-            bound = copy(loss_fn)
-            bound._modules = loss_fn._modules.copy()
-            bound.loss_fns = torch.nn.ModuleDict(rebound)
-            return bound
         return rebound
 
     if type(loss_fn) is RMSELoss:
@@ -389,7 +263,7 @@ def bind_training_loss(loss_fn, *, distributed: bool):
             raise ValueError(
                 "Cannot adapt DDPMeanReducedLoss safely. Provide a local mean and its effective count from the task."
             )
-        return _LocalDDPMean(child)
+        return _LocalMean(child)
     if type(child) is FocalLoss and child.reduction == "mean":
         return _LocalFocalMean(child)
     if supported and child.reduction == "mean":

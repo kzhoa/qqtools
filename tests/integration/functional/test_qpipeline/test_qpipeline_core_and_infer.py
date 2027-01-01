@@ -789,13 +789,11 @@ def test_qpipeline_fit_forwards_accum_grad_and_ema_auto_offload(
     pipeline.model = Mock()
     pipeline.task = Mock()
     pipeline.loss_fn = Mock()
-    pipeline.extra_ckp_caches = {}
     pipeline.ema_model = Mock()
     pipeline.logger = Mock()
 
     pipeline.fit(use_profiler=True)
 
-    assert "extra_ckp_caches" not in captured_kwargs
     assert captured_kwargs["accum_grad"] == 4
     assert captured_kwargs["run_mode"] == "step"
     assert captured_kwargs["max_steps"] == 12
@@ -1172,43 +1170,3 @@ def test_qpipeline_evaluate_once_rejects_invalid_stage_before_loader_resolution(
         with pytest.raises(ValueError, match="Unsupported evaluation stage"):
             pipeline.evaluate_once(stage=bad_stage)
     assert not [w for w in caught if "[qPipeline]No dataloader provided" in str(w.message)]
-
-
-# QQTOOLS-COMPAT-0046
-def test_retired_extra_ckp_caches_surfaces_fail_fast_with_migration_guidance(
-    monkeypatch, tmp_path, base_args, tiny_task, tiny_model
-):
-    import qqtools.plugins.qpipeline as qpipeline_pkg
-    from qqtools.plugins.qpipeline.runner.runner import train_runner
-
-    assert not hasattr(qpipeline_pkg, "middleware_extra_ckp_caches")
-
-    args = base_args.copy()
-    args.log_dir = str(tmp_path / "retired_extra_ckp_caches")
-    args.optim = qt.qDict({"loss": "mse"})
-    pipeline_cls = create_pipeline_class(lambda _args: tiny_model, lambda _args: tiny_task)
-    pipeline = pipeline_cls(args)
-
-    with pytest.raises(RuntimeError, match=r"1\.6\.0.*state_dict\(\).*task_state_dict"):
-        pipeline.regist_extra_ckp_caches({"norm_factor": (0.0, 1.0)})
-
-    monkeypatch.setattr(
-        qpipeline_module,
-        "train_runner",
-        Mock(side_effect=AssertionError("train_runner must not be called when extra_ckp_caches is populated")),
-    )
-    pipeline.extra_ckp_caches["norm_factor"] = (0.0, 1.0)
-    with pytest.raises(RuntimeError, match=r"1\.6\.0.*state_dict\(\).*task_state_dict"):
-        pipeline.fit()
-
-    for bad_caches in ({"norm_factor": (0.0, 1.0)}, {}):
-        with pytest.raises(RuntimeError, match=r"1\.6\.0.*state_dict\(\).*task_state_dict"):
-            train_runner(
-                model=tiny_model,
-                task=tiny_task,
-                loss_fn=torch.nn.MSELoss(),
-                args=args,
-                max_epochs=1,
-                save_dir=str(tmp_path / "runner_fail"),
-                extra_ckp_caches=bad_caches,
-            )

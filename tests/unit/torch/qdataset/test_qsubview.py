@@ -1,4 +1,3 @@
-# QQTOOLS-COMPAT-0034
 from __future__ import annotations
 
 import json
@@ -133,15 +132,6 @@ class _LoadDataDictDataset(qDictDataset):
     def load_data(self):
         type(self).load_calls += 1
         return torch.load(self.processed_paths[0], weights_only=False)
-
-
-class _LegacyDictDatasetNoLoadData(qDictDataset):
-    @property
-    def processed_file_names(self):
-        return ["items.pt"]
-
-    def process(self):
-        torch.save([{"sid": i} for i in range(6)], self.processed_paths[0])
 
 
 class _CustomInitDictDataset(qDictDataset):
@@ -535,7 +525,7 @@ def test_legacy_regression_readonly_root_and_leftover_rewrite_isolation(lmdb_roo
         ro_root.chmod(0o755)
 
 
-def test_qdictdataset_load_data_cache_hit_offline_and_future_warning(tmp_path: Path):
+def test_qdictdataset_load_data_cache_hit_and_offline_reload(tmp_path: Path):
     _LoadDataDictDataset.load_calls = 0
     full = _LoadDataDictDataset(root=tmp_path)
     assert _LoadDataDictDataset.load_calls == 1
@@ -563,16 +553,6 @@ def test_qdictdataset_load_data_cache_hit_offline_and_future_warning(tmp_path: P
     # Plain qDictDataset offline reload
     plain_offline = qDictDataset.from_subview("dsub", root=tmp_path, materialize=True)
     assert [x["sid"] for x in plain_offline] == [10, 3, 7]
-
-    # One-time FutureWarning per class (# QQTOOLS-COMPAT-0034)
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        _LegacyDictDatasetNoLoadData(root=tmp_path)
-        _LegacyDictDatasetNoLoadData(root=tmp_path)
-    fw = [w for w in caught if issubclass(w.category, FutureWarning)]
-    assert len(fw) == 1
-    assert "load_data()" in str(fw[0].message)
-    assert "1.6.0" in str(fw[0].message)
 
     # Guardrails for get() override & custom __init__ without load_data()
     with pytest.raises(NotImplementedError):

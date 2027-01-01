@@ -157,7 +157,7 @@ def test_scheduler_schema():
     ]
     scheduler = schema["properties"]["scheduler"]
     standard, pipeline_ref = scheduler["oneOf"]
-    assert standard["enum"] == [None, "", "step", "cosine", "multi_step", "plateau", "expr", "lambda"]
+    assert standard["enum"] == [None, "", "step", "cosine", "multi_step", "plateau", "expr"]
     assert pipeline_ref == {"$ref": "#/definitions/arrow_scheduler"}
     phase_scheduler = schema["properties"]["phases"]["additionalProperties"]["properties"]["scheduler"]
     assert phase_scheduler["oneOf"] == [
@@ -585,9 +585,7 @@ def test_stage_local_dsl_name_collision_rejected_both_orders(order):
         compile_optim_phase_plan({**ROOT, "phases": dict(items)}, effective_budget=10)
 
 
-@pytest.mark.parametrize(
-    "valid_root", [None, "", "step", "cosine", "multi_step", "plateau", "expr", "lambda", "COSINE"]
-)
+@pytest.mark.parametrize("valid_root", [None, "", "step", "cosine", "multi_step", "plateau", "expr", "COSINE"])
 def test_root_scheduler_allowed_with_phases(valid_root):
     cfg = {**ROOT, "scheduler": valid_root, "phases": {"main": {"scheduler": "constant"}}}
     plan = compile_optim_phase_plan(cfg, effective_budget=5)

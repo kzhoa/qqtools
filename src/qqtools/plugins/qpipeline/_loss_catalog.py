@@ -17,8 +17,6 @@ DOMAIN_HINTS: dict[ParamDomain, str] = {
 
 RESERVED_LOSS_PARAM_KEYS: frozenset[str] = frozenset({"reduction", "size_average", "reduce"})
 
-COMPOSITE_ALIASES: tuple[str, ...] = ("comboloss", "combo_loss", "composite", "combination")
-
 
 @dataclass(frozen=True, slots=True)
 class LossParamSpec:
@@ -65,16 +63,10 @@ ALIAS_TO_CANONICAL: dict[str, str] = {
 }
 
 
-def is_composite_loss_name(loss_name: object) -> bool:
-    return isinstance(loss_name, str) and loss_name.lower() in COMPOSITE_ALIASES
-
-
 def resolve_leaf_loss_name(loss_name: object, *, path: str = "optim.loss") -> str:
     if not isinstance(loss_name, str):
         raise TypeError(f"{path} must be a string loss name, got {type(loss_name).__name__}")
     normalized = loss_name.lower()
-    if normalized in COMPOSITE_ALIASES:
-        raise ValueError(f"{path} cannot nest composite loss {loss_name!r}; use an atomic built-in loss name.")
     canonical = ALIAS_TO_CANONICAL.get(normalized)
     if canonical is None:
         raise NotImplementedError(f"Unknown loss function name: {loss_name}")

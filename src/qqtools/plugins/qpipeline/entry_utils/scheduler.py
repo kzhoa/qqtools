@@ -1,6 +1,4 @@
 import math
-import warnings
-import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Union
@@ -165,7 +163,7 @@ class SchedulerConfig:
     """Configuration for scheduler with optional warmup.
 
     Attributes:
-        name: Scheduler name. Supported values: 'cosine', 'step', 'multi_step', 'plateau', 'lambda', 'expr'.
+        name: Scheduler name. Supported values: 'cosine', 'step', 'multi_step', 'plateau', 'expr'.
 
         params: Dictionary of scheduler-specific parameters. Structure depends on the scheduler:
             - 'cosine' (CosineAnnealingLR):
@@ -185,9 +183,6 @@ class SchedulerConfig:
                 patience: Number of checks with no improvement after which lr will be reduced.
                 mode: One of {'min', 'max'}. Default: 'min'.
                 min_lr: A threshold value for learning rate (default: 0).
-
-            - 'lambda' (LambdaLR):
-                lr_lambda: Function or list of functions computing multiplicative factor given epoch.
 
             - 'expr' (qSafeExprLR):
                 expr: Safe normalized curve expression in u in [0, 1].
@@ -264,7 +259,6 @@ CANONICAL_SCHEDULER_NAMES: Dict[str, str] = {
     "cosine": "CosineAnnealingLR",
     "step": "StepLR",
     "plateau": "ReduceLROnPlateau",
-    "lambda": "LambdaLR",
     "multi_step": "MultiStepLR",
     "expr": "qSafeExprLR",
 }
@@ -463,61 +457,6 @@ def get_reduce_lr_on_plateau(scheduler_params: dict, optimizer: Optimizer) -> Re
     )
 
 
-_LAMBDA_LR_EXPRS: weakref.WeakKeyDictionary[LambdaLR, str] = weakref.WeakKeyDictionary()
-
-
-def get_lambda_lr_expr(scheduler: object) -> str | None:
-    """Return the live string expression attached to a ``get_lambda_lr()`` scheduler."""
-    try:
-        return _LAMBDA_LR_EXPRS.get(scheduler)  # type: ignore[arg-type]
-    except TypeError:
-        return None
-
-
-def get_lambda_lr(scheduler_params: dict, optimizer: Optimizer) -> LambdaLR:
-    """
-    Create a LambdaLR scheduler with specified parameters.
-
-    Deprecated: scheduled for removal in 1.6.0. Use ``optim.phases`` with
-    ``scheduler: 'expr'`` for fixed-budget curves, or pass a pre-built PyTorch
-    ``LambdaLR`` via ``qWarmupScheduler`` to ``train_runner()``.
-
-    Args:
-        scheduler_params: Configuration dict with required keys:
-            - lr_lambda: Function or list of functions which computes a multiplicative factor
-              given an integer parameter epoch.
-        optimizer: The optimizer instance to be scheduled.
-
-    Returns:
-        A configured LambdaLR scheduler instance.
-    """
-    missing = object()
-    lr_lambda = scheduler_params.get("lr_lambda", missing)
-    is_str = isinstance(lr_lambda, str)
-    message = (
-        "scheduler: 'lambda' (get_lambda_lr) is deprecated and will be removed in 1.6.0; "
-        "use standard-mode scheduler 'expr' (with T_max), optim.phases scheduler 'expr' "
-        "for fixed-budget curves, or pass a pre-built PyTorch LambdaLR via qWarmupScheduler to train_runner()."
-    )
-    if is_str:
-        message += " String lr_lambda executes arbitrary Python via eval() and must only be used with trusted inputs."
-    warnings.warn(message, FutureWarning, stacklevel=2)  # QQTOOLS-COMPAT-0043
-    if lr_lambda is missing:
-        raise KeyError("lr_lambda")
-    raw_expr: str | None = None
-    if is_str:
-        raw_expr = lr_lambda
-        try:
-            lr_lambda = eval(lr_lambda)
-        except Exception as e:
-            raise ValueError(f"Failed to evaluate lr_lambda string '{lr_lambda}': {e}")
-
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
-    if raw_expr is not None:
-        _LAMBDA_LR_EXPRS[scheduler] = raw_expr
-    return scheduler
-
-
 def get_expr_lr(scheduler_params: dict, optimizer: Optimizer) -> qSafeExprLR:
     """Create a qSafeExprLR scheduler for normalized curve expressions."""
     allowed = {"expr", "T_max"}
@@ -536,7 +475,6 @@ SCHEDULER_GETTERS: Dict[str, callable] = {
     "step": get_step_lr,
     "multi_step": get_multi_step_lr,
     "plateau": get_reduce_lr_on_plateau,
-    "lambda": get_lambda_lr,
     "expr": get_expr_lr,
 }
 
@@ -661,57 +599,6 @@ def prepare_scheduler(args: qt.qDict, optimizer: Optimizer, batches_per_epoch: i
         main_scheduler,
         step_on=resolved_step_on,
     )
-
-
-def build_null_scheduler() -> LRScheduler:
-    """
-    Create a null scheduler (no learning rate adjustment).
-
-    Deprecated: scheduled for removal in 1.6.0. Bind ``qWarmupScheduler`` to the
-    real optimizer with ``main_scheduler=None`` or leave ``optim.scheduler`` unset.
-
-    Returns:
-        A qWarmupScheduler instance that performs no scheduling operations.
-    """
-    warnings.warn(
-        "build_null_scheduler() is deprecated and will be removed in 1.6.0; "
-        "use qWarmupScheduler(optimizer, warmup_steps=0, warmup_factor=1.0, main_scheduler=None) "
-        "or leave optim.scheduler unset.",
-        FutureWarning,
-        stacklevel=2,
-    )  # QQTOOLS-COMPAT-0045
-    optimizer = NullOptimizer(_emit_warning=False)
-    return qWarmupScheduler(optimizer, warmup_steps=-1, warmup_factor=0.0, main_scheduler=None)
-
-
-class NullOptimizer(Optimizer, DoNothing):
-    """
-    A no-op optimizer for null scheduler scenarios.
-
-    Deprecated: scheduled for removal in 1.6.0. Bind ``qWarmupScheduler`` to the
-    real optimizer with ``main_scheduler=None`` instead.
-    """
-
-    def __init__(self, *args, _emit_warning: bool = True, **kwargs) -> None:
-        """Initialize NullOptimizer with empty parameter groups."""
-        if _emit_warning:
-            warnings.warn(
-                "NullOptimizer is deprecated and will be removed in 1.6.0; "
-                "bind qWarmupScheduler to the real optimizer with main_scheduler=None instead.",
-                FutureWarning,
-                stacklevel=2,
-            )  # QQTOOLS-COMPAT-0045
-        self.param_groups: List[Dict] = []
-        self.defaults: Dict = {}
-
-    def step(self, closure=None) -> None:
-        """
-        Perform a no-op optimization step.
-
-        Args:
-            closure: Optional closure (ignored).
-        """
-        pass
 
 
 def _check_finite_non_negative_lrs(
@@ -1352,28 +1239,3 @@ class qWarmupScheduler(LRScheduler):
 
         self.current_step = current_step
         self.step_on = resolved_step_on
-
-    def re_init(self, lr: float) -> None:
-        """
-        Reinitialize the main scheduler with a new base learning rate.
-
-        Deprecated: scheduled for removal in 1.6.0. Use ``optim.phases`` for
-        multi-phase learning rate schedules or rebuild the scheduler explicitly.
-
-        Args:
-            lr: The new base learning rate.
-        """
-        warnings.warn(
-            "qWarmupScheduler.re_init() is deprecated and will be removed in 1.6.0; "
-            "use optim.phases for multi-phase learning rate schedules or rebuild the scheduler explicitly.",
-            FutureWarning,
-            stacklevel=2,
-        )  # QQTOOLS-COMPAT-0044
-        base_lrs: List[float] = self.main_scheduler.base_lrs
-        new_base_lrs = [lr] * len(base_lrs)
-        if isinstance(self.main_scheduler, qSafeExprLR):
-            _, _, _, f_max = compile_cached_expr(self.main_scheduler.curve_expr)
-            new_base_lrs = self.main_scheduler._validate_base_lrs(new_base_lrs, f_max, "optim.scheduler_params.expr")
-        self.main_scheduler.base_lrs = new_base_lrs
-        self.main_scheduler.last_epoch = -1
-        self.main_scheduler._initial_step()

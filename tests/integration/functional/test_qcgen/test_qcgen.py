@@ -478,13 +478,11 @@ def test_prompt_loss_params_accepts_rmse():
     assert params == {"loss": "rmse"}
 
 
-def test_prompt_loss_params_no_longer_offers_deprecated_comboloss():
-    from qqtools.plugins.qConfigGen.pts.optimizerPt import LOSS_FUNCTIONS, prompt_loss_params
-
-    assert "comboloss" not in LOSS_FUNCTIONS
+def test_prompt_loss_params_retries_unknown_loss():
+    from qqtools.plugins.qConfigGen.pts.optimizerPt import prompt_loss_params
 
     with (
-        mock.patch("qqtools.plugins.qConfigGen.pts.optimizerPt.prompt", side_effect=["comboloss", "rmse"]),
+        mock.patch("qqtools.plugins.qConfigGen.pts.optimizerPt.prompt", side_effect=["unknown_loss", "rmse"]),
         mock.patch("qqtools.plugins.qConfigGen.pts.optimizerPt.print_formatted_text"),
     ):
         params = prompt_loss_params()
@@ -548,7 +546,7 @@ def test_prompt_loss_params_single_parameterized_yaml_roundtrip(tmp_path):
 def test_optim_json_loss_schema_structure_and_draft7_validation():
     import re
 
-    from qqtools.plugins.qpipeline._loss_catalog import COMPOSITE_ALIASES, LEAF_LOSS_NAMES
+    from qqtools.plugins.qpipeline._loss_catalog import LEAF_LOSS_NAMES
 
     optim_schema = _load_optim_schema()
 
@@ -559,46 +557,23 @@ def test_optim_json_loss_schema_structure_and_draft7_validation():
     assert defs["loss_param_object"]["propertyNames"] == {"not": {"enum": ["reduction", "size_average", "reduce"]}}
     assert defs["dict_loss_head"]["oneOf"][1]["additionalProperties"] is False
     assert "weight" not in defs["dict_loss_head"]["oneOf"][1]["properties"]
-    assert "Deprecated" in defs["combo_loss_head"]["description"]
-    assert len(defs["combo_loss_head"]["oneOf"]) == 2
 
     loss_prop = optim_schema["properties"]["loss"]
     assert loss_prop["oneOf"][0] == {"$ref": "#/definitions/loss_name_leaf"}
-    assert loss_prop["oneOf"][1] == {"$ref": "#/definitions/loss_name_composite"}
-    assert loss_prop["oneOf"][2] == {
+    assert loss_prop["oneOf"][1] == {
         "type": "object",
         "minProperties": 1,
         "additionalProperties": {"$ref": "#/definitions/dict_loss_head"},
     }
 
     all_of = optim_schema["allOf"]
-    combo_cond = next(
-        rule
-        for rule in all_of
-        if rule.get("if", {}).get("properties", {}).get("loss") == {"$ref": "#/definitions/loss_name_composite"}
-    )
     dict_cond = next(
         rule for rule in all_of if rule.get("if", {}).get("properties", {}).get("loss") == {"type": "object"}
     )
-    combo_pattern = defs["loss_name_composite"]["pattern"]
     leaf_pattern = defs["loss_name_leaf"]["pattern"]
-    for alias in COMPOSITE_ALIASES:
-        assert re.search(combo_pattern, alias) is not None
-        assert re.search(combo_pattern, alias.upper()) is not None
-        assert re.search(leaf_pattern, alias) is None
     for leaf in LEAF_LOSS_NAMES:
-        assert re.search(combo_pattern, leaf) is None
-        assert re.search(combo_pattern, leaf.upper()) is None
         assert re.search(leaf_pattern, leaf) is not None
         assert re.search(leaf_pattern, leaf.upper()) is not None
-
-    assert combo_cond["then"]["required"] == ["loss_params"]
-    assert combo_cond["then"]["properties"]["loss_params"] == {
-        "type": "object",
-        "minProperties": 1,
-        "additionalProperties": {"$ref": "#/definitions/combo_loss_head"},
-    }
-    assert combo_cond["else"]["properties"]["loss_params"] == {"$ref": "#/definitions/loss_param_object"}
 
     assert dict_cond["if"] == {"properties": {"loss": {"type": "object"}}, "required": ["loss"]}
     assert dict_cond["then"]["properties"]["loss_params"] == {"type": ["object", "null"], "maxProperties": 0}
@@ -618,16 +593,6 @@ def test_optim_json_loss_schema_structure_and_draft7_validation():
         {**base_opt, "loss": "smooth_l1", "loss_params": {"beta": 0.0}},
         {**base_opt, "loss": "ce", "loss_params": {"label_smoothing": 0.1}},
         {**base_opt, "loss": "focal", "loss_params": {"alpha": 0.25, "gamma": 0.0}},
-        {
-            **base_opt,
-            "loss": "ComboLoss",
-            "loss_params": {
-                "energy": ["mse", 1.0],
-                "dipole": "mae",
-                "penalty": ["l1", -0.5],
-                "reduction": ["mse", 0.5],
-            },
-        },
         {
             **base_opt,
             "loss": {"energy": "mse", "force": {"name": "smooth_l1", "params": {"beta": 0.25}}},
@@ -651,12 +616,6 @@ def test_optim_json_loss_schema_structure_and_draft7_validation():
         {**base_opt, "loss": "focal_loss", "loss_params": {"gamma": -0.5}},
         {**base_opt, "loss": "mse", "loss_params": {"reduction": "sum"}},
         {**base_opt, "loss": "mse", "loss_params": {"reduction": 1}},
-        {**base_opt, "loss": "comboloss"},
-        {**base_opt, "loss": "ComboLoss", "loss_params": {}},
-        {**base_opt, "loss": "comboloss", "loss_params": {"energy": ["mse", 1.0, 2.0]}},
-        {**base_opt, "loss": "comboloss", "loss_params": {"energy": ["comboloss", 1.0]}},
-        {**base_opt, "loss": "comboloss", "loss_params": {"force": {"name": "huber", "weight": 0.5}}},
-        {**base_opt, "loss": {"energy": "comboloss"}},
         {**base_opt, "loss": {"force": {"name": "smooth_l1", "weight": 0.5}}},
         {**base_opt, "loss": {"energy": {"name": "mse", "params": {"delta": 1}}}},
         {**base_opt, "loss": {"energy": {"name": "huber", "params": {"delta": 0}}}},
@@ -846,21 +805,12 @@ def test_early_stop_enabled_schema():
     assert schema["else"]["required"] == ["patience"]
 
 
-def test_lr_scheduler_pt_removes_lambda():
-    from qqtools.plugins.qConfigGen.pts.lrSchedulerPt import (
-        LR_SCHEDULER_DEFAULTS,
-        LR_SCHEDULER_PARAMS,
-        SCHEDULER_DESCRIPTIONS,
-        prompt_lr_scheduler_params,
-    )
-
-    assert "lambda" not in LR_SCHEDULER_PARAMS
-    assert "lambda" not in LR_SCHEDULER_DEFAULTS
-    assert "lambda" not in SCHEDULER_DESCRIPTIONS
+def test_lr_scheduler_pt_retries_unknown_scheduler():
+    from qqtools.plugins.qConfigGen.pts.lrSchedulerPt import prompt_lr_scheduler_params
 
     prompt_values = [
         "yes",
-        "lambda",
+        "unknown_sched",
         "step",
         "",
         "",
@@ -875,20 +825,7 @@ def test_lr_scheduler_pt_removes_lambda():
 
     assert result["scheduler"] == "step"
     printed = " ".join(" ".join(str(a) for a in call.args) for call in mock_print.call_args_list)
-    assert "'lambda' is not supported" in printed
-
-
-def test_scheduler_json_marks_lambda_deprecated():
-    definitions = _schemas_dir() / "definitions"
-    schema = json.loads((definitions / "scheduler.json").read_text())
-    lambda_branch = schema["definitions"]["lambda"]
-
-    assert "deprecated" in lambda_branch["description"].lower()
-    assert "1.6.0" in lambda_branch["description"]
-    lr_lambda_desc = lambda_branch["properties"]["lr_lambda"]["description"]
-    assert "deprecated" in lr_lambda_desc.lower()
-    assert "1.6.0" in lr_lambda_desc
-    assert "eval()" in lr_lambda_desc
+    assert "'unknown_sched' is not supported" in printed
 
 
 def test_lr_scheduler_pt_supports_expr():
@@ -1120,7 +1057,6 @@ def test_scheduler_and_warmup_schemas_align_with_runtime_defaults():
         {"T_max": 100, "step_on": "optimizer_step"},
         {"T_max": "5epoch", "step_on": None},
         {"mode": "min", "factor": 0.1, "patience": 5, "target": "val_metric", "step_on": "valid_end"},
-        {"lr_lambda": "lambda e: 0.9 ** e", "step_on": "optimizer_step"},
     ]
     for payload in valid_scheds:
         assert _validate_draft7_subset(payload, sched_schema) is True, payload
@@ -1430,10 +1366,6 @@ def test_full_qconfig_schema_draft7_matrix():
                 "scheduler": "plateau",
                 "scheduler_params": {"target": "ema_val_metric", "factor": 0.5},
             },
-        },
-        {
-            **base,
-            "optim": {**base["optim"], "scheduler": "lambda", "scheduler_params": {"lr_lambda": "lambda e: 0.95 ** e"}},
         },
         {
             **base,

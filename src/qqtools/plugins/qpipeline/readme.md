@@ -79,11 +79,8 @@ To persist custom task or run metadata in checkpoints, implement `state_dict()`
 (and optionally `load_state_dict()` for resume/fork restoration) on your
 `qTaskBase` subclass—`CheckpointManager` saves it under
 `checkpoint["task_state_dict"]`—or store model-coupled metadata in the model's
-`state_dict()`. The legacy `pipe.regist_extra_ckp_caches(...)` and
-`train_runner(extra_ckp_caches=...)` APIs are retired, raise `RuntimeError`
-immediately instead of writing to checkpoints, and will be removed in `1.6.0`.
-`pipe.regist_middleware(callback)` invokes a callback with the pipeline; it also
-accepts a list or tuple of callbacks.
+`state_dict()`. `pipe.regist_middleware(callback)` invokes a callback with the
+pipeline; it also accepts a list or tuple of callbacks.
 
 ## Training logs and metrics
 

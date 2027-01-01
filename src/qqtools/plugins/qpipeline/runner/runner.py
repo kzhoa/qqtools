@@ -594,7 +594,6 @@ def train_runner(
     distributed: bool = False,
     save_dir: str = "./logs",
     print_freq: int = 10,
-    extra_ckp_caches: Optional[Dict[str, Any]] = None,  # QQTOOLS-COMPAT-0046
     use_profiler: bool = False,
     ema_model: Optional[qEMA] = None,
     run_mode: Union[str, RunMode] = "epoch",
@@ -630,9 +629,6 @@ def train_runner(
         distributed: Whether to use distributed training
         save_dir: Directory to save checkpoints
         print_freq: Frequency of printing logs
-        extra_ckp_caches: Retired and unsupported; passing any non-None value raises RuntimeError
-            until removal in 1.6.0. Persist custom metadata via qTaskBase.state_dict()
-            (saved in checkpoint["task_state_dict"]) or model state_dict() instead.
         use_profiler: Whether to use profiler
         ema_model: EMA model
         run_mode: Running mode ("epoch" or "step")
@@ -649,13 +645,6 @@ def train_runner(
 
     def prepare_startup() -> None:
         nonlocal startup
-        if extra_ckp_caches is not None:  # QQTOOLS-COMPAT-0046
-            raise RuntimeError(
-                "train_runner(extra_ckp_caches=...) is no longer supported and will be removed in 1.6.0; "
-                "checkpoint persistence for extra_ckp_caches has been retired. Implement state_dict() "
-                "(and optionally load_state_dict()) on your qTaskBase subclass to persist metadata in "
-                "checkpoint['task_state_dict'], or store model-coupled metadata in the model's state_dict()."
-            )
         if loss_fn is None:
             raise ValueError("RunningAgent.run() requires a non-null loss_fn for training mode")
         # Handle compatibility parameters

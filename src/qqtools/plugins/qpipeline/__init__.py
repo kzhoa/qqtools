@@ -19,7 +19,6 @@ prepare_optimizer = LazyImport("qqtools.plugins.qpipeline.entry_utils.optimizer"
 build_loader = LazyImport("qqtools.plugins.qpipeline.entry_utils.loader", "build_loader")
 build_loader_ddp = LazyImport("qqtools.plugins.qpipeline.entry_utils.loader", "build_loader_ddp")
 build_loader_trival = LazyImport("qqtools.plugins.qpipeline.entry_utils.loader", "build_loader_trival")
-parse_comboloss_params = LazyImport("qqtools.plugins.qpipeline.entry_utils.loss", "parse_comboloss_params")
 parse_loss_name = LazyImport("qqtools.plugins.qpipeline.entry_utils.loss", "parse_loss_name")
 prepare_loss = LazyImport("qqtools.plugins.qpipeline.entry_utils.loss", "prepare_loss")
 prepare_scheduler = LazyImport("qqtools.plugins.qpipeline.entry_utils.scheduler", "prepare_scheduler")

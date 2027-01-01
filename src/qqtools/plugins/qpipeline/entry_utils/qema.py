@@ -1,7 +1,6 @@
 import copy
 import functools
 import math
-import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields, is_dataclass
 from itertools import chain, zip_longest
@@ -668,14 +667,6 @@ class qEMA(AveragedModel):
         if callable(clone_structure):
             path = "clone_structure()"
             shadow = clone_structure()
-        elif callable(get_init_args := getattr(model, "get_init_args", None)):  # QQTOOLS-COMPAT-0042
-            path = "get_init_args()"
-            warnings.warn(
-                "qEMA support for get_init_args() will be removed in 1.6.0. Migrate to clone_structure().",
-                FutureWarning,
-                stacklevel=3,
-            )
-            shadow = type(model)(**get_init_args())
         else:
             path = "copy.deepcopy"
             try:
