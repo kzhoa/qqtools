@@ -1,5 +1,21 @@
 # History
 
+## v1.6.0
+
+- **Built-in optimizers (`qqtools.torch.optim`)**:
+  - Add `HybridMuon` (`optim.optimizer: hybrid_muon`) with vectorized Newton-Schulz updates, automatic 2D/non-2D parameter partitioning, phased optimization support, DDP layout agreement, and lazy torch-free imports.
+  - Add `ScheduleFreeAdamW` (`optim.optimizer: schedule_free_adamw`) with Defazio et al. (2024) three-sequence `(x, y, z)` training/evaluation projections, internal linear warmup, two-rank DDP lifecycle settlement, and lazy torch-free exports.
+- **Unified `OptimPlan`, 2-kind `OptimRuntime`, and `v1.6.0` checkpoint envelope (`qpipeline` & `qConfigGen`)**:
+  - Unify declarative scheduling (`optim.scheduler`, stage-local arrow DSL, `optim.phases`, `warmup_params`) onto `OptimPlan` / `OptimController` / `PlanScheduler`, and split runner execution cleanly into two runtime kinds (`"plan"` and `"bound"` for `plateau` and Python-injected optimizers/schedulers).
+  - Standardize training checkpoints on the `v1.6.0` envelope (`qqtools_version`, `optim_runtime_kind`, single progress clock in `state.global_step`, `optim_plan_state`) with preflight integrity checks and bidirectional `resume`/`fork`.
+  - Enforce strict `qConfig` YAML keys (`ADR-QPIPELINE-0012`), align `qConfigGen` schemas and torch-free interactive wizard flows with public `qConfig` (including `hybrid_muon` and `schedule_free_adamw`), and preserve default `load_yaml` failure on non-mapping roots.
+  - **Breaking module path change**: relocate `qqtools.plugins.qpipeline.entry_utils.type_qconfig` to `qqtools.plugins.qpipeline.qconfig`, with torch-free lazy top-level re-exports (`qConfig` and all typed config dataclasses) on `qqtools.plugins.qpipeline`.
+- **Scheduled `1.6.0` compatibility removals (`QQTOOLS-COMPAT-0033`–`0049`)**:
+  - Remove all 11 deprecated compatibility shims scheduled for `1.6.0`, including `qEMA` `get_init_args()` fallback, `qqtools.softmax` / `qqtools.torch.qscatter.softmax` aliases, legacy `lambda` scheduler (`get_lambda_lr`), `qWarmupScheduler.re_init()`, `build_null_scheduler()`, `NullOptimizer`, `extra_ckp_caches`, `ComboLoss` / `parse_comboloss_params()` / legacy `natoms` & `batch_size` DDP loss arguments, and legacy `qexp` `machine_scope` cleanup cursor handoff.
+- **`qexp` and operational compatibility**:
+  - Polish `qexp` status UX (`ps` / `show` / `queue`). Existing Format-7 `qexp` projects remain operational level L0 from `v1.5.6`.
+  - For `qpipeline`, use one `1.6.0` build across all DDP ranks; checkpoints written prior to `v1.6.0` (without `optim_runtime_kind`) are not resumed directly by `1.6.0`.
+
 ## v1.5.6
 
 - **qpipeline training behavior change** ([migration guide](docs/guides/qpipeline.md#training-loss-and-counts)). Return a local mean and its effective count. Remove task-side DDP scaling before upgrading. The runner now uses that count for ordinary DDP steps and training reports, including unequal batches. For fixed-width `[N, 3]` MSE this corrects a threefold gradient error. A custom cubic example with counts 1 and 3 gives gradient 61.5 instead of 42 with equal rank weights or 91.5 with duplicate scaling.
