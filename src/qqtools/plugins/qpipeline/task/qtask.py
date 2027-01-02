@@ -221,19 +221,19 @@ class qTaskBase(ABC):
     def on_better_model(self, epoch_agent, current_state) -> None:
         raise NotImplementedError
 
-    def on_epoch_start(self, context: "TaskEpochStartContext") -> None:
+    def on_epoch_start(self, ctx: "TaskEpochStartContext") -> None:
         raise NotImplementedError
 
-    def on_epoch_end(self, context: "TaskEpochEndContext") -> None:
+    def on_epoch_end(self, ctx: "TaskEpochEndContext") -> None:
         raise NotImplementedError
 
-    def on_train_batch_end(self, context: "TaskTrainBoundaryContext") -> None:
+    def on_train_batch_end(self, ctx: "TaskTrainBoundaryContext") -> None:
         raise NotImplementedError
 
-    def on_validation_end(self, context: "TaskValidationContext") -> None:
+    def on_validation_end(self, ctx: "TaskValidationContext") -> None:
         raise NotImplementedError
 
-    def on_early_stop(self, context: "StopCommittedFact") -> None:
+    def on_early_stop(self, ctx: "StopCommittedFact") -> None:
         raise NotImplementedError
 
     def to(self, device) -> None:

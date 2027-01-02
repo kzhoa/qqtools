@@ -335,7 +335,7 @@ LOSS_BY_PHASE = {
 }
 ```
 
-Because `batch_metric` and `post_metrics_to_value` remain phase-independent, tasks using phase-dependent `batch_forward` or `batch_loss` remain responsible for keeping forward outputs and checkpoint/early-stop metrics (such as MAE) comparable across phases. Because `BatchContext` reports the pre-step coordinates directly on each training microbatch (shared by identity when both hooks opt in), phase-aware logic stays aligned across gradient accumulation, mid-epoch resume, and checkpoint fork without task-side hook relays. See [ADR-QPIPELINE-0007](../adr/qpipeline/0007-train-batch-context-and-phase-boundary.md).
+Because `batch_metric` and `post_metrics_to_value` remain phase-independent, tasks using phase-dependent `batch_forward` or `batch_loss` remain responsible for keeping forward outputs and checkpoint/early-stop metrics (such as MAE) comparable across phases. Because `BatchContext` reports the pre-step coordinates directly on each training microbatch (shared by identity when both hooks opt in), phase-aware logic stays aligned across gradient accumulation, mid-epoch resume, and checkpoint fork without task-side hook relays. See [ADR-QPIPELINE-0007](../adr/qpipeline/0007-readonly-task-contexts-and-phase-boundary.md).
 
 In the runner, read `RunningAgent.optimizer` when needed. This read-only property follows optimizer replacements.
 

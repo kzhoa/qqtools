@@ -26,7 +26,7 @@ runtime DAG, or parent-stage checkpoint metadata. Because every update step has
 one active leaf and deterministic transitions from `(plan, completed_steps)`,
 flat lowering preserves name-agnostic `plan_digest` equivalence across compact
 and expanded configs, zero added training collectives, and
-[ADR-QPIPELINE-0007](0007-train-batch-context-and-phase-boundary.md)
+[ADR-QPIPELINE-0007](0007-readonly-task-contexts-and-phase-boundary.md)
 single-clock phase identity (an equivalent flat config has no parent stage to
 derive). Checkpoints record top-level `qqtools_version` and
 `optim_runtime_kind` (`"plan"` or `"bound"`, split by optimizer ownership) with

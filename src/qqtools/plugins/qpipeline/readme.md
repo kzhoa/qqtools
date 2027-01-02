@@ -459,7 +459,7 @@ Tasks that omit `ctx` keep the legacy positional call path with zero context all
 phase-independent, though tasks using phase-dependent `batch_forward` or `batch_loss`
 remain responsible for keeping forward outputs and checkpoint/early-stop metrics
 comparable across phases. See
-[ADR-QPIPELINE-0007](../../../../docs/adr/qpipeline/0007-train-batch-context-and-phase-boundary.md).
+[ADR-QPIPELINE-0007](../../../../docs/adr/qpipeline/0007-readonly-task-contexts-and-phase-boundary.md).
 
 Under DDP, opting into `ctx` extends startup agreement to verify identical opt-in
 status across `(batch_forward, batch_loss)` and ordered `phase_names` across ranks
@@ -489,10 +489,14 @@ Supported task lifecycle hooks are declared on `qTaskBase`, listed in
 | `on_epoch_end` | `TaskEpochEndContext` | `completed_epoch`, `global_step`, `epoch_metrics` |
 | `on_early_stop` | `StopCommittedFact` | `source`, `message`, `epoch`, `global_step` |
 
-Signatures use `def on_hook(self, context: ContextType) -> None`. Contexts are
-frozen typed snapshots with read-only metric mappings. They do not expose the
-runner, `RunningState`, or a generic signal. The early-stop hook observes an
-already-committed stop decision.
+Signatures use `def on_hook(self, ctx: ContextType) -> None` (passed
+positionally, so subclasses may choose any parameter name; unlike
+`BatchContext` on `batch_forward`/`batch_loss`, which is keyword-bound to
+`ctx`). Contexts are frozen typed snapshots with read-only metric mappings.
+They do not expose `model`, `optimizer`, the runner, `RunningState`, or a
+generic signal (see
+[ADR-QPIPELINE-0007](../../../../docs/adr/qpipeline/0007-readonly-task-contexts-and-phase-boundary.md)).
+The early-stop hook observes an already-committed stop decision.
 
 Task hooks may observe context and perform task-owned boundary work, but cannot
 rewrite the main loop, request checkpoints, or register dynamic events. Methods
