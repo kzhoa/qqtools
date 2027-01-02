@@ -31,7 +31,7 @@ _lazy_export(
     "compile_optim_plan",
     "OptimController",
 )
-_lazy_export(".qpipeline", "qPipeline")
+_lazy_export(".qpipeline", "qPipeline", "load_checkpoint_weights")
 _lazy_export(
     ".qconfig",
     "CheckpointConfig",

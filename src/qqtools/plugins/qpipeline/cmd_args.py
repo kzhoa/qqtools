@@ -274,6 +274,13 @@ def basic_argparser():
         default=None,
         help="Path to checkpoint file (support both --ckp and --ckp-file)",
     )
+    parser.add_argument(
+        "--ckp-weights",
+        dest="ckp_weights",
+        choices=("model", "ema"),
+        default=None,
+        help="Weights to load from checkpoint in test mode (default: model). Applies to evaluation and inference.",
+    )
     parser.add_argument("--test", action="store_true", help="whether use infer mode")
     parser.add_argument(
         "--ddp-detect",
@@ -300,7 +307,7 @@ def basic_argparser():
 
 
 def merge_basic_args(cmd_args):
-    BASIC_KEYS = ["config", "ckp_file", "test", "local_rank"]
+    BASIC_KEYS = ["config", "ckp_file", "ckp_weights", "test", "local_rank"]
 
     # Prioritize using configfile
     base_args = qt.qDict()
@@ -310,9 +317,16 @@ def merge_basic_args(cmd_args):
     else:
         warnings.warn(f"{cmd_args.config} not found, config file will be ignored.", UserWarning)
 
+    if "ckp_weights" in base_args and base_args["ckp_weights"] is not None:
+        raise ValueError("Config file cannot set 'ckp_weights'; pass --ckp-weights on the command line instead.")
+
     # provide
     if cmd_args.ckp_file is not None:
         base_args.ckp_file = cmd_args.ckp_file
+    if "ckp_weights" in cmd_args:
+        base_args.ckp_weights = cmd_args["ckp_weights"]
+    elif "ckp_weights" in base_args:
+        base_args.pop("ckp_weights", None)
     base_args.test = cmd_args.test
 
     # merge extra keys

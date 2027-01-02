@@ -636,7 +636,7 @@ identities and subsequent gradient synchronization. See [ADR-QPIPELINE-0010](../
 - **Effect**:
   - During training: Update both main and EMA model
   - During evaluation: Use EMA model for evaluation (optional)
-  - Final saving: Save EMA model as best model
+  - Checkpoint saving: Save both `model_state_dict` and `ema_state_dict` in checkpoints; select best checkpoints via `runner.checkpoint.target` (e.g., `ema_val_metric`)
 
 - **Recommended Values**:
   - 0.999: More stable EMA

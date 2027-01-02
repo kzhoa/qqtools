@@ -1,9 +1,9 @@
-import copy
 import warnings
 from abc import abstractmethod
+from collections import OrderedDict
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 import torch
 import yaml
@@ -12,7 +12,7 @@ import qqtools as qt
 
 from . import entry_utils
 from .entry_utils.optimizer import validate_schedule_free_optim_config
-from .entry_utils.qema import qEMA, resolve_ema_params
+from .entry_utils.qema import _copy_sanitized_state_metadata, _load_ema_weights_into_model, qEMA, resolve_ema_params
 from .qlogger import ConsoleLogger, qLogger
 from .runner.contracts import dispatch_protected_boundary
 from .runner.eval_runner import evaluate_runner, infer_runner
@@ -22,6 +22,118 @@ from .runner.runner_utils.evaluation import validate_eval_stage
 from .runner.runner_utils.optim_runtime import validate_checkpoint_restore, verify_ddp_fork_env_agreement
 from .task.qtask import qTaskBase
 from .types import Stage
+
+_ALLOWED_CHECKPOINT_WEIGHTS = ("model", "ema")
+
+
+def _unwrap_ddp_model(model: torch.nn.Module) -> torch.nn.Module:
+    if isinstance(model, torch.nn.parallel.DistributedDataParallel):
+        return model.module
+    return model
+
+
+def _load_checkpoint_source(checkpoint: str | Path | Mapping[str, Any]) -> Any:
+    if isinstance(checkpoint, (str, Path)):
+        return torch.load(checkpoint, map_location="cpu", weights_only=True)
+    if isinstance(checkpoint, Mapping):
+        return checkpoint
+    raise TypeError(f"checkpoint must be a path or mapping, got {type(checkpoint).__name__}")
+
+
+def _prepare_model_state_dict_for_load(
+    target_model: torch.nn.Module, state: Mapping[str, Any]
+) -> OrderedDict[str, Any]:
+    target_keys = set(target_model.state_dict().keys())
+    prefix = "module."
+    prefix_len = len(prefix)
+    should_strip = False
+    if set(state.keys()) != target_keys:
+        stripped_keys = {(k[prefix_len:] if isinstance(k, str) and k.startswith(prefix) else k) for k in state}
+        should_strip = len(stripped_keys) == len(state) and stripped_keys == target_keys
+
+    if should_strip:
+        prepared: OrderedDict[str, Any] = OrderedDict(
+            (k[prefix_len:] if isinstance(k, str) and k.startswith(prefix) else k, v) for k, v in state.items()
+        )
+        sanitized_meta = _copy_sanitized_state_metadata(
+            getattr(state, "_metadata", None),
+            strip_prefix=prefix,
+            preserve_root_fallback=True,
+        )
+    else:
+        prepared = OrderedDict(state.items())
+        sanitized_meta = _copy_sanitized_state_metadata(
+            getattr(state, "_metadata", None),
+            strip_prefix=None,
+        )
+    if sanitized_meta is not None:
+        prepared._metadata = sanitized_meta
+    return prepared
+
+
+def _resolve_ckp_weights_arg(args: Mapping[str, Any], *, mode: str) -> Optional[Literal["model", "ema"]]:
+    raw = args.get("ckp_weights", None)
+    if raw is None:
+        return None
+    if type(raw) is not str or raw not in _ALLOWED_CHECKPOINT_WEIGHTS:
+        raise ValueError(f"Unsupported ckp_weights={raw!r}. Allowed values: 'model', 'ema'.")
+    if mode != "test":
+        raise ValueError("args.ckp_weights is only supported in test mode.")
+    if not getattr(args, "ckp_file", None):
+        raise ValueError("args.ckp_weights requires args.ckp_file in test mode.")
+    return raw  # type: ignore[return-value]
+
+
+def _install_checkpoint_weights(
+    model: torch.nn.Module,
+    payload: Any,
+    *,
+    weights: Literal["model", "ema"] = "model",
+) -> None:
+    target_model = _unwrap_ddp_model(model)
+
+    if weights == "ema":
+        if not isinstance(payload, Mapping) or payload.get("ema_state_dict") is None:
+            raise ValueError("Checkpoint does not contain 'ema_state_dict' for weights='ema'.")
+        _load_ema_weights_into_model(target_model, payload["ema_state_dict"])
+        return
+
+    state = payload["model_state_dict"] if isinstance(payload, Mapping) and "model_state_dict" in payload else payload
+    if isinstance(state, Mapping):
+        state = _prepare_model_state_dict_for_load(target_model, state)
+    target_model.load_state_dict(state, strict=True)
+
+
+def load_checkpoint_weights(
+    model: torch.nn.Module,
+    checkpoint: str | Path | Mapping[str, Any],
+    *,
+    weights: Literal["model", "ema"] = "model",
+) -> None:
+    """Install model or EMA weights from a qpipeline checkpoint into a model in place.
+
+    Args:
+        model: Target ``nn.Module`` (or DDP-wrapped module) receiving weights in place.
+        checkpoint: Path to a checkpoint file (loaded on CPU with ``weights_only=True``)
+            or an already-loaded read-only mapping.
+        weights: Checkpoint weight member to load: ``"model"`` (default) or ``"ema"``.
+
+    Raises:
+        TypeError: If ``model`` is not an ``nn.Module`` or ``checkpoint`` is neither a path nor mapping.
+        ValueError: If ``weights`` is invalid, EMA weights are missing, or EMA projection validation fails.
+    """
+    if not isinstance(model, torch.nn.Module):
+        raise TypeError(f"model must be a torch.nn.Module, got {type(model).__name__}")
+    if type(weights) is not str or weights not in _ALLOWED_CHECKPOINT_WEIGHTS:
+        raise ValueError(f"Unsupported weights={weights!r}. Allowed values: 'model', 'ema'.")
+    payload = _load_checkpoint_source(checkpoint)
+    _install_checkpoint_weights(model, payload, weights=weights)
+
+
+def _snapshot_args_for_logdir(args) -> dict[str, Any]:
+    dump_payload = args.to_dict()
+    dump_payload.pop("ckp_weights", None)
+    return dump_payload
 
 
 @qt.qdist.ddp_safe
@@ -37,13 +149,13 @@ def prepare_logdir(args):
         assert args.log_dir is not None
         args.config_file = str(Path(args["log_dir"], "config.yaml"))
         with open(args.config_file, "w") as f:
-            yaml.dump(args.to_dict(), f, **dump_options)
+            yaml.dump(_snapshot_args_for_logdir(args), f, **dump_options)
 
     elif args.ckp_file is not None:
         assert args.log_dir is not None
         args.config_file = str(Path(args["log_dir"], "config_ckprecover.yaml"))
         with open(args.config_file, "w") as f:
-            yaml.dump(args.to_dict(), f, **dump_options)
+            yaml.dump(_snapshot_args_for_logdir(args), f, **dump_options)
 
 
 class qPipeline:
@@ -110,22 +222,25 @@ class qPipeline:
 
         self._runtime_ready = True
 
-    def _load_state_dict_file(self, state_file: str, *, description: str) -> None:
-        state = torch.load(state_file, map_location="cpu", weights_only=True)
-        if isinstance(state, dict) and "model_state_dict" in state:
-            state = state["model_state_dict"]
-        target_model = (
-            self.model.module if isinstance(self.model, torch.nn.parallel.DistributedDataParallel) else self.model
-        )
-        if isinstance(state, Mapping):
-            target_keys = set(target_model.state_dict().keys())
-            if set(state.keys()) != target_keys:
-                stripped_keys = {(k[7:] if isinstance(k, str) and k.startswith("module.") else k) for k in state}
-                if len(stripped_keys) == len(state) and stripped_keys == target_keys:
-                    state = copy.copy(state)
-                    torch.nn.modules.utils.consume_prefix_in_state_dict_if_present(state, "module.")
-        target_model.load_state_dict(state, strict=True)
-        self.logger.info(f"[qPipeline] loaded {description} weights from {state_file}")
+    def _load_state_dict_file(
+        self,
+        state_file: str,
+        *,
+        description: str,
+        weights: Literal["model", "ema"] = "model",
+    ) -> None:
+        payload = _load_checkpoint_source(state_file)
+        _install_checkpoint_weights(self.model, payload, weights=weights)
+        if weights == "ema":
+            self.logger.info(f"[qPipeline] loaded {description} ema_state_dict from {state_file}")
+        elif (
+            isinstance(payload, Mapping) and "model_state_dict" in payload and payload.get("ema_state_dict") is not None
+        ):
+            self.logger.info(
+                f"[qPipeline] loaded {description} model_state_dict from {state_file} (ema_state_dict also available)"
+            )
+        else:
+            self.logger.info(f"[qPipeline] loaded {description} weights from {state_file}")
 
     def _place_model(self, model: torch.nn.Module) -> torch.nn.Module:
         args = self.args
@@ -170,6 +285,7 @@ class qPipeline:
         )
 
         def init_ema() -> None:
+            _resolve_ckp_weights_arg(args, mode="train")
             optim_cfg = args.get("optim") or {}
             validate_schedule_free_optim_config(optim_cfg)
             ema_params = resolve_ema_params(optim_cfg.get("ema_params"))
@@ -198,10 +314,23 @@ class qPipeline:
         args = self.args
         self._ensure_runtime_ready()
 
-        if getattr(args, "ckp_file", None):
-            self._load_state_dict_file(args.ckp_file, description="checkpoint")
-        elif getattr(args, "init_file", None):
-            self._load_state_dict_file(args.init_file, description="init")
+        def load_test_weights() -> tuple[str, Optional[str]]:
+            requested = _resolve_ckp_weights_arg(args, mode="test")
+            if getattr(args, "ckp_file", None):
+                resolved: Literal["model", "ema"] = "model" if requested is None else requested
+                self._load_state_dict_file(args.ckp_file, description="checkpoint", weights=resolved)
+                return ("checkpoint", resolved)
+            if getattr(args, "init_file", None):
+                self._load_state_dict_file(args.init_file, description="init", weights="model")
+                return ("init", "model")
+            return ("none", None)
+
+        dispatch_protected_boundary(
+            load_test_weights,
+            distributed=bool(args.distributed),
+            requires_settlement=bool(args.distributed),
+            boundary_name="test weight loading",
+        )
 
     @staticmethod
     @abstractmethod

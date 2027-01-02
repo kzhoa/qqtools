@@ -29,6 +29,7 @@ from .qconfig import SchedulerParamsConfig as SchedulerParamsConfig
 from .qconfig import TaskConfig as TaskConfig
 from .qconfig import WarmupParamsConfig as WarmupParamsConfig
 from .qconfig import qConfig as qConfig
+from .qpipeline import load_checkpoint_weights as load_checkpoint_weights
 from .qpipeline import qPipeline as qPipeline
 from .task.qtask import PotentialTaskBase as PotentialTaskBase
 from .task.qtask import qTaskBase as qTaskBase

@@ -1,6 +1,7 @@
 import copy
 import functools
 import math
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields, is_dataclass
 from itertools import chain, zip_longest
@@ -446,6 +447,85 @@ def _validate_ema_keys(ema: "qEMA", state_dict: Any, prefix: str, *, require_com
     return expected_module_sd
 
 
+def _validate_ema_counter(state_dict: Mapping[str, Any], prefix: str = "") -> None:
+    n_key = f"{prefix}n_averaged"
+    n_val = state_dict[n_key]
+    if (
+        not isinstance(n_val, torch.Tensor)
+        or n_val.is_meta
+        or n_val.layout != torch.strided
+        or n_val.ndim != 0
+        or n_val.dtype != torch.long
+        or n_val.item() < 0
+    ):
+        raise ValueError(f"Invalid EMA {n_key!r}: expected non-meta scalar torch.long tensor >= 0")
+
+
+def _copy_sanitized_state_metadata(
+    raw_meta: Any,
+    *,
+    strip_prefix: Optional[str] = None,
+    preserve_root_fallback: bool = False,
+) -> Optional[OrderedDict[str, Any]]:
+    if not isinstance(raw_meta, Mapping):
+        return None
+
+    def _clean_entry(value: Any) -> Any:
+        if isinstance(value, Mapping):
+            return {k: v for k, v in value.items() if k != "assign_to_params_buffers"}
+        return copy.copy(value)
+
+    if strip_prefix is None:
+        return OrderedDict((k, _clean_entry(v)) for k, v in raw_meta.items())
+
+    bare_prefix = strip_prefix.rstrip(".")
+    prefix_len = len(strip_prefix)
+    rebased: OrderedDict[str, Any] = OrderedDict()
+    if bare_prefix in raw_meta:
+        rebased[""] = _clean_entry(raw_meta[bare_prefix])
+    elif preserve_root_fallback and "" in raw_meta:
+        rebased[""] = _clean_entry(raw_meta[""])
+    for meta_key, meta_val in raw_meta.items():
+        if isinstance(meta_key, str) and meta_key.startswith(strip_prefix):
+            rebased[meta_key[prefix_len:]] = _clean_entry(meta_val)
+    return rebased
+
+
+def _rebase_ema_state_dict(ema_state_dict: Any) -> OrderedDict[str, Any]:
+    if not isinstance(ema_state_dict, Mapping):
+        raise ValueError(f"EMA state_dict must be a mapping, got {type(ema_state_dict).__name__}")
+    non_str_keys = [k for k in ema_state_dict if not isinstance(k, str)]
+    if non_str_keys:
+        raise ValueError(f"EMA state_dict keys must be strings, got {non_str_keys!r}")
+    if "n_averaged" not in ema_state_dict:
+        raise ValueError("Invalid EMA state_dict: missing 'n_averaged'")
+    _validate_ema_counter(ema_state_dict, "")
+
+    prefix = "module."
+    prefix_len = len(prefix)
+    unexpected = sorted(k for k in ema_state_dict if k != "n_averaged" and not k.startswith(prefix))
+    if unexpected:
+        raise ValueError(f"Invalid EMA state_dict: unexpected keys {unexpected}")
+
+    projected: OrderedDict[str, Any] = OrderedDict(
+        (key[prefix_len:], value) for key, value in ema_state_dict.items() if key.startswith(prefix)
+    )
+    rebased_meta = _copy_sanitized_state_metadata(
+        getattr(ema_state_dict, "_metadata", None),
+        strip_prefix=prefix,
+        preserve_root_fallback=False,
+    )
+    if rebased_meta is not None:
+        projected._metadata = rebased_meta
+    return projected
+
+
+def _load_ema_weights_into_model(target_model: torch.nn.Module, ema_state_dict: Any) -> None:
+    """Validate EMA envelope, strip wrapper prefix, and install into an ordinary model in place."""
+    projected = _rebase_ema_state_dict(ema_state_dict)
+    target_model.load_state_dict(projected, strict=True, assign=False)
+
+
 def validate_ema_state_dict(
     ema: "qEMA",
     state_dict: Any,
@@ -464,16 +544,7 @@ def validate_ema_state_dict(
 
     n_key = f"{prefix}n_averaged"
     if n_key in state_dict:
-        n_val = state_dict[n_key]
-        if (
-            not isinstance(n_val, torch.Tensor)
-            or n_val.is_meta
-            or n_val.layout != torch.strided
-            or n_val.ndim != 0
-            or n_val.dtype != torch.long
-            or n_val.item() < 0
-        ):
-            raise ValueError(f"Invalid EMA {n_key!r}: expected non-meta scalar torch.long tensor >= 0")
+        _validate_ema_counter(state_dict, prefix)
 
     module_params = dict(ema.module.named_parameters(remove_duplicate=False))
     for name, target_param in module_params.items():

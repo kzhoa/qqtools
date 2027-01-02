@@ -82,6 +82,44 @@ To persist custom task or run metadata in checkpoints, implement `state_dict()`
 `state_dict()`. `pipe.regist_middleware(callback)` invokes a callback with the
 pipeline; it also accepts a list or tuple of callbacks.
 
+### Loading model or EMA weights from checkpoints
+
+Use `load_checkpoint_weights(model, checkpoint, *, weights="model")` to install
+either `model_state_dict` (`weights="model"`, default) or projected
+`ema_state_dict` (`weights="ema"`) from a qpipeline checkpoint file or
+already-loaded read-only mapping directly into an ordinary `nn.Module` (without
+constructing a temporary `qEMA` shadow or resuming EMA history):
+
+```python
+from qqtools.plugins.qpipeline import load_checkpoint_weights
+
+load_checkpoint_weights(model, "best_epoch4_step200.pt", weights="ema")
+```
+
+For standalone CLI evaluation or inference (`--test`), pass `--ckp-weights`
+(`model` or `ema`; default `model`):
+
+```bash
+python train.py --config configs/eval.yaml --test --ckp best_epoch4_step200.pt --ckp-weights ema
+```
+
+- `ckp_weights` is an invocation-time runtime option: it is rejected in YAML
+  config files, excluded from written `config.yaml` / `config_ckprecover.yaml`
+  snapshots, rejected in training mode, and requires `ckp_file` when explicitly
+  specified in test mode.
+- `weights="ema"` validates the `qEMA` envelope (`n_averaged` and `module.*`
+  keys), strips the `module.` wrapper prefix with rebased `_metadata`, and
+  installs persistent model state in place via PyTorch's native
+  `load_state_dict(..., strict=True, assign=False)` in the target model's
+  parameter dtypes; non-persistent buffers are not serialized by PyTorch and
+  retain their destination initialization.
+- Once weights are loaded, the model is an ordinary `nn.Module`: standalone
+  `evaluate_runner()` and `qPipeline.evaluate_once()` always report results in
+  the `"standard"` model slot (`val_metric` / `test_metric`), and
+  `load_checkpoint_weights()` composes directly with `evaluate_runner()`,
+  `infer_runner()`, weight export (`torch.save(model.state_dict(), ...)`), and
+  fresh-training EMA warm-start inside `qTaskBase.init_train_model()`.
+
 ## Training logs and metrics
 
 Run termination, evaluation, and epoch completion are distinct events. They may
