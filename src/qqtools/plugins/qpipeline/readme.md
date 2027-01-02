@@ -310,7 +310,8 @@ def post_metrics_to_value(self, result, *, stage):
 ```
 
 `qPipeline.infer()` and `evaluate_once()` remain single-loader actions: when `task.test_loader`
-is a mapping, pass the selected loader explicitly rather than omitting the dataloader argument.
+is a mapping, pass the selected loader explicitly rather than omitting the dataloader argument;
+`evaluate_once(stage=Stage.VAL)` always requires an explicit dataloader.
 Training-time evaluation (`RunningAgent`) and standalone `evaluate_runner` / `infer_runner`
 remain separate execution loops sharing lower-level forward, DDP dedup, and result primitives
 rather than a unified `Evaluator` class; training metric windows (`train_avg_bank`,
@@ -390,7 +391,9 @@ the stage score while retaining raw test metrics.
 String values `"val"` and `"test"` are normalized to `Stage` enum members;
 `Stage.TRAIN`, `Stage.INFER`, and unknown values raise `ValueError`.
 `infer_runner` runs internally with `Stage.INFER`. For example,
-`pipeline.evaluate_once(stage=Stage.VAL)` selects validation semantics. These
+`pipeline.evaluate_once(pipeline.task.val_loader, stage=Stage.VAL)` selects
+validation semantics; `evaluate_once(stage=Stage.VAL)` raises `ValueError` if
+`dataloader` is omitted rather than falling back to `task.test_loader`. These
 are single-loader actions: pass a selected loader explicitly when the task's
 test loaders are a mapping.
 

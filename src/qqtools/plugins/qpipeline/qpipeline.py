@@ -470,6 +470,11 @@ class qPipeline:
     ):
         stage = validate_eval_stage(stage)
         if dataloader is None:
+            if stage is Stage.VAL:
+                raise ValueError(
+                    "qPipeline.evaluate_once(stage='val') requires an explicit dataloader. "
+                    "Pass task.val_loader or a selected validation loader."
+                )
             warnings.warn(Warning("[qPipeline]No dataloader provided, use task.test_loader"))
             dataloader = self.task.test_loader
             if isinstance(dataloader, dict):
@@ -477,7 +482,8 @@ class qPipeline:
                     "qPipeline.evaluate_once() requires an explicit dataloader when task.test_loader "
                     "contains multiple named loaders."
                 )
-        assert dataloader is not None
+            if dataloader is None:
+                raise ValueError("qPipeline.evaluate_once() requires a dataloader when task.test_loader is None.")
 
         return evaluate_runner(
             model=self.model,

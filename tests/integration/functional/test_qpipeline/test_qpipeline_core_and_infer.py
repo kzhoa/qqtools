@@ -561,9 +561,93 @@ def test_qpipeline_evaluate_once_forwards_stage(monkeypatch, base_args, tiny_tas
         return object()
 
     monkeypatch.setattr(qpipeline_module, "evaluate_runner", evaluate_runner_stub)
-    pipeline.evaluate_once(stage=Stage.VAL)
+    pipeline.evaluate_once(tiny_task.val_loader, stage=Stage.VAL)
 
     assert received_kwargs["stage"] is Stage.VAL
+    assert received_kwargs["dataloader"] is tiny_task.val_loader
+
+
+@pytest.mark.parametrize("val_stage", [Stage.VAL, "val"])
+def test_qpipeline_evaluate_once_val_requires_explicit_dataloader_without_loader_access(
+    monkeypatch, base_args, tiny_task, tiny_model, val_stage
+):
+    accessed: list[str] = []
+
+    class _SpyLoaderTask(type(tiny_task)):
+        def __init__(self, inner):
+            super().__init__()
+            self._inner_val = inner.val_loader
+            self._inner_test = inner.test_loader
+
+        @property
+        def val_loader(self):
+            accessed.append("val_loader")
+            return self._inner_val
+
+        @val_loader.setter
+        def val_loader(self, value):
+            self._inner_val = value
+
+        @property
+        def test_loader(self):
+            accessed.append("test_loader")
+            return self._inner_test
+
+        @test_loader.setter
+        def test_loader(self, value):
+            self._inner_test = value
+
+    spy_task = _SpyLoaderTask(tiny_task)
+    args = base_args.copy()
+    args.test = True
+    pipeline_cls = create_pipeline_class(lambda _args: tiny_model, lambda _args: spy_task)
+    pipeline = pipeline_cls(args)
+    accessed.clear()
+
+    monkeypatch.setattr(
+        qpipeline_module,
+        "evaluate_runner",
+        Mock(side_effect=AssertionError("evaluate_runner must not be called")),
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="requires an explicit dataloader"):
+            pipeline.evaluate_once(stage=val_stage)
+    assert accessed == []
+    assert not [w for w in caught if "[qPipeline]No dataloader provided" in str(w.message)]
+
+    # Explicit val_loader works without touching test_loader; explicit cross-stage test_loader still works.
+    received = []
+    monkeypatch.setattr(qpipeline_module, "evaluate_runner", lambda **kw: received.append(kw) or object())
+    pipeline.evaluate_once(spy_task._inner_val, stage=val_stage)
+    assert accessed == []
+    assert received[-1]["dataloader"] is spy_task._inner_val
+    assert received[-1]["stage"] is Stage.VAL
+
+    pipeline.evaluate_once(spy_task._inner_test, stage=val_stage)
+    assert received[-1]["dataloader"] is spy_task._inner_test
+    assert received[-1]["stage"] is Stage.VAL
+
+
+@pytest.mark.parametrize(
+    ("test_loader_value", "expected_match"),
+    [
+        (None, "task.test_loader is None"),
+        ({"a": object(), "b": object()}, "multiple named loaders"),
+    ],
+)
+def test_qpipeline_evaluate_once_test_default_rejects_none_and_dict_test_loader(
+    base_args, tiny_task, tiny_model, test_loader_value, expected_match
+):
+    tiny_task.test_loader = test_loader_value
+    args = base_args.copy()
+    args.test = True
+    pipeline_cls = create_pipeline_class(lambda _args: tiny_model, lambda _args: tiny_task)
+    pipeline = pipeline_cls(args)
+
+    with pytest.warns(Warning, match="No dataloader provided, use task.test_loader"):
+        with pytest.raises(ValueError, match=expected_match):
+            pipeline.evaluate_once()
 
 
 def test_qpipeline_infer_returns_outputs(base_args, tiny_task, tiny_model):
